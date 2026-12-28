@@ -3,7 +3,7 @@
 import React from "react";
 import Link from "next/link";
 import { ArrowRight, Minus, Plus, ShoppingCart, Trash2, X } from "lucide-react";
-import { useCart } from "./CartContext";
+import { getMaxPurchasableQty, useCart } from "./CartContext";
 import { STORE_COUPONS } from "./coupons";
 import { formatCurrency } from "@/lib/format";
 
@@ -199,7 +199,7 @@ export function CartDrawer() {
                           <button
                             type="button"
                             onClick={() => updateQuantity(item.productId, item.quantity + 1)}
-                            disabled={checkoutLocked || isUnavailable || item.quantity >= item.stock}
+                            disabled={checkoutLocked || isUnavailable || item.quantity >= getMaxPurchasableQty(item.stock)}
                             className="p-1 text-[var(--el-text-color-regular)] disabled:opacity-40 hover:bg-[var(--el-fill-color-light)]"
                           >
                             <Plus className="w-3 h-3" />

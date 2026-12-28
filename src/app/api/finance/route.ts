@@ -1,6 +1,6 @@
 import { NextRequest, NextResponse } from "next/server";
 import { prisma } from "@/lib/prisma";
-import { requireAuthAndPermission } from "@/lib/auth";
+import { hasAnyRequiredPermission, requireAuthAndPermission } from "@/lib/auth";
 import {
   buildCompletedRefundCentsByOrder,
   buildTimeBuckets,
@@ -65,6 +65,26 @@ const PO_STATUS_LABELS: Record<string, string> = {
 // PurchaseOrder 暂无独立付款状态字段；PURCHASING / ARRIVED / COMPLETED 代表已下单采购额（用于估算现金流，非实付凭证）
 const ORDERED_PO_STATUSES = new Set(["PURCHASING", "ARRIVED", "COMPLETED"]);
 
+// 营销页（/admin/marketing）明确字段白名单：仅暴露页面渲染所需字段，杜绝泄露任何财务明细或用户 PII
+const MARKETING_CAMPAIGN_SELECT = {
+  id: true,
+  name: true,
+  dateRange: true,
+  progress: true,
+  status: true,
+  budget: true,
+} as const;
+
+const MARKETING_REVIEW_SELECT = {
+  id: true,
+  rating: true,
+  content: true,
+  reply: true,
+  createdAt: true,
+  product: { select: { name: true } },
+  user: { select: { nickname: true } },
+} as const;
+
 const CATEGORY_COLORS = ["#3b82f6", "#10b981", "#f59e0b", "#6366f1", "#ec4899", "#14b8a6"];
 
 function parseLedgerType(raw: string | null): { valid: boolean; type: LedgerFilterType } {
@@ -77,8 +97,51 @@ function parseLedgerType(raw: string | null): { valid: boolean; type: LedgerFilt
 
 export async function GET(req: NextRequest) {
   try {
-    const authResult = await requireAuthAndPermission(req, ["finance:view", "finance:read", "finance:budget"]);
-    if (!authResult.ok) return authResult.response;
+    const authCheck = await requireAuthAndPermission(req, [
+      "finance:read",
+      "finance:*",
+      "content:marketing",
+      "content:*",
+    ]);
+    if (!authCheck.ok) return authCheck.response;
+
+    const { permissions } = authCheck.auth;
+    const canReadFinance = hasAnyRequiredPermission(permissions, [
+      "finance:read",
+      "finance:*",
+    ]);
+    const canWriteFinance = hasAnyRequiredPermission(permissions, [
+      "finance:write",
+      "finance:*",
+    ]);
+    const canReadReviews = hasAnyRequiredPermission(permissions, [
+      "trade:review",
+      "trade:*",
+      "content:marketing",
+      "content:*",
+      "finance:read",
+      "finance:*",
+    ]);
+
+    // 仅具备营销/内容权限的非财务账号：仅返回营销页所需的最小 campaigns/reviews 字段，严禁泄露任何财务全响应
+    if (!canReadFinance) {
+      const [campaigns, reviews] = await Promise.all([
+        prisma.campaign.findMany({
+          select: MARKETING_CAMPAIGN_SELECT,
+        }),
+        canReadReviews
+          ? prisma.review.findMany({
+              select: MARKETING_REVIEW_SELECT,
+              orderBy: { createdAt: "desc" },
+            })
+          : Promise.resolve([]),
+      ]);
+      return NextResponse.json({
+        scope: "marketing-only",
+        campaigns,
+        reviews,
+      });
+    }
 
     const { searchParams } = new URL(req.url);
     const parsedRange = parseTimeRange(searchParams.get("range"));
@@ -106,8 +169,19 @@ export async function GET(req: NextRequest) {
 
     const [budgets, campaigns, reviews, orders, afterSales, purchaseOrders] = await Promise.all([
       prisma.budgetItem.findMany({ orderBy: { id: "asc" } }),
-      prisma.campaign.findMany(),
-      prisma.review.findMany({ include: { product: true, user: { select: { id: true, nickname: true } } }, orderBy: { createdAt: "desc" } }),
+      prisma.campaign.findMany({ select: MARKETING_CAMPAIGN_SELECT }),
+      prisma.review.findMany({
+        select: {
+          id: true,
+          rating: true,
+          content: true,
+          reply: true,
+          createdAt: true,
+          product: { select: { id: true, name: true } },
+          user: { select: { id: true, nickname: true } },
+        },
+        orderBy: { createdAt: "desc" },
+      }),
       prisma.order.findMany({
         include: {
           items: {
@@ -133,15 +207,12 @@ export async function GET(req: NextRequest) {
     // 按时间范围筛选真实业务数据
     const scopedOrders = orders.filter((o) => o.createdAt >= rangeStart);
     const validScopedOrders = scopedOrders.filter((o) => o.status !== "CLOSED");
-    // 严格区分：仅 COMPLETED 退款计入实际现金流出与财务流水，且按退款完成时间 updatedAt 归属账期；
-    // PENDING 仅作为待审核退款负债/待办，按申请时间 createdAt 归属。
     const completedScopedAfterSales = afterSales.filter(
       (a) => a.status === "COMPLETED" && a.updatedAt >= rangeStart
     );
     const pendingScopedAfterSales = afterSales.filter(
       (a) => a.status === "PENDING" && a.createdAt >= rangeStart
     );
-    // 仅已下单/采购中/已到货/已完成的采购单计入已下单采购额估算（排除 PENDING_AUDIT / PENDING_ORDER / CLOSED；非实付凭证）
     const scopedPOs = purchaseOrders.filter(
       (p) => p.createdAt >= rangeStart && ORDERED_PO_STATUSES.has(p.status)
     );
@@ -261,7 +332,7 @@ export async function GET(req: NextRequest) {
       };
     });
 
-    // 4. 收入结构环形图（按商品分类 & 按销售渠道；分类收入按订单实付 totalAmount 比例分摊，确保与总营收严格一致）
+    // 4. 收入结构环形图（按商品分类 & 按销售渠道）
     const categoryCentsMap = new Map<string, number>();
     const channelCentsMap = new Map<string, number>();
     for (const order of validScopedOrders) {
@@ -462,6 +533,8 @@ export async function GET(req: NextRequest) {
     ];
 
     return NextResponse.json({
+      scope: "finance-full",
+      canWriteFinance,
       range,
       updatedAt: now.toISOString(),
       summary: {
@@ -505,8 +578,12 @@ export async function GET(req: NextRequest) {
 
 export async function PATCH(req: NextRequest) {
   try {
-    const authResult = await requireAuthAndPermission(req, ["finance:write", "finance:budget"]);
-    if (!authResult.ok) return authResult.response;
+    const authCheck = await requireAuthAndPermission(req, [
+      "finance:write",
+      "finance:*",
+    ]);
+    if (!authCheck.ok) return authCheck.response;
+    const actorLabel = `${authCheck.auth.user.nickname || authCheck.auth.user.username} (${authCheck.auth.user.username})`;
 
     const body = await req.json().catch(() => null);
     if (!body || typeof body !== "object") {
@@ -585,7 +662,7 @@ export async function PATCH(req: NextRequest) {
         data: {
           type: "FINANCE",
           title: "财务预算已调整",
-          detail: `科目【${existing.subject}】预算由 ${round2(existing.budgetAmt).toFixed(2)} 万调整为 ${normalizedBudget.toFixed(2)} 万${keyTag}`,
+          detail: `操作人：${actorLabel} · 科目【${existing.subject}】预算由 ${round2(existing.budgetAmt).toFixed(2)} 万调整为 ${normalizedBudget.toFixed(2)} 万${keyTag}`,
           timeLabel: formatNowTimeLabel(),
         },
       });
@@ -623,8 +700,12 @@ export async function PATCH(req: NextRequest) {
 
 export async function POST(req: NextRequest) {
   try {
-    const authResult = await requireAuthAndPermission(req, ["finance:write", "finance:budget"]);
-    if (!authResult.ok) return authResult.response;
+    const authCheck = await requireAuthAndPermission(req, [
+      "finance:write",
+      "finance:*",
+    ]);
+    if (!authCheck.ok) return authCheck.response;
+    const actorLabel = `${authCheck.auth.user.nickname || authCheck.auth.user.username} (${authCheck.auth.user.username})`;
 
     const body = await req.json().catch(() => null);
     if (!body || typeof body !== "object") {
@@ -693,7 +774,7 @@ export async function POST(req: NextRequest) {
         data: {
           type: "FINANCE",
           title: "新增财务预算科目",
-          detail: `账期 ${normalizedPeriod} 新增科目【${normalizedSubject}】，预算 ${round2(numBudget).toFixed(2)} 万`,
+          detail: `操作人：${actorLabel} · 账期 ${normalizedPeriod} 新增科目【${normalizedSubject}】，预算 ${round2(numBudget).toFixed(2)} 万`,
           timeLabel: formatNowTimeLabel(),
         },
       });

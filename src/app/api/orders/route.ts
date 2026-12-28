@@ -475,17 +475,67 @@ export async function PATCH(req: NextRequest) {
           continue;
         }
 
-        // 若存在全额退款或存在待审核售后，禁止发货
-        if (
-          (resolvedStatus === "COMPLETED" || resolvedStatus === "PARTIAL_SHIPPED") &&
-          (isFullyRefunded || order.afterSales.some((a) => a.status === "COMPLETED" || a.status === "PENDING"))
-        ) {
-          const reason = `订单 ${order.orderNo} 存在待审核或已完成退款记录，禁止发货`;
-          if (!isBatch) {
-            throw new Error(`INVALID_TRANSITION:${reason}`);
+        // 发货前置守卫：存在待审核售后或全额退款一律拦截；部分已完成退款仅允许发净剩余未退商品（历史无明细 ID 模糊退款按安全失败拦截）
+        let shipRemainingSummary = "";
+        if (resolvedStatus === "COMPLETED" || resolvedStatus === "PARTIAL_SHIPPED") {
+          if (order.afterSales.some((a) => a.status === "PENDING")) {
+            const reason = `订单 ${order.orderNo} 存在待审核售后单，禁止发货`;
+            if (!isBatch) throw new Error(`INVALID_TRANSITION:${reason}`);
+            skipped.push({ id: order.id, orderNo: order.orderNo, reason });
+            continue;
           }
-          skipped.push({ id: order.id, orderNo: order.orderNo, reason });
-          continue;
+          if (isFullyRefunded) {
+            const reason = `订单 ${order.orderNo} 已全额退款，禁止发货`;
+            if (!isBatch) throw new Error(`INVALID_TRANSITION:${reason}`);
+            skipped.push({ id: order.id, orderNo: order.orderNo, reason });
+            continue;
+          }
+          const completedRefunds = order.afterSales.filter((a) => a.status === "COMPLETED");
+          if (completedRefunds.length > 0) {
+            const refundedQtyByItemId = new Map<string, number>();
+            let hasAmbiguousLegacyRefund = false;
+            for (const a of completedRefunds) {
+              if (a.orderItemId && order.items.some((it) => it.id === a.orderItemId)) {
+                refundedQtyByItemId.set(
+                  a.orderItemId,
+                  (refundedQtyByItemId.get(a.orderItemId) || 0) + a.quantity
+                );
+              } else if (a.productId) {
+                const matched = order.items.filter((it) => it.productId === a.productId);
+                if (matched.length === 1) {
+                  refundedQtyByItemId.set(
+                    matched[0].id,
+                    (refundedQtyByItemId.get(matched[0].id) || 0) + a.quantity
+                  );
+                } else {
+                  hasAmbiguousLegacyRefund = true;
+                  break;
+                }
+              } else {
+                hasAmbiguousLegacyRefund = true;
+                break;
+              }
+            }
+            if (hasAmbiguousLegacyRefund) {
+              const reason = `订单 ${order.orderNo} 存在缺少明细 ID 的历史已完成退款记录，请人工核对后再发货`;
+              if (!isBatch) throw new Error(`CONFLICT:${reason}`);
+              skipped.push({ id: order.id, orderNo: order.orderNo, reason });
+              continue;
+            }
+            const remainingItems = order.items
+              .map((it) => ({
+                productName: it.productName,
+                remainingQty: Math.max(0, it.quantity - (refundedQtyByItemId.get(it.id) || 0)),
+              }))
+              .filter((it) => it.remainingQty > 0);
+            if (remainingItems.length === 0) {
+              const reason = `订单 ${order.orderNo} 所有商品明细均已退款，无可发剩余数量`;
+              if (!isBatch) throw new Error(`INVALID_TRANSITION:${reason}`);
+              skipped.push({ id: order.id, orderNo: order.orderNo, reason });
+              continue;
+            }
+            shipRemainingSummary = `（部分退款后仅发净剩余：${remainingItems.map((it) => `${it.productName}×${it.remainingQty}`).join("、")}）`;
+          }
         }
 
         const updateData: Record<string, unknown> = { status: resolvedStatus };

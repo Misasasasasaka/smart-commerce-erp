@@ -3,6 +3,8 @@ import { NextRequest, NextResponse } from "next/server";
 const SESSION_COOKIE_NAME = "sc_session";
 const MIN_PRODUCTION_SESSION_SECRET_LEN = 32;
 const MIN_DEV_SESSION_SECRET_LEN = 16;
+const SESSION_TTL_SECONDS = 8 * 60 * 60;
+const SESSION_CLOCK_SKEW_SECONDS = 60;
 
 function base64UrlToUint8Array(b64url: string): Uint8Array | null {
   try {
@@ -73,11 +75,18 @@ async function verifyEdgeSessionToken(
   try {
     const parsed = JSON.parse(new TextDecoder().decode(payloadBytes)) as {
       uid?: unknown;
+      iat?: unknown;
       exp?: unknown;
     };
     const now = Math.floor(Date.now() / 1000);
     if (typeof parsed.uid !== "string" || !parsed.uid) return { valid: false };
-    if (typeof parsed.exp !== "number" || parsed.exp <= now) return { valid: false };
+    if (typeof parsed.iat !== "number" || !Number.isSafeInteger(parsed.iat)) return { valid: false };
+    if (typeof parsed.exp !== "number" || !Number.isSafeInteger(parsed.exp)) return { valid: false };
+    if (parsed.iat > now + SESSION_CLOCK_SKEW_SECONDS) return { valid: false };
+    if (parsed.exp <= now) return { valid: false };
+    if (parsed.exp - parsed.iat <= 0 || parsed.exp - parsed.iat > SESSION_TTL_SECONDS) {
+      return { valid: false };
+    }
     return { valid: true, uid: parsed.uid };
   } catch {
     return { valid: false };
@@ -92,8 +101,7 @@ function isPublicApiRequest(
   // 认证入口始终放行（内部自行执行 fail-closed、限流与凭据校验）
   if (
     pathname === "/api/auth/session" ||
-    pathname === "/api/system/auth" ||
-    pathname === "/api/store/session"
+    pathname === "/api/system/auth"
   ) {
     return true;
   }

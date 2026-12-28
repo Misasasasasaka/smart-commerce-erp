@@ -8,6 +8,8 @@ import {
   clearSessionCookie,
   createSessionToken,
   getAuthRuntimeStatus,
+  MAX_PASSWORD_LENGTH,
+  MAX_USERNAME_LENGTH,
   recordLoginFailure,
   requireAuthAndPermission,
   verifyUserCredential,
@@ -80,10 +82,21 @@ export async function POST(req: NextRequest) {
   try {
     const body = await req.json();
     const username = typeof body?.username === "string" ? body.username.trim() : "";
-    const password = typeof body?.password === "string" ? body.password : "";
+    const password =
+      typeof body?.password === "string"
+        ? body.password
+        : typeof body?.passcode === "string"
+          ? body.passcode
+          : "";
 
     if (!username) {
       return NextResponse.json({ error: "请输入登录用户名" }, { status: 400 });
+    }
+    if (username.length > MAX_USERNAME_LENGTH || password.length > MAX_PASSWORD_LENGTH) {
+      return NextResponse.json(
+        { error: `用户名或密码长度超出限制（用户名 <= ${MAX_USERNAME_LENGTH}，密码 <= ${MAX_PASSWORD_LENGTH}）` },
+        { status: 400 }
+      );
     }
 
     const rate = checkLoginRateLimit(req, username);
@@ -139,7 +152,8 @@ export async function POST(req: NextRequest) {
     }
 
     if (userRecord.status !== "ACTIVE") {
-      return NextResponse.json({ error: "该账号已停用，无法登录" }, { status: 403 });
+      recordLoginFailure(req, username);
+      return NextResponse.json(GENERIC_LOGIN_ERROR, { status: 401 });
     }
 
     clearLoginFailures(req, username);

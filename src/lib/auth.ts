@@ -52,19 +52,60 @@ function getLoginRateLimitMap(): Map<string, LoginAttemptRecord> {
   return globalForAuth.__smartCommerceLoginRateLimitMap;
 }
 
+export const MAX_USERNAME_LENGTH = 64;
+export const MAX_PASSWORD_LENGTH = 128;
+export const MAX_RATE_LIMIT_ENTRIES = 2000;
+export const LOGIN_RATE_LIMIT_MAX_IP_FAILURES = 15;
+export const SESSION_CLOCK_SKEW_SECONDS = 60;
+
+/**
+ * 仅在显式配置 TRUST_PROXY_HEADERS=true（部署于可信反向代理后且代理覆写来源头）时
+ * 才读取 X-Forwarded-For / X-Real-IP；否则一律归一化为 "direct"，防止客户端轮换伪造头绕过限流。
+ * 说明：当前限流存储位于单进程内存（适用于单实例部署）；多实例部署需接入共享 Redis。
+ */
 export function getClientIp(req: NextRequest): string {
-  const xff = req.headers.get("x-forwarded-for");
-  if (xff) {
-    const first = xff.split(",")[0]?.trim();
-    if (first) return first;
+  if (process.env.TRUST_PROXY_HEADERS === "true") {
+    const xff = req.headers.get("x-forwarded-for");
+    if (xff) {
+      const first = xff.split(",")[0]?.trim();
+      if (first) return first.slice(0, 64);
+    }
+    const realIp = req.headers.get("x-real-ip")?.trim();
+    if (realIp) return realIp.slice(0, 64);
   }
-  const realIp = req.headers.get("x-real-ip")?.trim();
-  if (realIp) return realIp;
-  return "local";
+  return "direct";
 }
 
-function buildLoginRateKey(req: NextRequest, username: string): string {
-  return `${getClientIp(req)}::${username.trim().toLowerCase()}`;
+function normalizeRateUsername(username: string): string {
+  return username.trim().toLowerCase().slice(0, MAX_USERNAME_LENGTH);
+}
+
+function buildLoginRateKeys(req: NextRequest, username: string): Array<{ key: string; limit: number }> {
+  const normUser = normalizeRateUsername(username);
+  // 独立账号级限流始终生效，即便轮换来源 IP / XFF 也无法绕过 5 次失败锁定
+  const keys: Array<{ key: string; limit: number }> = [
+    { key: `acct:${normUser}`, limit: LOGIN_RATE_LIMIT_MAX_FAILURES },
+  ];
+  if (process.env.TRUST_PROXY_HEADERS === "true") {
+    keys.push({ key: `ip:${getClientIp(req)}`, limit: LOGIN_RATE_LIMIT_MAX_IP_FAILURES });
+  }
+  return keys;
+}
+
+function enforceRateLimitHardCap(store: Map<string, LoginAttemptRecord>, now: number): void {
+  if (store.size < MAX_RATE_LIMIT_ENTRIES) return;
+  for (const [k, v] of Array.from(store.entries())) {
+    const active = v.failures.filter((ts) => now - ts < LOGIN_RATE_LIMIT_WINDOW_MS);
+    if (active.length === 0 && v.lockedUntil <= now) {
+      store.delete(k);
+    }
+  }
+  // 清理过期后若仍达到硬上限，按插入顺序 FIFO 淘汰最旧条目，防止内存耗尽
+  while (store.size >= MAX_RATE_LIMIT_ENTRIES) {
+    const oldestKey = store.keys().next().value;
+    if (oldestKey === undefined) break;
+    store.delete(oldestKey);
+  }
 }
 
 export function checkLoginRateLimit(
@@ -73,20 +114,26 @@ export function checkLoginRateLimit(
 ): { allowed: boolean; retryAfterSec: number } {
   const store = getLoginRateLimitMap();
   const now = Date.now();
-  const key = buildLoginRateKey(req, username);
-  const record = store.get(key);
-  if (!record) return { allowed: true, retryAfterSec: 0 };
+  let maxRetryMs = 0;
 
-  if (record.lockedUntil > now) {
-    return {
-      allowed: false,
-      retryAfterSec: Math.max(1, Math.ceil((record.lockedUntil - now) / 1000)),
-    };
+  for (const { key } of buildLoginRateKeys(req, username)) {
+    const record = store.get(key);
+    if (!record) continue;
+    if (record.lockedUntil > now) {
+      maxRetryMs = Math.max(maxRetryMs, record.lockedUntil - now);
+      continue;
+    }
+    record.failures = record.failures.filter((ts) => now - ts < LOGIN_RATE_LIMIT_WINDOW_MS);
+    if (record.failures.length === 0) {
+      store.delete(key);
+    }
   }
 
-  record.failures = record.failures.filter((ts) => now - ts < LOGIN_RATE_LIMIT_WINDOW_MS);
-  if (record.failures.length === 0) {
-    store.delete(key);
+  if (maxRetryMs > 0) {
+    return {
+      allowed: false,
+      retryAfterSec: Math.max(1, Math.ceil(maxRetryMs / 1000)),
+    };
   }
   return { allowed: true, retryAfterSec: 0 };
 }
@@ -94,28 +141,22 @@ export function checkLoginRateLimit(
 export function recordLoginFailure(req: NextRequest, username: string): void {
   const store = getLoginRateLimitMap();
   const now = Date.now();
-  // 防止内存无限增长，超 2000 条时清理过期记录
-  if (store.size > 2000) {
-    for (const [k, v] of Array.from(store.entries())) {
-      const active = v.failures.filter((ts) => now - ts < LOGIN_RATE_LIMIT_WINDOW_MS);
-      if (active.length === 0 && v.lockedUntil <= now) {
-        store.delete(k);
-      }
+  enforceRateLimitHardCap(store, now);
+
+  for (const { key, limit } of buildLoginRateKeys(req, username)) {
+    const record = store.get(key) || { failures: [], lockedUntil: 0 };
+    record.failures = record.failures.filter((ts) => now - ts < LOGIN_RATE_LIMIT_WINDOW_MS);
+    record.failures.push(now);
+    if (record.failures.length >= limit) {
+      record.lockedUntil = now + LOGIN_RATE_LIMIT_WINDOW_MS;
     }
+    store.set(key, record);
   }
-  const key = buildLoginRateKey(req, username);
-  const record = store.get(key) || { failures: [], lockedUntil: 0 };
-  record.failures = record.failures.filter((ts) => now - ts < LOGIN_RATE_LIMIT_WINDOW_MS);
-  record.failures.push(now);
-  if (record.failures.length >= LOGIN_RATE_LIMIT_MAX_FAILURES) {
-    record.lockedUntil = now + LOGIN_RATE_LIMIT_WINDOW_MS;
-  }
-  store.set(key, record);
 }
 
 export function clearLoginFailures(req: NextRequest, username: string): void {
   const store = getLoginRateLimitMap();
-  store.delete(buildLoginRateKey(req, username));
+  store.delete(`acct:${normalizeRateUsername(username)}`);
 }
 
 export function isProductionRuntime(): boolean {
@@ -497,7 +538,19 @@ export async function requireAuthAndPermission(
   }
 
   const now = Math.floor(Date.now() / 1000);
-  if (!payload || !payload.uid || typeof payload.exp !== "number" || payload.exp <= now) {
+  const validClaims =
+    payload &&
+    typeof payload.uid === "string" &&
+    payload.uid.length > 0 &&
+    typeof payload.iat === "number" &&
+    typeof payload.exp === "number" &&
+    Number.isSafeInteger(payload.iat) &&
+    Number.isSafeInteger(payload.exp) &&
+    payload.iat <= now + SESSION_CLOCK_SKEW_SECONDS &&
+    payload.exp > now &&
+    payload.exp - payload.iat > 0 &&
+    payload.exp - payload.iat <= SESSION_TTL_SECONDS;
+  if (!validClaims || !payload) {
     return {
       ok: false,
       response: NextResponse.json(

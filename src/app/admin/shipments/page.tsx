@@ -28,7 +28,13 @@ interface ShipmentOrder {
   createdAt: string;
   updatedAt: string;
   fullRefunded: boolean;
+  allItemsRefunded?: boolean;
   hasPendingAfterSale: boolean;
+  hasAmbiguousAfterSale?: boolean;
+  hasPartialCompletedRefund?: boolean;
+  totalOrderedQty?: number;
+  totalRefundedQty?: number;
+  totalEffectiveQty?: number;
   isShipped: boolean;
   isMissingTracking: boolean;
   isPendingShip: boolean;
@@ -40,6 +46,9 @@ interface ShipmentOrder {
     spec: string;
     unitPrice: number;
     quantity: number;
+    orderedQty?: number;
+    refundedQty?: number;
+    effectiveQty?: number;
     product?: {
       skuCode: string;
       warehouse: string;
@@ -454,8 +463,35 @@ export default function AdminShipmentsPage() {
                           {formatCurrency(o.totalAmount)} · {o.region}
                         </div>
                       </td>
-                      <td className="p-3 text-[var(--el-text-color-regular)]">
-                        {o.items.map((i) => `${i.productName} ×${i.quantity}`).join("、")}
+                      <td className="p-3 text-[var(--el-text-color-regular)] space-y-0.5">
+                        {o.items.map((i) => {
+                          const eff = i.effectiveQty ?? i.quantity;
+                          const ref = i.refundedQty ?? 0;
+                          if (eff === 0 && ref > 0) {
+                            return (
+                              <div key={i.id} className="text-[11px] text-[var(--el-text-color-secondary)] line-through">
+                                {i.productName} ×{i.quantity}（已退×{ref}·不发）
+                              </div>
+                            );
+                          }
+                          if (ref > 0) {
+                            return (
+                              <div key={i.id}>
+                                <span className="font-medium text-[var(--el-text-color-primary)]">
+                                  {i.productName} 实发×{eff}
+                                </span>
+                                <span className="ml-1 text-[11px] text-amber-500">
+                                  （原{i.quantity}/已退{ref}）
+                                </span>
+                              </div>
+                            );
+                          }
+                          return (
+                            <div key={i.id}>
+                              {i.productName} ×{eff}
+                            </div>
+                          );
+                        })}
                       </td>
                       <td className="p-3 text-[var(--el-text-color-secondary)] max-w-xs truncate">
                         {o.shippingAddr}
@@ -480,11 +516,19 @@ export default function AdminShipmentsPage() {
                             {st.label}
                           </span>
                         </div>
-                        {o.fullRefunded && (
-                          <div className="text-[10px] text-rose-500">已全额退款</div>
+                        {(o.fullRefunded || o.allItemsRefunded) && (
+                          <div className="text-[10px] text-rose-500">已全额/全量退款</div>
                         )}
                         {!o.fullRefunded && o.hasPendingAfterSale && (
-                          <div className="text-[10px] text-amber-500">有待审售后</div>
+                          <div className="text-[10px] text-rose-500 font-medium">待审售后·暂禁发货</div>
+                        )}
+                        {!o.fullRefunded && o.hasAmbiguousAfterSale && (
+                          <div className="text-[10px] text-rose-500 font-medium">旧售后缺绑定·拦截</div>
+                        )}
+                        {o.hasPartialCompletedRefund && (
+                          <div className="text-[10px] text-sky-500 font-medium">
+                            部分退款·发剩余 {o.totalEffectiveQty ?? 0} 件
+                          </div>
                         )}
                         {o.isPendingShip && o.deductionEvidence === "LEDGER_CONFIRMED" && (
                           <div className="text-[10px] text-emerald-500">已写预扣流水</div>
@@ -628,6 +672,20 @@ export default function AdminShipmentsPage() {
               <div className="text-[var(--el-text-color-secondary)] truncate">
                 收货地址：{shippingOrder.shippingAddr}
               </div>
+              {shippingOrder.hasPartialCompletedRefund && (
+                <div className="pt-1.5 mt-1.5 border-t border-[var(--el-border-color-light)] space-y-0.5">
+                  <div className="text-sky-500 font-medium">
+                    本次仅发剩余有效商品（共 {shippingOrder.totalEffectiveQty ?? 0} 件，已剔除退款 {shippingOrder.totalRefundedQty ?? 0} 件）：
+                  </div>
+                  {shippingOrder.items
+                    .filter((it) => (it.effectiveQty ?? it.quantity) > 0)
+                    .map((it) => (
+                      <div key={it.id} className="text-[var(--el-text-color-primary)]">
+                        · {it.productName} × {it.effectiveQty ?? it.quantity}
+                      </div>
+                    ))}
+                </div>
+              )}
             </div>
 
             {shipError && (
@@ -756,33 +814,49 @@ export default function AdminShipmentsPage() {
             <div className="space-y-2.5">
               <div className="flex items-center gap-2 text-sm font-semibold text-[var(--el-text-color-primary)]">
                 <Package className="w-4 h-4 text-[#409eff]" />
-                出库商品清单（{detailOrder.items.length}）
+                出库商品清单（有效 {detailOrder.items.filter((it) => (it.effectiveQty ?? it.quantity) > 0).length} / 原订 {detailOrder.items.length}）
               </div>
-              {detailOrder.items.map((item) => (
-                <div
-                  key={item.id}
-                  className="p-3 rounded-lg bg-[var(--el-fill-color-light)] border border-[var(--el-border-color-light)] flex items-center justify-between text-xs"
-                >
-                  <div>
-                    <div className="font-medium text-[var(--el-text-color-primary)]">
-                      {item.productName}
+              {detailOrder.items.map((item) => {
+                const eff = item.effectiveQty ?? item.quantity;
+                const ref = item.refundedQty ?? 0;
+                const fullyRefundedItem = eff === 0 && ref > 0;
+                return (
+                  <div
+                    key={item.id}
+                    className={`p-3 rounded-lg bg-[var(--el-fill-color-light)] border border-[var(--el-border-color-light)] flex items-center justify-between text-xs ${
+                      fullyRefundedItem ? "opacity-60" : ""
+                    }`}
+                  >
+                    <div>
+                      <div
+                        className={`font-medium text-[var(--el-text-color-primary)] ${
+                          fullyRefundedItem ? "line-through" : ""
+                        }`}
+                      >
+                        {item.productName}
+                      </div>
+                      <div className="text-[11px] text-[var(--el-text-color-secondary)] mt-0.5">
+                        规格：{item.spec}
+                        {item.product?.skuCode ? ` · SKU: ${item.product.skuCode}` : ""}
+                        {item.product?.warehouse ? ` · ${item.product.warehouse}` : ""}
+                      </div>
+                      {ref > 0 && (
+                        <div className="text-[11px] text-amber-500 mt-0.5">
+                          原订 {item.quantity} · 已退 {ref} · {fullyRefundedItem ? "已全退不发货" : `实发 ${eff}`}
+                        </div>
+                      )}
                     </div>
-                    <div className="text-[11px] text-[var(--el-text-color-secondary)] mt-0.5">
-                      规格：{item.spec}
-                      {item.product?.skuCode ? ` · SKU: ${item.product.skuCode}` : ""}
-                      {item.product?.warehouse ? ` · ${item.product.warehouse}` : ""}
+                    <div className="text-right shrink-0">
+                      <div className="font-bold text-[var(--el-text-color-primary)]">
+                        {fullyRefundedItem ? "不发货" : `实发 × ${eff}`}
+                      </div>
+                      <div className="text-[11px] text-[var(--el-text-color-secondary)]">
+                        {formatCurrency(item.unitPrice)}
+                      </div>
                     </div>
                   </div>
-                  <div className="text-right shrink-0">
-                    <div className="font-bold text-[var(--el-text-color-primary)]">
-                      × {item.quantity}
-                    </div>
-                    <div className="text-[11px] text-[var(--el-text-color-secondary)]">
-                      {formatCurrency(item.unitPrice)}
-                    </div>
-                  </div>
-                </div>
-              ))}
+                );
+              })}
             </div>
 
             {/* 履约节点 */}

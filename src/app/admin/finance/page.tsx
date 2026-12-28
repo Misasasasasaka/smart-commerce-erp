@@ -63,6 +63,8 @@ interface LedgerRow {
 }
 
 interface FinancePayload {
+  scope?: "finance-full" | "marketing-only";
+  canWriteFinance?: boolean;
   range: TimeRange;
   updatedAt: string;
   summary: {
@@ -244,6 +246,10 @@ export default function AdminFinancePage() {
         if (reqId !== requestIdRef.current) return;
         if (!res.ok) {
           throw new Error(json?.error || "财务数据加载失败");
+        }
+        if (json?.scope === "marketing-only" || !json?.summary) {
+          setData(null);
+          throw new Error("权限不足：当前账号仅具备营销/内容查看权限，无财务中心明细访问权限");
         }
         setData(json);
       } catch (err) {
@@ -795,24 +801,26 @@ export default function AdminFinancePage() {
               点击行内「编辑」可修改预算与实际值，确认后以事务方式持久化到数据库并写入财务动态。
             </p>
           </div>
-          <button
-            type="button"
-            onClick={() => {
-              setShowAddBudget((v) => {
-                if (!v) setNewPeriod(getCurrentLocalPeriod());
-                return !v;
-              });
-            }}
-            className="inline-flex items-center gap-1 text-xs px-3 py-1.5 rounded-lg border font-medium whitespace-nowrap transition hover:border-[#1677ff] hover:text-[#1677ff]"
-            style={{
-              backgroundColor: "var(--el-bg-color)",
-              borderColor: "var(--el-border-color-light)",
-              color: "var(--el-text-color-regular)",
-            }}
-          >
-            <Plus className="w-3.5 h-3.5" />
-            {showAddBudget ? "收起新增" : "新增预算科目"}
-          </button>
+          {data?.canWriteFinance !== false && (
+            <button
+              type="button"
+              onClick={() => {
+                setShowAddBudget((v) => {
+                  if (!v) setNewPeriod(getCurrentLocalPeriod());
+                  return !v;
+                });
+              }}
+              className="inline-flex items-center gap-1 text-xs px-3 py-1.5 rounded-lg border font-medium whitespace-nowrap transition hover:border-[#1677ff] hover:text-[#1677ff]"
+              style={{
+                backgroundColor: "var(--el-bg-color)",
+                borderColor: "var(--el-border-color-light)",
+                color: "var(--el-text-color-regular)",
+              }}
+            >
+              <Plus className="w-3.5 h-3.5" />
+              {showAddBudget ? "收起新增" : "新增预算科目"}
+            </button>
+          )}
         </div>
 
         {showAddBudget && (
@@ -998,7 +1006,7 @@ export default function AdminFinancePage() {
                             取消
                           </button>
                         </div>
-                      ) : (
+                      ) : data?.canWriteFinance !== false ? (
                         <button
                           type="button"
                           disabled={savingBudget}
@@ -1008,6 +1016,8 @@ export default function AdminFinancePage() {
                           <Edit3 className="w-3 h-3" />
                           编辑
                         </button>
+                      ) : (
+                        <span className="text-[var(--el-text-color-secondary)]">只读</span>
                       )}
                     </td>
                   </tr>

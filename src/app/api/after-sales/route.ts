@@ -1,6 +1,7 @@
 import { NextRequest, NextResponse } from "next/server";
 import { prisma } from "@/lib/prisma";
 import { hasAnyRequiredPermission, requireAuthAndPermission, USER_PUBLIC_SELECT } from "@/lib/auth";
+import { allocateOrderItemCents, computeIncrementalItemRefundCents } from "@/lib/refund-allocation";
 
 const AFTER_SALE_STATUS_ZH: Record<string, string> = {
   PENDING: "待审核",
@@ -187,18 +188,21 @@ export async function POST(req: NextRequest) {
           (it) => it.productName === targetItem.productName && it.spec === targetItem.spec
         ).length;
 
-        // 优先按稳定 orderItemId 核算已退/申请中数量，绝不将同名同规格不同 SKU 合并核算
+        // 优先按稳定 orderItemId 核算已退/申请中数量与累计金额，绝不将同名同规格不同 SKU 合并核算
         let sameItemRefundedQty = 0;
+        let sameItemRefundedCents = 0;
         for (const a of activeAfterSales) {
           if (a.orderItemId) {
             if (a.orderItemId === targetItem.id) {
               sameItemRefundedQty += a.quantity;
+              sameItemRefundedCents += toCents(a.refundAmount);
             }
             continue;
           }
           if (a.productId) {
             if (a.productId === targetItem.productId) {
               sameItemRefundedQty += a.quantity;
+              sameItemRefundedCents += toCents(a.refundAmount);
             }
             continue;
           }
@@ -209,6 +213,7 @@ export async function POST(req: NextRequest) {
               );
             }
             sameItemRefundedQty += a.quantity;
+            sameItemRefundedCents += toCents(a.refundAmount);
           }
         }
 
@@ -222,14 +227,23 @@ export async function POST(req: NextRequest) {
           throw new Error("CONFLICT:该订单已全额申请或完成售后退款，请勿重复提交");
         }
 
+        const itemAllocationMap = allocateOrderItemCents(order.items, order.totalAmount);
+        const itemTotalCents = itemAllocationMap.get(targetItem.id) ?? 0;
+
         persistedOrderItemId = targetItem.id;
         persistedProductId = targetItem.productId;
         persistedSkuCode = targetItem.product?.skuCode || null;
         productName = targetItem.productName;
         spec = targetItem.spec;
         refundQty = reqQty;
-        const itemSubtotalCents = toCents(targetItem.unitPrice) * reqQty;
-        refundAmountCents = Math.min(remainingRefundableCents, itemSubtotalCents);
+        refundAmountCents = computeIncrementalItemRefundCents({
+          itemTotalCents,
+          totalQty: targetItem.quantity,
+          claimedQty: sameItemRefundedQty,
+          claimedCents: sameItemRefundedCents,
+          requestQty: reqQty,
+          remainingOrderCents: remainingRefundableCents,
+        });
       } else {
         const existingActive = activeAfterSales[0];
         if (existingActive) {

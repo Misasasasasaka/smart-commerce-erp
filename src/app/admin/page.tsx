@@ -41,16 +41,22 @@ interface PendingBusinessItem {
 interface DashboardData {
   range: TimeRange;
   updatedAt: string;
+  financialsRestricted?: boolean;
+  operator?: {
+    username: string;
+    nickname: string;
+    role: string;
+  };
   kpis: {
-    totalSales: number;
-    totalPurchase: number;
-    inventoryAsset: number;
-    receivable: number;
+    totalSales: number | null;
+    totalPurchase: number | null;
+    inventoryAsset: number | null;
+    receivable: number | null;
     totalOrders: number;
-    totalRefund: number;
-    pendingRefundAmount: number;
-    grossMargin: number;
-    netSales: number;
+    totalRefund: number | null;
+    pendingRefundAmount: number | null;
+    grossMargin: number | null;
+    netSales: number | null;
   };
   salesTrend: Array<{
     label: string;
@@ -193,10 +199,14 @@ export default function AdminDashboardPage() {
   const kpiCards = [
     {
       title: `销售金额 (${rangeLabel})`,
-      value: data ? formatCurrency(data.kpis.totalSales) : "—",
-      subtext: data ? `综合毛利率 ${data.kpis.grossMargin.toFixed(1)}% · 共 ${data.kpis.totalOrders} 笔` : "加载中...",
+      value: data ? (data.kpis.totalSales !== null ? formatCurrency(data.kpis.totalSales) : "无财务权限") : "—",
+      subtext: data
+        ? data.kpis.grossMargin !== null
+          ? `综合毛利率 ${data.kpis.grossMargin.toFixed(1)}% · 共 ${data.kpis.totalOrders} 笔`
+          : `共 ${data.kpis.totalOrders} 笔订单`
+        : "加载中...",
       subTone:
-        data && data.kpis.grossMargin < 0
+        data && data.kpis.grossMargin !== null && data.kpis.grossMargin < 0
           ? "text-rose-500"
           : "text-emerald-500",
       iconBg: "bg-[#1677ff]",
@@ -204,7 +214,7 @@ export default function AdminDashboardPage() {
     },
     {
       title: `采购金额 (${rangeLabel})`,
-      value: data ? formatCurrency(data.kpis.totalPurchase) : "—",
+      value: data ? (data.kpis.totalPurchase !== null ? formatCurrency(data.kpis.totalPurchase) : "无财务权限") : "—",
       subtext: data ? `待到货采购单 ${data.pendingTasks.poToArrive} 笔` : "加载中...",
       subTone: "text-[var(--el-text-color-secondary)]",
       iconBg: "bg-emerald-500",
@@ -212,7 +222,7 @@ export default function AdminDashboardPage() {
     },
     {
       title: "库存资产估值 (实时)",
-      value: data ? formatCurrency(data.kpis.inventoryAsset) : "—",
+      value: data ? (data.kpis.inventoryAsset !== null ? formatCurrency(data.kpis.inventoryAsset) : "无财务权限") : "—",
       subtext: data
         ? `低库存 ${data.stockAlerts.lowStockCount} · 缺货 ${data.stockAlerts.outOfStockCount}`
         : "加载中...",
@@ -225,9 +235,11 @@ export default function AdminDashboardPage() {
     },
     {
       title: "待核销应收账款",
-      value: data ? formatCurrency(data.kpis.receivable) : "—",
+      value: data ? (data.kpis.receivable !== null ? formatCurrency(data.kpis.receivable) : "无财务权限") : "—",
       subtext: data
-        ? `已退 ${formatCurrency(data.kpis.totalRefund, false)} · 待审退款 ${formatCurrency(data.kpis.pendingRefundAmount, false)}`
+        ? data.kpis.totalRefund !== null && data.kpis.pendingRefundAmount !== null
+          ? `已退 ${formatCurrency(data.kpis.totalRefund, false)} · 待审退款 ${formatCurrency(data.kpis.pendingRefundAmount, false)}`
+          : "仅财务授权角色可见金额明细"
         : "加载中...",
       subTone: "text-blue-500",
       iconBg: "bg-blue-500",
@@ -255,7 +267,7 @@ export default function AdminDashboardPage() {
         {/* 顶部问候与时间维度控制栏 */}
         <div className="flex flex-wrap items-center justify-between gap-3">
           <div>
-            <h2 className="text-xl font-bold text-[var(--el-text-color-primary)]">随心系，欢迎回来！</h2>
+            <h2 className="text-xl font-bold text-[var(--el-text-color-primary)]">{data?.operator?.nickname || "随心系"}，欢迎回来！</h2>
             <p className="text-xs text-[var(--el-text-color-secondary)] mt-1">
               实时掌握 C 端商城交易、供应链采购、库存与财务数据
               {data?.updatedAt ? ` · 最近同步 ${formatDateTime(data.updatedAt)}` : ""}

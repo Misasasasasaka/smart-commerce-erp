@@ -19,6 +19,7 @@
  */
 
 import assert from "node:assert/strict";
+import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { createRequire } from "node:module";
@@ -162,24 +163,67 @@ async function main() {
     await prisma.category.delete({ where: { id: hiddenCat.id } });
   });
 
-  // 2. Login rate limit (5 failures -> 429 + Retry-After)
-  await runCase("2. Login sliding-window rate limit (429 + Retry-After)", async () => {
+  // 2. Unspoofable XFF rate limit + input length bounds + strict finite integer iat/exp & max TTL
+  await runCase("2. Unspoofable XFF rate limit, length caps & strict iat/exp max-TTL validation", async () => {
+    // Oversized username/password rejected immediately with 400
+    const longUser = await api("/api/auth/session", {
+      method: "POST",
+      body: { username: "u".repeat(65), password: "abc" },
+    });
+    assert.equal(longUser.status, 400, `Oversized username should be 400, got ${longUser.status}`);
+    const longPw = await api("/api/auth/session", {
+      method: "POST",
+      body: { username: "suixinxi", password: "p".repeat(129) },
+    });
+    assert.equal(longPw.status, 400, `Oversized password should be 400, got ${longPw.status}`);
+
+    // Rotating X-Forwarded-For headers MUST NOT bypass 5-failure account-level lock
     const rateUser = "rate_limit_probe_user";
     for (let i = 0; i < 5; i++) {
       const r = await api("/api/auth/session", {
         method: "POST",
-        headers: { "x-forwarded-for": "198.51.100.42" },
+        headers: { "x-forwarded-for": `203.0.113.${i + 1}`, "x-real-ip": `198.51.100.${i + 1}` },
         body: { username: rateUser, password: "wrong-password-123" },
       });
       assert.equal(r.status, 401, `Attempt ${i + 1} should be 401, got ${r.status}`);
     }
     const blocked = await api("/api/auth/session", {
       method: "POST",
-      headers: { "x-forwarded-for": "198.51.100.42" },
+      headers: { "x-forwarded-for": "203.0.113.99", "x-real-ip": "198.51.100.99" },
       body: { username: rateUser, password: "wrong-password-123" },
     });
-    assert.equal(blocked.status, 429, `6th attempt should be 429, got ${blocked.status}`);
+    assert.equal(blocked.status, 429, `6th attempt with rotated XFF should STILL be 429, got ${blocked.status}`);
     assert.ok(Number(blocked.headers.get("retry-after")) > 0, "Missing Retry-After header on 429");
+
+    // Verify /api/system/auth delegates to same rate-limit & session handler
+    const blockedViaSystem = await api("/api/system/auth", {
+      method: "POST",
+      headers: { "x-forwarded-for": "203.0.113.100" },
+      body: { username: rateUser, password: "wrong-password-123" },
+    });
+    assert.equal(blockedViaSystem.status, 429, `/api/system/auth must share rate limit, got ${blockedViaSystem.status}`);
+
+    // Strict iat/exp max-TTL check using live SESSION_SECRET
+    const secret = process.env.SESSION_SECRET || "";
+    if (secret.length >= 32) {
+      const adminUser = await prisma.user.findUnique({ where: { username: "suixinxi" } });
+      const key = crypto.createHash("sha256").update(secret, "utf8").digest();
+      const signToken = (payloadObj) => {
+        const b64 = Buffer.from(JSON.stringify(payloadObj), "utf8").toString("base64url");
+        const sig = crypto.createHmac("sha256", key).update(`session:${b64}`, "utf8").digest("base64url");
+        return `sc_session=${b64}.${sig}`;
+      };
+      const now = Math.floor(Date.now() / 1000);
+      // 24h TTL exceeds 8h max TTL -> 401
+      const overlong = await api("/api/orders", { cookie: signToken({ uid: adminUser.id, iat: now, exp: now + 86400, nonce: "a" }) });
+      assert.equal(overlong.status, 401, `Overlong 24h TTL token should be 401, got ${overlong.status}`);
+      // Future iat (+3600s) -> 401
+      const futureIat = await api("/api/orders", { cookie: signToken({ uid: adminUser.id, iat: now + 3600, exp: now + 7200, nonce: "b" }) });
+      assert.equal(futureIat.status, 401, `Future iat token should be 401, got ${futureIat.status}`);
+      // Non-integer exp -> 401
+      const floatExp = await api("/api/orders", { cookie: signToken({ uid: adminUser.id, iat: now, exp: now + 100.5, nonce: "c" }) });
+      assert.equal(floatExp.status, 401, `Float exp token should be 401, got ${floatExp.status}`);
+    }
   });
 
   // Log in all 5 seeded roles
@@ -212,7 +256,21 @@ async function main() {
       const r = await api(p, { cookie: operator.cookie });
       assert.equal(r.status, 200, `OPERATOR ${p} expected 200, got ${r.status}`);
     }
-    for (const p of ["/api/finance", "/api/system/users", "/api/system/roles"]) {
+    // OPERATOR (content:*) can read marketing whitelist from /api/finance without any financial ledger/summary/budgets
+    const opFin = await api("/api/finance", { cookie: operator.cookie });
+    assert.equal(opFin.status, 200, `OPERATOR marketing whitelist /api/finance expected 200, got ${opFin.status}`);
+    assert.ok(Array.isArray(opFin.json?.campaigns) && Array.isArray(opFin.json?.reviews), "OPERATOR marketing payload missing campaigns/reviews");
+    assert.equal(opFin.json?.summary, undefined, "OPERATOR must NOT receive finance summary");
+    assert.equal(opFin.json?.ledger, undefined, "OPERATOR must NOT receive finance ledger");
+    assert.equal(opFin.json?.budgets, undefined, "OPERATOR must NOT receive finance budgets");
+    const opFinWrite = await api("/api/finance", {
+      method: "POST",
+      cookie: operator.cookie,
+      body: { period: "2026-12", subject: "越权科目", budgetAmt: 10 },
+    });
+    assert.equal(opFinWrite.status, 403, `OPERATOR POST /api/finance expected 403, got ${opFinWrite.status}`);
+
+    for (const p of ["/api/system/users", "/api/system/roles"]) {
       const r = await api(p, { cookie: operator.cookie });
       assert.equal(r.status, 403, `OPERATOR ${p} expected 403, got ${r.status}`);
     }
@@ -605,12 +663,12 @@ async function main() {
   // 7. Live Account Disable & Live Role Revocation
   await runCase("7. Live account disable & live role permission revocation", async () => {
     const tempRole = await prisma.role.create({
-      data: { roleName: "临时测试角色", roleKey: "E2E_TEMP_ROLE", description: "E2E 临时测试角色", permissions: "finance:view", status: "ACTIVE" },
+      data: { roleName: "临时测试角色", roleKey: "E2E_TEMP_ROLE", description: "E2E 临时测试角色", permissions: "finance:read", status: "ACTIVE" },
     });
     await prisma.user.update({ where: { username: "cs_zhao" }, data: { role: tempRole.roleKey } });
 
     const allowed = await api("/api/finance", { cookie: service.cookie });
-    assert.equal(allowed.status, 200, "Temp role with finance:view should access /api/finance");
+    assert.equal(allowed.status, 200, "Temp role with finance:read should access /api/finance");
 
     // Revoke permission live in DB -> existing cookie immediately gets 403
     await prisma.role.update({ where: { id: tempRole.id }, data: { permissions: "trade:review" } });
@@ -664,6 +722,285 @@ async function main() {
     assert.ok(shell.includes('role="dialog"') && shell.includes('aria-modal="true"'), "AdminShell missing accessible mobile drawer dialog");
     const drawer = fs.readFileSync(path.join(process.cwd(), "src/components/admin/AiAssistantDrawer.tsx"), "utf8");
     assert.ok(drawer.includes("chatAbortControllerRef") && drawer.includes("actionAbortControllerRef"), "AiAssistantDrawer must split chat/action AbortControllers");
+  });
+
+  // 9. Agent 5 Field-Scoped RBAC (dashboard-only without financials, finance:read cannot write) + legacy /api/modules 410
+  await runCase("9. Dashboard-only field redaction, finance-reader write block & legacy /api/modules 410", async () => {
+    const dashOnlyRole = await prisma.role.create({
+      data: { roleName: "看板只读角色", roleKey: "E2E_DASH_ONLY", description: "仅看板", permissions: "dashboard:view", status: "ACTIVE" },
+    });
+    const finReadRole = await prisma.role.create({
+      data: { roleName: "财务只读角色", roleKey: "E2E_FIN_READ", description: "仅财务只读", permissions: "finance:read", status: "ACTIVE" },
+    });
+
+    // Test dashboard:view-only role
+    await prisma.user.update({ where: { username: "cs_zhao" }, data: { role: dashOnlyRole.roleKey } });
+    const dashRes = await api("/api/dashboard", { cookie: service.cookie });
+    assert.equal(dashRes.status, 200, `dashboard:view-only expected 200, got ${dashRes.status}`);
+    assert.equal(dashRes.json?.financialsRestricted, true, "dashboard:view-only must have financialsRestricted=true");
+    assert.equal(dashRes.json?.kpis?.totalSales, null, "dashboard:view-only must redact totalSales");
+    assert.equal(dashRes.json?.kpis?.receivable, null, "dashboard:view-only must redact receivable");
+
+    // Test finance:read-only role
+    await prisma.user.update({ where: { username: "cs_zhao" }, data: { role: finReadRole.roleKey } });
+    const finGet = await api("/api/finance", { cookie: service.cookie });
+    assert.equal(finGet.status, 200, `finance:read expected 200 on GET /api/finance, got ${finGet.status}`);
+    assert.ok(finGet.json?.summary && typeof finGet.json.summary.totalRevenue === "number", "finance:read should see summary");
+    const finPost = await api("/api/finance", {
+      method: "POST",
+      cookie: service.cookie,
+      body: { period: "2026-12", subject: "只读越权测试", budgetAmt: 50 },
+    });
+    assert.equal(finPost.status, 403, `finance:read POST /api/finance expected 403, got ${finPost.status}`);
+
+    // Restore cs_zhao
+    await prisma.user.update({ where: { username: "cs_zhao" }, data: { role: "SERVICE" } });
+    await prisma.role.delete({ where: { id: dashOnlyRole.id } });
+    await prisma.role.delete({ where: { id: finReadRole.id } });
+
+    // Legacy /api/modules write endpoints return 410 GONE even for ADMIN
+    const modPost = await api("/api/modules", { method: "POST", cookie: admin.cookie, body: { type: "products", name: "x" } });
+    assert.equal(modPost.status, 410, `Legacy POST /api/modules expected 410, got ${modPost.status}`);
+    const modPatch = await api("/api/modules", { method: "PATCH", cookie: admin.cookie, body: { type: "products", id: "x" } });
+    assert.equal(modPatch.status, 410, `Legacy PATCH /api/modules expected 410, got ${modPatch.status}`);
+  });
+
+  // 10. Discounted 139+139+299=577 paid 527.00 (forward, reverse & same-SKU multi-partial)
+  await runCase("10. Discounted 527.00 refund allocation (forward, reverse & same-SKU multi-partial)", async () => {
+    const prods = await prisma.product.findMany({ where: { status: "ON_SALE" }, take: 3 });
+    assert.equal(prods.length, 3);
+    const [p1, p2, p3] = prods;
+
+    async function run527Order(reverseOrder) {
+      const ord = await prisma.order.create({
+        data: {
+          orderNo: `ORD-527-${reverseOrder ? "REV" : "FWD"}-${Date.now()}`,
+          userId: buyer.data.user.id,
+          customerName: buyer.data.user.nickname,
+          channel: "自营商城",
+          paymentMethod: "微信支付",
+          region: "华东区",
+          totalAmount: 527.0,
+          status: "COMPLETED",
+          items: {
+            create: [
+              { productId: p1.id, productName: p1.name, spec: p1.spec || "S", quantity: 1, unitPrice: 139.0 },
+              { productId: p2.id, productName: p2.name, spec: p2.spec || "M", quantity: 1, unitPrice: 139.0 },
+              { productId: p3.id, productName: p3.name, spec: p3.spec || "L", quantity: 1, unitPrice: 299.0 },
+            ],
+          },
+        },
+        include: { items: true },
+      });
+      const seq = reverseOrder ? [...ord.items].reverse() : [...ord.items];
+      let sumCents = 0;
+      for (const it of seq) {
+        const created = await api("/api/after-sales", {
+          method: "POST",
+          cookie: buyer.cookie,
+          body: { orderId: ord.id, itemId: it.id, quantity: 1, refundType: "REFUND_ONLY", reason: "527折扣分摊测试" },
+        });
+        assert.equal(created.status, 201, `527 item refund failed: ${created.status} ${created.text}`);
+        sumCents += Math.round(created.json.afterSale.refundAmount * 100);
+        const app = await api("/api/after-sales", {
+          method: "PATCH",
+          cookie: service.cookie,
+          body: { id: created.json.afterSale.id, status: "COMPLETED" },
+        });
+        assert.equal(app.status, 200);
+      }
+      assert.equal(sumCents, 52700, `Expected exact 52700 cents (${reverseOrder ? "reverse" : "forward"}), got ${sumCents}`);
+      const finalOrd = await prisma.order.findUnique({ where: { id: ord.id } });
+      assert.equal(finalOrd.status, "CLOSED", "Order should close after full 527.00 refund");
+    }
+
+    await run527Order(false);
+    await run527Order(true);
+
+    // Same-SKU qty=2 partial refund 1 + 1 on discounted 100.01 total -> exact 10001 cents
+    const multiQtyOrd = await prisma.order.create({
+      data: {
+        orderNo: `ORD-MULTI-${Date.now()}`,
+        userId: buyer.data.user.id,
+        customerName: buyer.data.user.nickname,
+        channel: "自营商城",
+        paymentMethod: "微信支付",
+        region: "华东区",
+        totalAmount: 100.01,
+        status: "COMPLETED",
+        items: {
+          create: [{ productId: p1.id, productName: p1.name, spec: "XL", quantity: 2, unitPrice: 60.0 }],
+        },
+      },
+      include: { items: true },
+    });
+    const mqItem = multiQtyOrd.items[0];
+    const mq1 = await api("/api/after-sales", {
+      method: "POST",
+      cookie: buyer.cookie,
+      body: { orderId: multiQtyOrd.id, itemId: mqItem.id, quantity: 1, refundType: "REFUND_ONLY", reason: "同SKU第1件" },
+    });
+    assert.equal(mq1.status, 201);
+    const mq2 = await api("/api/after-sales", {
+      method: "POST",
+      cookie: buyer.cookie,
+      body: { orderId: multiQtyOrd.id, itemId: mqItem.id, quantity: 1, refundType: "REFUND_ONLY", reason: "同SKU第2件" },
+    });
+    assert.equal(mq2.status, 201);
+    const mqSumCents = Math.round(mq1.json.afterSale.refundAmount * 100) + Math.round(mq2.json.afterSale.refundAmount * 100);
+    assert.equal(mqSumCents, 10001, `Same-SKU 1+1 partial refund expected 10001 cents, got ${mqSumCents}`);
+  });
+
+  // 11. Partial pre-shipment refund (refund A, ship remaining B) + pending after-sale guard + cross-user AI draft replay block
+  await runCase("11. Refund-A-ship-B remaining fulfillment, pending guard & cross-user AI draft replay block", async () => {
+    const prodA = await prisma.product.create({
+      data: {
+        skuCode: `E2E-REFA-${Date.now()}`,
+        name: "退A发B测试品A",
+        category: "鞋靴",
+        brand: "测试",
+        spec: "A",
+        price: 100,
+        originalPrice: 120,
+        costPrice: 50,
+        stock: 20,
+        safetyStock: 2,
+        status: "ON_SALE",
+        warehouse: "华东仓",
+      },
+    });
+    const prodB = await prisma.product.create({
+      data: {
+        skuCode: `E2E-SHIPB-${Date.now()}`,
+        name: "退A发B测试品B",
+        category: "鞋靴",
+        brand: "测试",
+        spec: "B",
+        price: 200,
+        originalPrice: 220,
+        costPrice: 100,
+        stock: 30,
+        safetyStock: 2,
+        status: "ON_SALE",
+        warehouse: "华东仓",
+      },
+    });
+
+    const ord = await prisma.order.create({
+      data: {
+        orderNo: `ORD-REFAB-${Date.now()}`,
+        userId: buyer.data.user.id,
+        customerName: buyer.data.user.nickname,
+        channel: "自营商城",
+        paymentMethod: "微信支付",
+        region: "华东区",
+        totalAmount: 500,
+        status: "PENDING_SHIP",
+        items: {
+          create: [
+            { productId: prodA.id, productName: prodA.name, spec: "A", quantity: 1, unitPrice: 100 },
+            { productId: prodB.id, productName: prodB.name, spec: "B", quantity: 2, unitPrice: 200 },
+          ],
+        },
+      },
+      include: { items: true },
+    });
+    const itemA = ord.items.find((i) => i.productId === prodA.id);
+
+    // Pre-deduct stock ledgers for both A (-1) and B (-2)
+    await prisma.stockLedger.createMany({
+      data: [
+        {
+          ledgerNo: `SL-AB-A-${Date.now()}`,
+          skuCode: prodA.skuCode,
+          productName: prodA.name,
+          warehouse: prodA.warehouse,
+          changeType: "ORDER_DEDUCT",
+          delta: -1,
+          balanceAfter: 20,
+          refNo: ord.orderNo,
+          operator: "system",
+        },
+        {
+          ledgerNo: `SL-AB-B-${Date.now()}`,
+          skuCode: prodB.skuCode,
+          productName: prodB.name,
+          warehouse: prodB.warehouse,
+          changeType: "ORDER_DEDUCT",
+          delta: -2,
+          balanceAfter: 30,
+          refNo: ord.orderNo,
+          operator: "system",
+        },
+      ],
+    });
+
+    // Submit PENDING refund for A -> both warehouse shipment AND /api/orders PATCH MUST block!
+    const refA = await api("/api/after-sales", {
+      method: "POST",
+      cookie: buyer.cookie,
+      body: { orderId: ord.id, itemId: itemA.id, quantity: 1, refundType: "REFUND_ONLY", reason: "发前退A" },
+    });
+    assert.equal(refA.status, 201);
+
+    const shipWhilePending = await api("/api/warehouse/shipments", {
+      method: "PATCH",
+      cookie: warehouse.cookie,
+      body: { id: ord.id, carrier: "顺丰速运", trackingNo: `SF-PEND-${Date.now()}` },
+    });
+    assert.ok([400, 409].includes(shipWhilePending.status), `Warehouse ship must block PENDING after-sale, got ${shipWhilePending.status}`);
+
+    const ordShipWhilePending = await api("/api/orders", {
+      method: "PATCH",
+      cookie: operator.cookie,
+      body: { id: ord.id, status: "COMPLETED", carrier: "顺丰速运" },
+    });
+    assert.ok([400, 409].includes(ordShipWhilePending.status), `/api/orders PATCH must block PENDING after-sale, got ${ordShipWhilePending.status}`);
+
+    // Approve refund A (restocks prodA from 20 -> 21)
+    const appA = await api("/api/after-sales", {
+      method: "PATCH",
+      cookie: service.cookie,
+      body: { id: refA.json.afterSale.id, status: "COMPLETED" },
+    });
+    assert.equal(appA.status, 200);
+    const prodAAfterRef = await prisma.product.findUnique({ where: { id: prodA.id } });
+    assert.equal(prodAAfterRef.stock, 21, `prodA should restock to 21, got ${prodAAfterRef.stock}`);
+
+    // Now ship remaining item B via warehouse/shipments -> MUST succeed, prodA stays 21, prodB stays 30 (already deducted)
+    const shipB = await api("/api/warehouse/shipments", {
+      method: "PATCH",
+      cookie: warehouse.cookie,
+      body: { id: ord.id, carrier: "顺丰速运", trackingNo: `SF-SHIPB-${Date.now()}` },
+    });
+    assert.equal(shipB.status, 200, `Shipping remaining B after refunding A failed: ${shipB.status} ${shipB.text}`);
+
+    const prodAFinal = await prisma.product.findUnique({ where: { id: prodA.id } });
+    const prodBFinal = await prisma.product.findUnique({ where: { id: prodB.id } });
+    assert.equal(prodAFinal.stock, 21, `prodA must NOT be re-deducted when shipping B, got ${prodAFinal.stock}`);
+    assert.equal(prodBFinal.stock, 30, `prodB must NOT be double-deducted, got ${prodBFinal.stock}`);
+
+    // Cross-user AI draft replay block: ADMIN issues draft, OPERATOR cannot confirm it
+    const adminDraft = await api("/api/ai/chat", {
+      method: "POST",
+      cookie: admin.cookie,
+      body: { message: "帮我生成低库存补货采购单草稿", pageContext: "采购管理" },
+    });
+    assert.equal(adminDraft.status, 200);
+    const draft = adminDraft.json?.pendingAction;
+    if (draft?.draftToken) {
+      const replayByOp = await api("/api/ai/action", {
+        method: "POST",
+        cookie: operator.cookie,
+        body: {
+          actionId: draft.actionId,
+          draftToken: draft.draftToken,
+          type: draft.type,
+          items: draft.items.map((i) => ({ skuCode: i.skuCode, quantity: i.quantity, expectedDate: i.expectedDate })),
+        },
+      });
+      assert.equal(replayByOp.status, 403, `Cross-user AI draft replay expected 403, got ${replayByOp.status}`);
+    }
   });
 
   console.log(`\nALL ${results.length}/${results.length} STAGING INTEGRATION E2E SUITES PASSED.`);

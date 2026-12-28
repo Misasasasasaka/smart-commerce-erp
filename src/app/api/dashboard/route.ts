@@ -1,6 +1,6 @@
 import { NextRequest, NextResponse } from "next/server";
 import { prisma } from "@/lib/prisma";
-import { requireAuthAndPermission } from "@/lib/auth";
+import { hasAnyRequiredPermission, requireAuthAndPermission } from "@/lib/auth";
 import {
   buildCompletedRefundCentsByOrder,
   buildTimeBuckets,
@@ -48,14 +48,19 @@ const PO_STATUS_TEXT: Record<string, { label: string; tone: PendingBusinessItem[
 
 export async function GET(req: NextRequest) {
   try {
-    const authResult = await requireAuthAndPermission(req, []);
-    if (!authResult.ok) return authResult.response;
-    if (authResult.auth.user.role === "BUYER") {
-      return NextResponse.json(
-        { error: "权限不足：买家账号不可访问后台经营看板", code: "FORBIDDEN" },
-        { status: 403 }
-      );
-    }
+    const authCheck = await requireAuthAndPermission(req, [
+      "dashboard:view",
+      "dashboard:*",
+      "finance:read",
+      "finance:*",
+    ]);
+    if (!authCheck.ok) return authCheck.response;
+
+    const { user, permissions } = authCheck.auth;
+    const canViewFinancials = hasAnyRequiredPermission(permissions, [
+      "finance:read",
+      "finance:*",
+    ]);
 
     const { searchParams } = new URL(req.url);
     const parsedRange = parseTimeRange(searchParams.get("range"));
@@ -109,11 +114,12 @@ export async function GET(req: NextRequest) {
     const totalPurchase = sumAmounts(
       scopedPOs.filter((p) => ["PURCHASING", "ARRIVED", "COMPLETED"].includes(p.status)).map((p) => p.amount)
     );
-    // 统一退款口径：仅 COMPLETED 计入已发生退款支出（按退款审批完成时间 updatedAt 归属账期）；PENDING 单独作为待审核负债/待办
-    const completedScopedRefunds = afterSales.filter(
-      (a) => a.status === "COMPLETED" && a.updatedAt >= rangeStart
+    // 统一退款口径：仅 COMPLETED 计入已发生退款支出；PENDING 单独作为待审核负债/待办
+    const totalRefund = sumAmounts(
+      afterSales
+        .filter((a) => a.status === "COMPLETED" && a.updatedAt >= rangeStart)
+        .map((a) => a.refundAmount)
     );
-    const totalRefund = sumAmounts(completedScopedRefunds.map((a) => a.refundAmount));
     const pendingRefundAmount = sumAmounts(
       scopedAfterSales.filter((a) => a.status === "PENDING").map((a) => a.refundAmount)
     );
@@ -274,21 +280,39 @@ export async function GET(req: NextRequest) {
       inventory: pendingItems.filter((i) => i.category === "inventory").length,
     };
 
+    const safePendingItems = canViewFinancials
+      ? pendingItems
+      : pendingItems.map((item) => ({ ...item, amount: null }));
+
+    const safeActivities = canViewFinancials
+      ? activities
+      : activities.filter((a) => a.type !== "FINANCE");
+
+    const safeCampaigns = canViewFinancials
+      ? campaigns
+      : campaigns.map(({ budget: _omitBudget, ...rest }) => rest);
+
     return NextResponse.json({
       range,
       updatedAt: now.toISOString(),
-      kpis: {
-        totalSales,
-        totalPurchase,
-        inventoryAsset,
-        receivable,
-        totalOrders: scopedOrders.length,
-        totalRefund,
-        pendingRefundAmount,
-        grossMargin,
-        netSales: round2(totalSales - totalRefund),
+      financialsRestricted: !canViewFinancials,
+      operator: {
+        username: user.username,
+        nickname: user.nickname,
+        role: user.role,
       },
-      salesTrend,
+      kpis: {
+        totalSales: canViewFinancials ? totalSales : null,
+        totalPurchase: canViewFinancials ? totalPurchase : null,
+        inventoryAsset: canViewFinancials ? inventoryAsset : null,
+        receivable: canViewFinancials ? receivable : null,
+        totalOrders: scopedOrders.length,
+        totalRefund: canViewFinancials ? totalRefund : null,
+        pendingRefundAmount: canViewFinancials ? pendingRefundAmount : null,
+        grossMargin: canViewFinancials ? grossMargin : null,
+        netSales: canViewFinancials ? round2(totalSales - totalRefund) : null,
+      },
+      salesTrend: canViewFinancials ? salesTrend : [],
       stockAlerts: {
         highStockCount,
         lowStockCount,
@@ -302,20 +326,20 @@ export async function GET(req: NextRequest) {
         afterSalesPending: afterSales.filter((a) => a.status === "PENDING").length,
         ordersToAudit: orders.filter((o) => o.status === "PENDING_AUDIT").length,
       },
-      pendingItems,
+      pendingItems: safePendingItems,
       pendingCounts,
       recentOrders: scopedOrders.slice(0, 6).map((o) => ({
         id: o.id,
         orderNo: o.orderNo,
         customerName: o.customerName,
-        totalAmount: round2(o.totalAmount),
+        totalAmount: canViewFinancials ? round2(o.totalAmount) : null,
         status: o.status,
         salesRep: o.salesRep,
         channel: o.channel,
         createdAt: o.createdAt.toISOString(),
       })),
-      activities,
-      campaigns,
+      activities: safeActivities,
+      campaigns: safeCampaigns,
     });
   } catch (error) {
     console.error("GET /api/dashboard failed:", error);

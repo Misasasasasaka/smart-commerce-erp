@@ -1,6 +1,6 @@
 "use client";
 
-import React, { useCallback, useEffect, useState } from "react";
+import React, { useCallback, useEffect, useRef, useState } from "react";
 import Link from "next/link";
 import { useParams, useRouter } from "next/navigation";
 import {
@@ -16,7 +16,7 @@ import {
   Star,
   Truck,
 } from "lucide-react";
-import { useCart } from "@/components/store/CartContext";
+import { getMaxPurchasableQty, MAX_CART_ITEM_QTY, useCart } from "@/components/store/CartContext";
 import { formatCurrency, formatDateTime } from "@/lib/format";
 
 interface ProductDetail {
@@ -75,34 +75,69 @@ export default function ProductDetailPage() {
   const router = useRouter();
   const { addItem } = useCart();
 
+  const routeProductId = typeof params?.id === "string" ? params.id : "";
   const [data, setData] = useState<ProductDetailResponse | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [qty, setQty] = useState(1);
 
+  const requestGenRef = useRef(0);
+  const activeProductIdRef = useRef("");
+  const abortControllerRef = useRef<AbortController | null>(null);
+
   const load = useCallback(async () => {
-    if (!params?.id) return;
-    setLoading(true);
+    if (!routeProductId) return;
+    abortControllerRef.current?.abort();
+    const controller = new AbortController();
+    abortControllerRef.current = controller;
+
+    const reqGen = ++requestGenRef.current;
+    activeProductIdRef.current = routeProductId;
+
+    // 切换商品路由时立即清空旧商品状态，杜绝慢响应覆盖或误购上一个商品
+    setData(null);
     setError(null);
+    setLoading(true);
+    setQty(1);
+
     try {
-      const res = await fetch(`/api/store/products/${encodeURIComponent(params.id)}`, {
+      const res = await fetch(`/api/store/products/${encodeURIComponent(routeProductId)}`, {
         cache: "no-store",
+        signal: controller.signal,
       });
-      const json = await res.json();
+      const json = await res.json().catch(() => ({}));
+      if (requestGenRef.current !== reqGen || activeProductIdRef.current !== routeProductId) {
+        return;
+      }
       if (!res.ok) {
         throw new Error(json.error || "商品加载失败");
+      }
+      if (!json?.product || json.product.id !== routeProductId) {
+        throw new Error("商品数据与当前页面不匹配，请重新加载");
       }
       setData(json);
       setQty(1);
     } catch (e) {
+      if (e instanceof Error && e.name === "AbortError") {
+        return;
+      }
+      if (requestGenRef.current !== reqGen || activeProductIdRef.current !== routeProductId) {
+        return;
+      }
+      setData(null);
       setError(e instanceof Error ? e.message : "加载商品详情失败");
     } finally {
-      setLoading(false);
+      if (requestGenRef.current === reqGen && activeProductIdRef.current === routeProductId) {
+        setLoading(false);
+      }
     }
-  }, [params?.id]);
+  }, [routeProductId]);
 
   useEffect(() => {
-    load();
+    void load();
+    return () => {
+      abortControllerRef.current?.abort();
+    };
   }, [load]);
 
   if (loading) {
@@ -120,7 +155,7 @@ export default function ProductDetailPage() {
     );
   }
 
-  if (error || !data) {
+  if (error || !data || data.product.id !== routeProductId) {
     return (
       <main className="max-w-4xl mx-auto px-4 sm:px-6 py-12">
         <div className="saas-card p-10 text-center space-y-4">
@@ -150,11 +185,17 @@ export default function ProductDetailPage() {
   }
 
   const { product, brandInfo, reviews, reviewStats, relatedProducts } = data;
-  const canBuy = product.status === "ON_SALE" && product.stock > 0;
+  const maxBuyQty = getMaxPurchasableQty(product.stock);
+  const canBuy =
+    !loading &&
+    product.id === routeProductId &&
+    product.status === "ON_SALE" &&
+    maxBuyQty > 0;
+  const safeQty = Math.max(1, Math.min(Math.max(1, maxBuyQty), qty));
   const savings = Math.max(0, Number((product.originalPrice - product.price).toFixed(2)));
 
   function handleAddToCart() {
-    if (!canBuy) return;
+    if (!canBuy || product.id !== routeProductId) return;
     addItem({
       productId: product.id,
       skuCode: product.skuCode,
@@ -165,12 +206,12 @@ export default function ProductDetailPage() {
       originalPrice: product.originalPrice,
       stock: product.stock,
       imageEmoji: product.imageEmoji,
-      quantity: qty,
+      quantity: safeQty,
     });
   }
 
   function handleBuyNow() {
-    if (!canBuy) return;
+    if (!canBuy || product.id !== routeProductId) return;
     const res = addItem({
       productId: product.id,
       skuCode: product.skuCode,
@@ -181,7 +222,7 @@ export default function ProductDetailPage() {
       originalPrice: product.originalPrice,
       stock: product.stock,
       imageEmoji: product.imageEmoji,
-      quantity: qty,
+      quantity: safeQty,
     });
     if (res.ok) {
       router.push("/store/cart");
@@ -319,24 +360,29 @@ export default function ProductDetailPage() {
                   <input
                     type="number"
                     min={1}
-                    max={Math.max(1, product.stock)}
-                    value={qty}
+                    max={Math.max(1, maxBuyQty)}
+                    value={safeQty}
                     onChange={(e) => {
                       const val = Math.floor(Number(e.target.value) || 1);
-                      setQty(Math.max(1, Math.min(Math.max(1, product.stock), val)));
+                      setQty(Math.max(1, Math.min(Math.max(1, maxBuyQty), val)));
                     }}
-                    className="w-14 text-center text-sm font-semibold bg-transparent text-[var(--el-text-color-primary)] focus:outline-none"
+                    className="w-16 text-center text-sm font-semibold bg-transparent text-[var(--el-text-color-primary)] focus:outline-none"
                   />
                   <button
                     type="button"
-                    onClick={() => setQty((q) => Math.min(product.stock, q + 1))}
-                    disabled={!canBuy || qty >= product.stock}
+                    onClick={() => setQty((q) => Math.min(Math.max(1, maxBuyQty), q + 1))}
+                    disabled={!canBuy || safeQty >= maxBuyQty}
                     aria-label="增加数量"
                     className="px-3 py-2 text-[var(--el-text-color-regular)] disabled:opacity-40 hover:bg-[var(--el-fill-color-light)]"
                   >
                     <Plus className="w-3.5 h-3.5" />
                   </button>
                 </div>
+                {product.stock > MAX_CART_ITEM_QTY && (
+                  <span className="text-[11px] text-[var(--el-text-color-secondary)]">
+                    单次限购 {MAX_CART_ITEM_QTY} 件
+                  </span>
+                )}
               </div>
 
               <div className="text-xs flex items-center gap-1.5">

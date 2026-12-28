@@ -26,6 +26,19 @@ type ShipmentMode =
   | "SHIPPED_WITH_OUTBOUND"
   | "BACKFILL_TRACKING";
 
+interface AfterSaleRecord {
+  id: string;
+  refundNo: string;
+  orderItemId: string | null;
+  productId: string | null;
+  skuCode: string | null;
+  productName: string;
+  quantity: number;
+  refundAmount: number;
+  refundType: string;
+  status: string;
+}
+
 interface OrderWithItemsAndRefunds {
   id: string;
   orderNo: string;
@@ -41,19 +54,62 @@ interface OrderWithItemsAndRefunds {
     id: string;
     productId: string;
     productName: string;
+    spec?: string;
+    unitPrice?: number;
     quantity: number;
     product: {
       id: string;
       skuCode: string;
       warehouse: string;
       stock: number;
+      unit?: string;
     };
   }>;
-  afterSales: Array<{
-    id: string;
-    status: string;
-    refundAmount: number;
-  }>;
+  afterSales: AfterSaleRecord[];
+}
+
+interface EffectiveOrderItemPlan {
+  itemId: string;
+  productId: string;
+  skuCode: string;
+  productName: string;
+  warehouse: string;
+  orderedQty: number;
+  refundedQty: number;
+  effectiveQty: number;
+}
+
+interface EffectiveSkuAggregate {
+  productId: string;
+  productName: string;
+  warehouse: string;
+  orderedQty: number;
+  refundedQty: number;
+  effectiveQty: number;
+}
+
+interface OrderShipmentItemPlan {
+  itemPlans: EffectiveOrderItemPlan[];
+  effectiveSkuTotals: Map<string, EffectiveSkuAggregate>;
+  totalOrderedQty: number;
+  totalRefundedQty: number;
+  totalEffectiveQty: number;
+  hasPendingAfterSale: boolean;
+  hasAmbiguousAfterSale: boolean;
+  ambiguousRefundNos: string[];
+  hasPartialCompletedRefund: boolean;
+  allItemsRefunded: boolean;
+  fullRefunded: boolean;
+}
+
+interface UncoveredSkuItem {
+  skuCode: string;
+  productId: string;
+  productName: string;
+  warehouse: string;
+  orderedQty: number;
+  coveredQty: number;
+  remainingQty: number;
 }
 
 function toCents(amount: number): number {
@@ -78,25 +134,134 @@ function isOrderFullyRefunded(order: {
   return totalCents > 0 && refundedCents >= totalCents;
 }
 
-function aggregateOrderSkuTotals(order: OrderWithItemsAndRefunds) {
-  const skuTotals = new Map<
-    string,
-    { productId: string; productName: string; warehouse: string; quantity: number }
-  >();
-  for (const item of order.items) {
-    const prev = skuTotals.get(item.product.skuCode);
-    if (prev) {
-      prev.quantity += item.quantity;
-    } else {
-      skuTotals.set(item.product.skuCode, {
-        productId: item.product.id,
-        productName: item.productName,
-        warehouse: item.product.warehouse,
-        quantity: item.quantity,
+function serializeAfterSaleSnapshot(
+  afterSales: Array<{ id: string; status: string; quantity: number; refundAmount: number }>
+): string {
+  return afterSales
+    .map((a) => `${a.id}:${a.status}:${a.quantity}:${toCents(a.refundAmount)}`)
+    .sort()
+    .join("|");
+}
+
+/**
+ * 基于原生 AfterSale.orderItemId / productId / skuCode 逐明细计算已完成退款数量与剩余有效可发数量：
+ * - 优先精确匹配 orderItemId；
+ * - 其次匹配稳定 productId / skuCode（若两者同时提供必须一致，且仅在唯一命中 1 条 OrderItem 时归属）；
+ * - 缺少稳定绑定（旧模糊记录）、悬空绑定、多行歧义或超量退款均按 fail-closed 拦截，绝不按模糊商品名猜测。
+ */
+function buildOrderShipmentItemPlan(order: OrderWithItemsAndRefunds): OrderShipmentItemPlan {
+  const fullRefunded = isOrderFullyRefunded(order);
+  const pendingAfterSales = order.afterSales.filter((a) => a.status === "PENDING");
+  const completedAfterSales = order.afterSales.filter((a) => a.status === "COMPLETED");
+
+  const refundedByItemId = new Map<string, number>();
+  const ambiguousRefundNos: string[] = [];
+
+  for (const a of completedAfterSales) {
+    if (!Number.isInteger(a.quantity) || a.quantity <= 0) {
+      ambiguousRefundNos.push(a.refundNo);
+      continue;
+    }
+
+    let matchedItem: OrderWithItemsAndRefunds["items"][number] | null = null;
+
+    if (a.orderItemId) {
+      const byId = order.items.find((it) => it.id === a.orderItemId) || null;
+      if (byId) {
+        const productOk = !a.productId || byId.productId === a.productId;
+        const skuOk = !a.skuCode || byId.product.skuCode === a.skuCode;
+        if (productOk && skuOk) {
+          matchedItem = byId;
+        }
+      }
+    } else if (a.productId || a.skuCode) {
+      const matches = order.items.filter((it) => {
+        const productOk = !a.productId || it.productId === a.productId;
+        const skuOk = !a.skuCode || it.product.skuCode === a.skuCode;
+        return productOk && skuOk;
       });
+      if (matches.length === 1) {
+        matchedItem = matches[0];
+      }
+    }
+
+    if (!matchedItem) {
+      // 旧模糊记录或无法唯一归属：严格 fail-closed
+      ambiguousRefundNos.push(a.refundNo);
+      continue;
+    }
+
+    refundedByItemId.set(matchedItem.id, (refundedByItemId.get(matchedItem.id) || 0) + a.quantity);
+  }
+
+  const itemPlans: EffectiveOrderItemPlan[] = [];
+  const effectiveSkuTotals = new Map<string, EffectiveSkuAggregate>();
+  let totalOrderedQty = 0;
+  let totalRefundedQty = 0;
+  let totalEffectiveQty = 0;
+
+  for (const item of order.items) {
+    const rawRefunded = refundedByItemId.get(item.id) || 0;
+    if (rawRefunded > item.quantity) {
+      ambiguousRefundNos.push(`OVER_REFUND:${item.id}`);
+    }
+    const refundedQty = Math.min(item.quantity, rawRefunded);
+    const effectiveQty = Math.max(0, item.quantity - refundedQty);
+
+    totalOrderedQty += item.quantity;
+    totalRefundedQty += refundedQty;
+    totalEffectiveQty += effectiveQty;
+
+    itemPlans.push({
+      itemId: item.id,
+      productId: item.product.id,
+      skuCode: item.product.skuCode,
+      productName: item.productName,
+      warehouse: item.product.warehouse,
+      orderedQty: item.quantity,
+      refundedQty,
+      effectiveQty,
+    });
+
+    // 仅将仍有剩余有效可发件数（effectiveQty > 0）的明细纳入发货与库存核算；已全退明细彻底剔除
+    if (effectiveQty > 0) {
+      const prev = effectiveSkuTotals.get(item.product.skuCode);
+      if (prev) {
+        prev.orderedQty += item.quantity;
+        prev.refundedQty += refundedQty;
+        prev.effectiveQty += effectiveQty;
+      } else {
+        effectiveSkuTotals.set(item.product.skuCode, {
+          productId: item.product.id,
+          productName: item.productName,
+          warehouse: item.product.warehouse,
+          orderedQty: item.quantity,
+          refundedQty,
+          effectiveQty,
+        });
+      }
     }
   }
-  return skuTotals;
+
+  const hasPendingAfterSale = pendingAfterSales.length > 0;
+  const hasAmbiguousAfterSale = ambiguousRefundNos.length > 0;
+  const allItemsRefunded = order.items.length > 0 && totalEffectiveQty === 0;
+  const hasPartialCompletedRefund =
+    completedAfterSales.length > 0 && !fullRefunded && !allItemsRefunded && !hasAmbiguousAfterSale;
+
+  return {
+    itemPlans,
+    effectiveSkuTotals,
+    totalOrderedQty,
+    totalRefundedQty,
+    totalEffectiveQty,
+    hasPendingAfterSale,
+    hasAmbiguousAfterSale,
+    ambiguousRefundNos,
+    hasPartialCompletedRefund,
+    allItemsRefunded,
+    fullRefunded,
+  };
 }
 
 function buildLegacyCheckoutLogDetail(order: {
@@ -124,70 +289,78 @@ function isLegacyStoreCheckoutOrderShape(order: {
 }
 
 /**
- * 持久库存预扣契约判定：
- * 1. LEDGER_CONFIRMED：StockLedger 中存在对应 refNo === order.orderNo 的 ORDER_DEDUCT/OUTBOUND 流水，
- *    且逐 SKU 累计扣减量覆盖全部订单明细数量；
- * 2. LEGACY_CHECKOUT_EVIDENCE：兼容尚未升级的旧版 POST /api/orders（下单事务已扣 Product.stock 但未写 ORDER_DEDUCT），
- *    仅在订单形态（XL- / 线上商城 / 线上自营 / 单明细）与同事务写入的 ActivityLog（±15s 时间窗）完全吻合时判定为已预扣；
- * 3. UNVERIFIED_MISSING_LEDGER：缺少可靠预扣证据的历史/线下/手工订单，严禁盲目再次扣减库存，必须人工核对确认。
+ * 持久库存预扣契约判定（含售后回库对账）：
+ * 1. 仅针对剩余有效待发 SKU（effectiveQty > 0）核算库存预扣覆盖：
+ *    - grossDeducted = 同订单 ORDER_DEDUCT / OUTBOUND 负向流水累计扣减量
+ *    - restoredQty = 同订单 orderNo 及关联售后单 refundNo 的正向回补流水（INBOUND / ADJUST，delta > 0）累计回库量
+ *    - netDeducted = Math.max(0, grossDeducted - restoredQty)
+ *    - remainingQty = Math.max(0, effectiveQty - netDeducted)
+ * 2. LEDGER_CONFIRMED：所有剩余有效待发 SKU 均满足 netDeducted >= effectiveQty（remainingQty === 0）；
+ * 3. LEGACY_CHECKOUT_EVIDENCE：兼容旧版 POST /api/orders（无 ORDER_DEDUCT 但有 ±15s 同事务 ActivityLog），
+ *    且原始下单量扣除已回补量后仍覆盖 effectiveQty；
+ * 4. UNVERIFIED_MISSING_LEDGER：存在 remainingQty > 0 的未覆盖 SKU，严禁自动扣库，需人工确认且仅扣 remainingQty。
  */
-interface UncoveredSkuItem {
-  skuCode: string;
-  productId: string;
-  productName: string;
-  warehouse: string;
-  orderedQty: number;
-  coveredQty: number;
-  remainingQty: number;
-}
-
 async function resolveOrderStockEvidenceInTx(
   tx: Prisma.TransactionClient,
-  order: OrderWithItemsAndRefunds
+  order: OrderWithItemsAndRefunds,
+  plan: OrderShipmentItemPlan
 ): Promise<{
   evidence: DeductionEvidence;
-  skuTotals: Map<string, { productId: string; productName: string; warehouse: string; quantity: number }>;
   uncoveredItems: UncoveredSkuItem[];
 }> {
-  const skuTotals = aggregateOrderSkuTotals(order);
+  const relatedRefNos = Array.from(
+    new Set([order.orderNo, ...order.afterSales.map((a) => a.refundNo)])
+  );
 
-  const existingLedgers = await tx.stockLedger.findMany({
+  const relatedLedgers = await tx.stockLedger.findMany({
     where: {
-      refNo: order.orderNo,
-      changeType: { in: ["ORDER_DEDUCT", "OUTBOUND"] },
+      refNo: { in: relatedRefNos },
     },
-    select: { skuCode: true, delta: true },
+    select: { refNo: true, skuCode: true, changeType: true, delta: true },
   });
 
-  const deductedQtyBySku = new Map<string, number>();
-  for (const l of existingLedgers) {
-    const deducted = Math.max(0, -l.delta);
-    deductedQtyBySku.set(l.skuCode, (deductedQtyBySku.get(l.skuCode) || 0) + deducted);
+  const grossDeductedBySku = new Map<string, number>();
+  const restoredBySku = new Map<string, number>();
+  let orderDeductLedgerCount = 0;
+
+  for (const l of relatedLedgers) {
+    if (
+      l.refNo === order.orderNo &&
+      (l.changeType === "ORDER_DEDUCT" || l.changeType === "OUTBOUND") &&
+      l.delta < 0
+    ) {
+      orderDeductLedgerCount += 1;
+      grossDeductedBySku.set(l.skuCode, (grossDeductedBySku.get(l.skuCode) || 0) + Math.abs(l.delta));
+    } else if (l.delta > 0) {
+      restoredBySku.set(l.skuCode, (restoredBySku.get(l.skuCode) || 0) + l.delta);
+    }
   }
 
   const uncoveredItems: UncoveredSkuItem[] = [];
-  for (const [skuCode, agg] of Array.from(skuTotals.entries())) {
-    const coveredQty = deductedQtyBySku.get(skuCode) || 0;
-    const remainingQty = Math.max(0, agg.quantity - coveredQty);
+  for (const [skuCode, agg] of Array.from(plan.effectiveSkuTotals.entries())) {
+    const grossDeducted = grossDeductedBySku.get(skuCode) || 0;
+    const restoredQty = restoredBySku.get(skuCode) || 0;
+    const netDeducted = Math.max(0, grossDeducted - restoredQty);
+    const remainingQty = Math.max(0, agg.effectiveQty - netDeducted);
     if (remainingQty > 0) {
       uncoveredItems.push({
         skuCode,
         productId: agg.productId,
         productName: agg.productName,
         warehouse: agg.warehouse,
-        orderedQty: agg.quantity,
-        coveredQty,
+        orderedQty: agg.effectiveQty,
+        coveredQty: netDeducted,
         remainingQty,
       });
     }
   }
 
-  if (skuTotals.size > 0 && uncoveredItems.length === 0) {
-    return { evidence: "LEDGER_CONFIRMED", skuTotals, uncoveredItems: [] };
+  if (plan.effectiveSkuTotals.size > 0 && uncoveredItems.length === 0) {
+    return { evidence: "LEDGER_CONFIRMED", uncoveredItems: [] };
   }
 
   // 兼容旧版 /api/orders 下单路径：未写 ORDER_DEDUCT 但同事务扣减库存并写入了精确匹配的 ActivityLog
-  if (existingLedgers.length === 0 && isLegacyStoreCheckoutOrderShape(order)) {
+  if (orderDeductLedgerCount === 0 && isLegacyStoreCheckoutOrderShape(order)) {
     const expectedDetail = buildLegacyCheckoutLogDetail(order);
     if (expectedDetail) {
       const windowStart = new Date(order.createdAt.getTime() - 15_000);
@@ -202,22 +375,26 @@ async function resolveOrderStockEvidenceInTx(
         select: { id: true },
       });
       if (legacyLog) {
-        return { evidence: "LEGACY_CHECKOUT_EVIDENCE", skuTotals, uncoveredItems: [] };
+        const singleSku = order.items[0].product.skuCode;
+        const agg = plan.effectiveSkuTotals.get(singleSku);
+        const restoredQty = restoredBySku.get(singleSku) || 0;
+        const legacyNetDeducted = Math.max(0, order.items[0].quantity - restoredQty);
+        if (agg && legacyNetDeducted >= agg.effectiveQty) {
+          return { evidence: "LEGACY_CHECKOUT_EVIDENCE", uncoveredItems: [] };
+        }
       }
     }
   }
 
-  return { evidence: "UNVERIFIED_MISSING_LEDGER", skuTotals, uncoveredItems };
+  return { evidence: "UNVERIFIED_MISSING_LEDGER", uncoveredItems };
 }
 
 /**
  * 事务内执行单笔订单发货或已完成订单运单补录：
- * 1. CLOSED / 全额退款 / PENDING_AUDIT 严格拦截；
+ * 1. CLOSED / 全额退款 / 全明细已退 / 待审售后 / 旧模糊售后记录 / PENDING_AUDIT 严格拦截；
  * 2. COMPLETED 且缺 trackingNo：仅补录承运商与运单号，绝不重复扣库存或写负数流水；
- * 3. 待发货订单：先按持久预扣契约校验扣减证据（在 updateMany 之前校验，失败不改变任何状态与库存）：
- *    - LEDGER_CONFIRMED / LEGACY_CHECKOUT_EVIDENCE：直接复用已有预扣，不重扣库存、不写负 OUTBOUND 流水；
- *    - UNVERIFIED_MISSING_LEDGER：未提供人工核对决策时返回 409 MISSING_DEDUCTION_EVIDENCE；
- *      仅当运营员显式传入 DEDUCT_NOW 或 ALREADY_DEDUCTED 时按确认结果执行。
+ * 3. 待发货订单：仅处理剩余有效可发件数（effectiveQty > 0），已退且回库明细绝不再发或扣库；
+ * 4. updateMany 持写锁后二次复核 afterSale 快照，防并发退款与发货竞态（冲突即回滚 409）。
  */
 async function executeOrderShipmentInTx(
   tx: Prisma.TransactionClient,
@@ -234,6 +411,7 @@ async function executeOrderShipmentInTx(
       trackingNo: string;
       stockDeducted: boolean;
       reusedOrderDeduct: boolean;
+      shippedItems: Array<{ skuCode: string; productName: string; quantity: number }>;
     }
   | { ok: false; error: string; code?: string; status: 400 | 409 }
 > {
@@ -243,13 +421,19 @@ async function executeOrderShipmentInTx(
   if (order.status === "CLOSED") {
     return { ok: false, error: "该订单已关闭/取消，不可发货或补录运单", code: "ORDER_CLOSED", status: 400 };
   }
-  if (isOrderFullyRefunded(order)) {
+
+  const plan = buildOrderShipmentItemPlan(order);
+
+  if (plan.fullRefunded) {
     return { ok: false, error: "该订单已完成全额退款，禁止发货", code: "ORDER_FULL_REFUNDED", status: 400 };
+  }
+  if (plan.allItemsRefunded) {
+    return { ok: false, error: "该订单全部商品明细已完成退款，无剩余可发商品", code: "ORDER_ALL_ITEMS_REFUNDED", status: 400 };
   }
 
   const finalTrackingNo = trackingNoInput || generateTrackingNo(carrier);
 
-  // 分支 A：历史已完成但缺少运单号的订单（如由 /admin/orders 直接置为 COMPLETED）——仅补录物流，不扣库存、不写流水
+  // 分支 A：历史已完成但缺少运单号的订单——仅补录物流，不扣库存、不写流水
   if (order.status === "COMPLETED") {
     const updated = await tx.order.updateMany({
       where: {
@@ -282,6 +466,9 @@ async function executeOrderShipmentInTx(
       trackingNo: finalTrackingNo,
       stockDeducted: false,
       reusedOrderDeduct: true,
+      shippedItems: plan.itemPlans
+        .filter((it) => it.effectiveQty > 0)
+        .map((it) => ({ skuCode: it.skuCode, productName: it.productName, quantity: it.effectiveQty })),
     };
   }
 
@@ -290,19 +477,41 @@ async function executeOrderShipmentInTx(
     return { ok: false, error: "该订单尚未通过审核或状态不可发货", code: "INVALID_STATUS", status: 400 };
   }
 
-  // 持久库存预扣契约校验（在更新订单状态前执行，防止无证据订单被盲目扣库存或改状态）
-  const { evidence, uncoveredItems } = await resolveOrderStockEvidenceInTx(tx, order);
+  // 待审售后严格阻发（完结前禁止发货）
+  if (plan.hasPendingAfterSale) {
+    return {
+      ok: false,
+      code: "PENDING_AFTER_SALE",
+      error: `订单【${order.orderNo}】存在待审核的售后/退款申请，审核完结前禁止发货`,
+      status: 400,
+    };
+  }
+
+  // 缺少稳定 orderItemId / productId / skuCode 绑定的历史已完成售后记录：fail-closed
+  if (plan.hasAmbiguousAfterSale) {
+    return {
+      ok: false,
+      code: "AMBIGUOUS_AFTER_SALE",
+      error: `订单【${order.orderNo}】存在缺少稳定明细/SKU 绑定的历史已完成售后记录（${plan.ambiguousRefundNos.join("、")}），无法安全核算剩余可发件数，已按安全策略拦截`,
+      status: 409,
+    };
+  }
+
+  // 持久库存预扣契约校验（仅核算剩余有效待发 SKU，并与已回库流水对账）
+  const { evidence, uncoveredItems } = await resolveOrderStockEvidenceInTx(tx, order, plan);
 
   if (evidence === "UNVERIFIED_MISSING_LEDGER" && !reconciliationDecision) {
     return {
       ok: false,
       code: "MISSING_DEDUCTION_EVIDENCE",
-      error: `订单【${order.orderNo}】缺少逐 SKU 的 ORDER_DEDUCT 预扣流水，且无旧版商城下单扣减证据。为防止二次扣减或漏扣，禁止自动发货；请人工核对后明确选择【确认未扣库存并出库扣减】或【确认历史已扣仅发货】`,
+      error: `订单【${order.orderNo}】剩余待发商品缺少足额的 ORDER_DEDUCT 净预扣流水，且无旧版商城下单扣减证据。为防止二次扣减或漏扣，禁止自动发货；请人工核对后明确选择【确认未扣库存并出库扣减】或【确认历史已扣仅发货】`,
       status: 409,
     };
   }
 
-  // 乐观锁：仅更新尚未录入运单且处于可发货状态的订单
+  const preSnapshot = serializeAfterSaleSnapshot(order.afterSales);
+
+  // 乐观锁：仅更新尚未录入运单且处于可发货状态的订单（写锁生效）
   const updatedCount = await tx.order.updateMany({
     where: {
       id: order.id,
@@ -320,9 +529,18 @@ async function executeOrderShipmentInTx(
     return { ok: false, error: "订单状态已变更，请刷新后重试", code: "CONFLICT", status: 409 };
   }
 
+  // 写锁后二次复核售后快照，防止并发提交/审核售后与发货竞态
+  const latestAfterSales = await tx.afterSale.findMany({
+    where: { orderId: order.id },
+    select: { id: true, status: true, quantity: true, refundAmount: true },
+  });
+  if (serializeAfterSaleSnapshot(latestAfterSales) !== preSnapshot) {
+    throw new Error("CONCURRENT_AFTER_SALE_CHANGE");
+  }
+
   let deductedAny = false;
 
-  // 仅当运营员对无预扣/部分预扣订单显式确认 DEDUCT_NOW 时，逐 SKU 仅对剩余未覆盖数量（orderedQty - coveredQty）执行原子扣减与 OUTBOUND 记账
+  // 仅当运营员对未覆盖/部分覆盖剩余有效明细显式确认 DEDUCT_NOW 时，逐 SKU 仅扣 remainingQty
   if (evidence === "UNVERIFIED_MISSING_LEDGER" && reconciliationDecision === "DEDUCT_NOW") {
     for (const item of uncoveredItems) {
       if (item.remainingQty <= 0) continue;
@@ -362,6 +580,16 @@ async function executeOrderShipmentInTx(
     }
   }
 
+  const shippedItems = plan.itemPlans
+    .filter((it) => it.effectiveQty > 0)
+    .map((it) => ({ skuCode: it.skuCode, productName: it.productName, quantity: it.effectiveQty }));
+  const shippedSummaryText = shippedItems.map((s) => `${s.productName} ×${s.quantity}`).join("、");
+  const excludedSummary = plan.itemPlans
+    .filter((it) => it.refundedQty > 0)
+    .map((it) => `${it.productName} 已退×${it.refundedQty}`)
+    .join("、");
+  const partialNote = excludedSummary ? `；实发：${shippedSummaryText}（剔除已退：${excludedSummary}）` : "";
+
   let mode: ShipmentMode;
   let logTitle: string;
   let logDetail: string;
@@ -369,19 +597,19 @@ async function executeOrderShipmentInTx(
   if (evidence === "LEDGER_CONFIRMED") {
     mode = "SHIPPED_REUSED_ORDER_DEDUCT";
     logTitle = "订单发货确认（复用下单扣减）";
-    logDetail = `订单 ${order.orderNo}（${order.customerName}）已通过 ${carrier} 发出，运单号 ${finalTrackingNo}（已存在逐 SKU ORDER_DEDUCT 流水，未重复扣减库存；操作人：${operator}）`;
+    logDetail = `订单 ${order.orderNo}（${order.customerName}）已通过 ${carrier} 发出，运单号 ${finalTrackingNo}（剩余有效商品净预扣流水已覆盖，未重复扣减库存${partialNote}；操作人：${operator}）`;
   } else if (evidence === "LEGACY_CHECKOUT_EVIDENCE") {
     mode = "SHIPPED_REUSED_LEGACY_DEDUCT";
     logTitle = "订单发货确认（识别旧版商城下单已扣库存）";
-    logDetail = `订单 ${order.orderNo}（${order.customerName}）已通过 ${carrier} 发出，运单号 ${finalTrackingNo}（已按旧版 /api/orders 同事务下单证据确认库存已预扣，未二次扣减；操作人：${operator}）`;
+    logDetail = `订单 ${order.orderNo}（${order.customerName}）已通过 ${carrier} 发出，运单号 ${finalTrackingNo}（已按旧版 /api/orders 同事务下单证据确认库存已预扣，未二次扣减${partialNote}；操作人：${operator}）`;
   } else if (reconciliationDecision === "DEDUCT_NOW" && deductedAny) {
     mode = "SHIPPED_WITH_OUTBOUND";
     logTitle = "订单出库发货完成（人工核对补扣）";
-    logDetail = `订单 ${order.orderNo}（${order.customerName}）经人工核对确认下单未扣库存，已通过 ${carrier} 发出（运单号 ${finalTrackingNo}），并同步扣减库存及写入 OUTBOUND 流水（操作人：${operator}）`;
+    logDetail = `订单 ${order.orderNo}（${order.customerName}）经人工核对确认补扣剩余未覆盖库存，已通过 ${carrier} 发出（运单号 ${finalTrackingNo}${partialNote}；操作人：${operator}）`;
   } else {
     mode = "SHIPPED_MANUAL_CONFIRMED_DEDUCTED";
     logTitle = "订单发货确认（人工核对历史已扣库存）";
-    logDetail = `订单 ${order.orderNo}（${order.customerName}）经人工核对确认历史已扣库存，已通过 ${carrier} 发出（运单号 ${finalTrackingNo}），本次仅发货写运单未重复扣减（操作人：${operator}）`;
+    logDetail = `订单 ${order.orderNo}（${order.customerName}）经人工核对确认历史已扣库存，已通过 ${carrier} 发出（运单号 ${finalTrackingNo}），本次仅发货写运单未重复扣减${partialNote}（操作人：${operator}）`;
   }
 
   await tx.activityLog.create({
@@ -400,6 +628,7 @@ async function executeOrderShipmentInTx(
     trackingNo: finalTrackingNo,
     stockDeducted: deductedAny,
     reusedOrderDeduct: !deductedAny,
+    shippedItems,
   };
 }
 
@@ -412,7 +641,7 @@ export async function GET(req: NextRequest) {
     const status = searchParams.get("status") || "ALL"; // ALL | PENDING_SHIP | MISSING_TRACKING | SHIPPED | PENDING_AUDIT | BLOCKED
     const q = searchParams.get("q")?.trim() || "";
 
-    const [allOrders, deductLedgers, legacyOrderLogs] = await Promise.all([
+    const [allOrders, allLedgers, legacyOrderLogs] = await Promise.all([
       prisma.order.findMany({
         include: {
           items: {
@@ -432,16 +661,21 @@ export async function GET(req: NextRequest) {
             select: {
               id: true,
               refundNo: true,
-              status: true,
+              orderItemId: true,
+              productId: true,
+              skuCode: true,
+              productName: true,
+              quantity: true,
               refundAmount: true,
+              refundType: true,
+              status: true,
             },
           },
         },
         orderBy: { createdAt: "desc" },
       }),
       prisma.stockLedger.findMany({
-        where: { changeType: { in: ["ORDER_DEDUCT", "OUTBOUND"] } },
-        select: { refNo: true, skuCode: true, delta: true },
+        select: { refNo: true, skuCode: true, changeType: true, delta: true },
       }),
       prisma.activityLog.findMany({
         where: { type: "ORDER", title: "C 端商城新订单" },
@@ -449,30 +683,57 @@ export async function GET(req: NextRequest) {
       }),
     ]);
 
-    const ledgerByOrderSku = new Map<string, Map<string, number>>();
-    for (const l of deductLedgers) {
-      let skuMap = ledgerByOrderSku.get(l.refNo);
-      if (!skuMap) {
-        skuMap = new Map<string, number>();
-        ledgerByOrderSku.set(l.refNo, skuMap);
+    // 按 refNo 索引全部扣减流水与正向回补流水（零 N+1）
+    const grossDeductByRefSku = new Map<string, Map<string, number>>();
+    const positiveByRefSku = new Map<string, Map<string, number>>();
+    for (const l of allLedgers) {
+      if ((l.changeType === "ORDER_DEDUCT" || l.changeType === "OUTBOUND") && l.delta < 0) {
+        let skuMap = grossDeductByRefSku.get(l.refNo);
+        if (!skuMap) {
+          skuMap = new Map<string, number>();
+          grossDeductByRefSku.set(l.refNo, skuMap);
+        }
+        skuMap.set(l.skuCode, (skuMap.get(l.skuCode) || 0) + Math.abs(l.delta));
+      } else if (l.delta > 0) {
+        let skuMap = positiveByRefSku.get(l.refNo);
+        if (!skuMap) {
+          skuMap = new Map<string, number>();
+          positiveByRefSku.set(l.refNo, skuMap);
+        }
+        skuMap.set(l.skuCode, (skuMap.get(l.skuCode) || 0) + l.delta);
       }
-      skuMap.set(l.skuCode, (skuMap.get(l.skuCode) || 0) + Math.max(0, -l.delta));
     }
 
     const enriched = allOrders.map((o) => {
-      const fullRefunded = isOrderFullyRefunded(o);
-      const hasPendingAfterSale = o.afterSales.some((a) => a.status === "PENDING");
+      const plan = buildOrderShipmentItemPlan(o);
       const isShipped = Boolean(o.trackingNo);
-      const isMissingTracking = !o.trackingNo && o.status === "COMPLETED" && !fullRefunded;
+      const isClosedOrAllRefunded = o.status === "CLOSED" || plan.fullRefunded || plan.allItemsRefunded;
+      const isMissingTracking = !o.trackingNo && o.status === "COMPLETED" && !isClosedOrAllRefunded;
+      const isBlockedByAfterSale =
+        !o.trackingNo &&
+        SHIPPABLE_STATUSES.includes(o.status) &&
+        (plan.hasPendingAfterSale || plan.hasAmbiguousAfterSale);
+      const isBlocked = isClosedOrAllRefunded || isBlockedByAfterSale;
       const isPendingShip =
-        !o.trackingNo && SHIPPABLE_STATUSES.includes(o.status) && !fullRefunded;
-      const isBlocked = o.status === "CLOSED" || fullRefunded;
+        !o.trackingNo && SHIPPABLE_STATUSES.includes(o.status) && !isBlocked;
 
-      const skuTotals = aggregateOrderSkuTotals(o);
-      const skuMap = ledgerByOrderSku.get(o.orderNo);
-      let allCoveredByLedger = skuTotals.size > 0;
-      for (const [skuCode, agg] of Array.from(skuTotals.entries())) {
-        if ((skuMap?.get(skuCode) || 0) < agg.quantity) {
+      const grossMap = grossDeductByRefSku.get(o.orderNo);
+      const relatedRefNos = [o.orderNo, ...o.afterSales.map((a) => a.refundNo)];
+      const restoredBySku = new Map<string, number>();
+      for (const ref of relatedRefNos) {
+        const posMap = positiveByRefSku.get(ref);
+        if (!posMap) continue;
+        for (const [sku, qty] of Array.from(posMap.entries())) {
+          restoredBySku.set(sku, (restoredBySku.get(sku) || 0) + qty);
+        }
+      }
+
+      let allCoveredByLedger = plan.effectiveSkuTotals.size > 0;
+      for (const [skuCode, agg] of Array.from(plan.effectiveSkuTotals.entries())) {
+        const gross = grossMap?.get(skuCode) || 0;
+        const restored = restoredBySku.get(skuCode) || 0;
+        const net = Math.max(0, gross - restored);
+        if (net < agg.effectiveQty) {
           allCoveredByLedger = false;
           break;
         }
@@ -481,7 +742,7 @@ export async function GET(req: NextRequest) {
       let deductionEvidence: DeductionEvidence = "UNVERIFIED_MISSING_LEDGER";
       if (allCoveredByLedger) {
         deductionEvidence = "LEDGER_CONFIRMED";
-      } else if (!skuMap && isLegacyStoreCheckoutOrderShape(o)) {
+      } else if (!grossMap && isLegacyStoreCheckoutOrderShape(o)) {
         const expectedDetail = buildLegacyCheckoutLogDetail(o);
         if (
           expectedDetail &&
@@ -491,14 +752,37 @@ export async function GET(req: NextRequest) {
               Math.abs(log.createdAt.getTime() - o.createdAt.getTime()) <= 15_000
           )
         ) {
-          deductionEvidence = "LEGACY_CHECKOUT_EVIDENCE";
+          const singleSku = o.items[0].product.skuCode;
+          const agg = plan.effectiveSkuTotals.get(singleSku);
+          const restored = restoredBySku.get(singleSku) || 0;
+          if (agg && Math.max(0, o.items[0].quantity - restored) >= agg.effectiveQty) {
+            deductionEvidence = "LEGACY_CHECKOUT_EVIDENCE";
+          }
         }
       }
 
+      const planMap = new Map(plan.itemPlans.map((ip) => [ip.itemId, ip]));
+      const enrichedItems = o.items.map((it) => {
+        const ip = planMap.get(it.id);
+        return {
+          ...it,
+          orderedQty: ip?.orderedQty ?? it.quantity,
+          refundedQty: ip?.refundedQty ?? 0,
+          effectiveQty: ip?.effectiveQty ?? it.quantity,
+        };
+      });
+
       return {
         ...o,
-        fullRefunded,
-        hasPendingAfterSale,
+        items: enrichedItems,
+        fullRefunded: plan.fullRefunded,
+        allItemsRefunded: plan.allItemsRefunded,
+        hasPendingAfterSale: plan.hasPendingAfterSale,
+        hasAmbiguousAfterSale: plan.hasAmbiguousAfterSale,
+        hasPartialCompletedRefund: plan.hasPartialCompletedRefund,
+        totalOrderedQty: plan.totalOrderedQty,
+        totalRefundedQty: plan.totalRefundedQty,
+        totalEffectiveQty: plan.totalEffectiveQty,
         isShipped,
         isMissingTracking,
         isPendingShip,
@@ -544,7 +828,7 @@ export async function GET(req: NextRequest) {
   }
 }
 
-// 单笔录入运单发货 / 已完成缺运单补录（持久库存预扣契约 + 人工核对兜底）
+// 单笔录入运单发货 / 已完成缺运单补录（逐明细剩余有效件数 + 持久库存预扣对账 + 并发售后防竞态）
 export async function PATCH(req: NextRequest) {
   try {
     const gate = await requireAuthAndPermission(req, ["warehouse:shipment"]);
@@ -588,8 +872,15 @@ export async function PATCH(req: NextRequest) {
           afterSales: {
             select: {
               id: true,
-              status: true,
+              refundNo: true,
+              orderItemId: true,
+              productId: true,
+              skuCode: true,
+              productName: true,
+              quantity: true,
               refundAmount: true,
+              refundType: true,
+              status: true,
             },
           },
         },
@@ -622,6 +913,7 @@ export async function PATCH(req: NextRequest) {
         evidence: exec.evidence,
         stockDeducted: exec.stockDeducted,
         reusedOrderDeduct: exec.reusedOrderDeduct,
+        shippedItems: exec.shippedItems,
         status: 200 as const,
       };
     });
@@ -639,21 +931,33 @@ export async function PATCH(req: NextRequest) {
       evidence: result.evidence,
       stockDeducted: result.stockDeducted,
       reusedOrderDeduct: result.reusedOrderDeduct,
+      shippedItems: result.shippedItems,
     });
   } catch (err) {
-    if (err instanceof Error && err.message.startsWith("INSUFFICIENT_STOCK:")) {
-      const [, productName, qty] = err.message.split(":");
-      return NextResponse.json(
-        { error: `商品【${productName}】当前可用库存不足 ${qty}，无法出库发货`, code: "INSUFFICIENT_STOCK" },
-        { status: 400 }
-      );
+    if (err instanceof Error) {
+      if (err.message === "CONCURRENT_AFTER_SALE_CHANGE") {
+        return NextResponse.json(
+          {
+            error: "检测到并发售后/退款状态变更，本次发货已安全回滚，请刷新后核对再操作",
+            code: "CONCURRENT_AFTER_SALE_CHANGE",
+          },
+          { status: 409 }
+        );
+      }
+      if (err.message.startsWith("INSUFFICIENT_STOCK:")) {
+        const [, productName, qty] = err.message.split(":");
+        return NextResponse.json(
+          { error: `商品【${productName}】当前可用库存不足 ${qty}，无法出库发货`, code: "INSUFFICIENT_STOCK" },
+          { status: 400 }
+        );
+      }
     }
     console.error("PATCH /api/warehouse/shipments error:", err);
     return NextResponse.json({ error: "发货操作失败" }, { status: 500 });
   }
 }
 
-// 批量一键生成运单发货 / 批量补录缺失运单（绝不对无预扣证据订单盲目扣库存，缺少证据自动跳过并提示人工核对）
+// 批量一键生成运单发货 / 批量补录缺失运单（仅处理剩余有效可发件数，待审/模糊售后/无预扣证据自动跳过）
 export async function POST(req: NextRequest) {
   try {
     const gate = await requireAuthAndPermission(req, ["warehouse:shipment"]);
@@ -691,8 +995,15 @@ export async function POST(req: NextRequest) {
           afterSales: {
             select: {
               id: true,
-              status: true,
+              refundNo: true,
+              orderItemId: true,
+              productId: true,
+              skuCode: true,
+              productName: true,
+              quantity: true,
               refundAmount: true,
+              refundType: true,
+              status: true,
             },
           },
         },
@@ -707,6 +1018,7 @@ export async function POST(req: NextRequest) {
         mode: ShipmentMode;
         evidence: DeductionEvidence;
         stockDeducted: boolean;
+        shippedItems: Array<{ skuCode: string; productName: string; quantity: number }>;
       }> = [];
       const skipped: Array<{ id: string; orderNo: string; code?: string; reason: string }> = [];
 
@@ -717,7 +1029,7 @@ export async function POST(req: NextRequest) {
           continue;
         }
 
-        // 批量发货不传递 reconciliationDecision，确保无预扣证据订单绝不被盲目扣库存
+        // 批量发货不传递 reconciliationDecision，确保无预扣证据/待审售后/旧模糊售后订单绝不被盲目发货或扣库存
         const exec = await executeOrderShipmentInTx(tx, order, carrier, "", operator, undefined);
         if (!exec.ok) {
           skipped.push({
@@ -737,6 +1049,7 @@ export async function POST(req: NextRequest) {
           mode: exec.mode,
           evidence: exec.evidence,
           stockDeducted: exec.stockDeducted,
+          shippedItems: exec.shippedItems,
         });
       }
 
@@ -746,7 +1059,7 @@ export async function POST(req: NextRequest) {
     if (result.shippedOrders.length === 0) {
       return NextResponse.json(
         {
-          error: "所选订单均不符合自动发货条件（可能缺少预扣流水需单笔人工核对、或已关闭/退款）",
+          error: "所选订单均不符合自动发货条件（可能存在待审售后、旧售后缺绑定、缺少预扣流水或已关闭/全退）",
           skipped: result.skipped,
         },
         { status: 400 }
@@ -759,12 +1072,23 @@ export async function POST(req: NextRequest) {
       skipped: result.skipped,
     });
   } catch (err) {
-    if (err instanceof Error && err.message.startsWith("INSUFFICIENT_STOCK:")) {
-      const [, productName, qty] = err.message.split(":");
-      return NextResponse.json(
-        { error: `批量发货中断：商品【${productName}】库存不足 ${qty}，整批已回滚`, code: "INSUFFICIENT_STOCK" },
-        { status: 400 }
-      );
+    if (err instanceof Error) {
+      if (err.message === "CONCURRENT_AFTER_SALE_CHANGE") {
+        return NextResponse.json(
+          {
+            error: "批量发货中断：检测到并发售后/退款状态变更，整批已安全回滚，请刷新后重试",
+            code: "CONCURRENT_AFTER_SALE_CHANGE",
+          },
+          { status: 409 }
+        );
+      }
+      if (err.message.startsWith("INSUFFICIENT_STOCK:")) {
+        const [, productName, qty] = err.message.split(":");
+        return NextResponse.json(
+          { error: `批量发货中断：商品【${productName}】库存不足 ${qty}，整批已回滚`, code: "INSUFFICIENT_STOCK" },
+          { status: 400 }
+        );
+      }
     }
     console.error("POST /api/warehouse/shipments error:", err);
     return NextResponse.json({ error: "批量发货失败" }, { status: 500 });
