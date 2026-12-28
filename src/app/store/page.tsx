@@ -15,6 +15,7 @@ import {
   Sparkles,
   Star,
   Tag,
+  X,
 } from "lucide-react";
 import { useCart } from "@/components/store/CartContext";
 import { STORE_COUPONS } from "@/components/store/coupons";
@@ -326,8 +327,18 @@ export default function StorefrontPage() {
               value={q}
               onChange={(e) => setQ(e.target.value)}
               placeholder="搜索商品名称、品牌或规格..."
-              className="w-full pl-9 pr-4 py-2 text-xs sm:text-sm bg-[var(--el-fill-color-light)] text-[var(--el-text-color-primary)] placeholder:text-[var(--el-text-color-secondary)] border border-[var(--el-border-color-light)] rounded-full focus:outline-none focus:border-[#1677ff]"
+              className="w-full pl-9 pr-8 py-2 text-xs sm:text-sm bg-[var(--el-fill-color-light)] text-[var(--el-text-color-primary)] placeholder:text-[var(--el-text-color-secondary)] border border-[var(--el-border-color-light)] rounded-full focus:outline-none focus:border-[#1677ff]"
             />
+            {q && (
+              <button
+                type="button"
+                onClick={() => setQ("")}
+                aria-label="清空搜索关键词"
+                className="absolute right-2.5 top-2 p-0.5 rounded-full text-[var(--el-text-color-secondary)] hover:text-[var(--el-text-color-primary)] hover:bg-[var(--el-bg-color)] transition"
+              >
+                <X className="w-3.5 h-3.5" />
+              </button>
+            )}
           </div>
         </div>
 
@@ -490,9 +501,9 @@ export default function StorefrontPage() {
                       {p.description}
                     </p>
 
-                    <div className="text-xs text-[var(--el-text-color-secondary)] flex items-center justify-between">
-                      <span>规格：{p.spec}</span>
-                      <span>已售 {p.totalSales.toLocaleString()}</span>
+                    <div className="text-xs text-[var(--el-text-color-secondary)] flex items-center justify-between gap-2">
+                      <span className="truncate min-w-0">规格：{p.spec}</span>
+                      <span className="shrink-0">已售 {p.totalSales.toLocaleString()}</span>
                     </div>
                   </div>
                 </div>
@@ -522,7 +533,7 @@ export default function StorefrontPage() {
                       type="button"
                       disabled={p.stock <= 0}
                       onClick={() => handleAddToCart(p)}
-                      className="inline-flex items-center justify-center gap-1.5 px-3 py-2 rounded-lg border border-[#1677ff] text-[#1677ff] hover:bg-[var(--el-color-primary-light-9)] disabled:opacity-40 disabled:border-[var(--el-border-color-light)] disabled:text-[var(--el-text-color-secondary)] text-xs font-medium transition"
+                      className="inline-flex items-center justify-center gap-1.5 px-3 py-2 rounded-lg border border-[#1677ff] text-[#1677ff] hover:bg-[var(--el-color-primary-light-9)] disabled:opacity-40 disabled:cursor-not-allowed disabled:border-[var(--el-border-color-light)] disabled:text-[var(--el-text-color-secondary)] text-xs font-medium transition"
                     >
                       <ShoppingCart className="w-3.5 h-3.5" />
                       加入购物车
@@ -531,7 +542,7 @@ export default function StorefrontPage() {
                       type="button"
                       disabled={p.stock <= 0}
                       onClick={() => handleBuyNow(p)}
-                      className="inline-flex items-center justify-center gap-1.5 px-3 py-2 rounded-lg bg-[#1677ff] hover:bg-[#1d4ed8] disabled:bg-slate-400 text-white text-xs font-medium transition"
+                      className="inline-flex items-center justify-center gap-1.5 px-3 py-2 rounded-lg bg-[#1677ff] hover:bg-[#1d4ed8] disabled:bg-slate-400 dark:disabled:bg-slate-600 disabled:cursor-not-allowed text-white text-xs font-medium transition"
                     >
                       <ShoppingBag className="w-3.5 h-3.5" />
                       {p.stock > 0 ? "立即购买" : "已售罄"}

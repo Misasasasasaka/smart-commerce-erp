@@ -1,6 +1,6 @@
 "use client";
 
-import React from "react";
+import React, { useEffect } from "react";
 import Link from "next/link";
 import { ArrowRight, Minus, Plus, ShoppingCart, Trash2, X } from "lucide-react";
 import { getMaxPurchasableQty, useCart } from "./CartContext";
@@ -23,6 +23,20 @@ export function CartDrawer() {
     toggleSelectAll,
   } = useCart();
 
+  useEffect(() => {
+    if (!drawerOpen) return;
+    const prevOverflow = document.body.style.overflow;
+    document.body.style.overflow = "hidden";
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") setDrawerOpen(false);
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => {
+      document.body.style.overflow = prevOverflow;
+      window.removeEventListener("keydown", onKeyDown);
+    };
+  }, [drawerOpen, setDrawerOpen]);
+
   if (!drawerOpen) return null;
 
   const availableItems = items.filter((i) => !i.unavailable && i.stock > 0);
@@ -36,6 +50,9 @@ export function CartDrawer() {
       onClick={() => setDrawerOpen(false)}
     >
       <aside
+        role="dialog"
+        aria-modal="true"
+        aria-label="购物车抽屉"
         onClick={(e) => e.stopPropagation()}
         className="w-full max-w-md h-full bg-[var(--el-bg-color)] border-l border-[var(--el-border-color-light)] shadow-2xl flex flex-col"
       >
@@ -189,7 +206,8 @@ export function CartDrawer() {
                             type="button"
                             onClick={() => updateQuantity(item.productId, item.quantity - 1)}
                             disabled={checkoutLocked || isUnavailable || item.quantity <= 1}
-                            className="p-1 text-[var(--el-text-color-regular)] disabled:opacity-40 hover:bg-[var(--el-fill-color-light)]"
+                            aria-label="减少数量"
+                            className="p-1 text-[var(--el-text-color-regular)] disabled:opacity-40 disabled:cursor-not-allowed hover:bg-[var(--el-fill-color-light)]"
                           >
                             <Minus className="w-3 h-3" />
                           </button>
@@ -200,7 +218,8 @@ export function CartDrawer() {
                             type="button"
                             onClick={() => updateQuantity(item.productId, item.quantity + 1)}
                             disabled={checkoutLocked || isUnavailable || item.quantity >= getMaxPurchasableQty(item.stock)}
-                            className="p-1 text-[var(--el-text-color-regular)] disabled:opacity-40 hover:bg-[var(--el-fill-color-light)]"
+                            aria-label="增加数量"
+                            className="p-1 text-[var(--el-text-color-regular)] disabled:opacity-40 disabled:cursor-not-allowed hover:bg-[var(--el-fill-color-light)]"
                           >
                             <Plus className="w-3 h-3" />
                           </button>

@@ -353,6 +353,23 @@ export default function StoreOrdersPage() {
     };
   }, [sessionLoading, load]);
 
+  useEffect(() => {
+    if (!refundOrder && !reviewTarget) return;
+    const prevOverflow = document.body.style.overflow;
+    document.body.style.overflow = "hidden";
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        setRefundOrder(null);
+        setReviewTarget(null);
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => {
+      document.body.style.overflow = prevOverflow;
+      window.removeEventListener("keydown", onKeyDown);
+    };
+  }, [refundOrder, reviewTarget]);
+
   function copyTracking(no: string) {
     if (typeof navigator !== "undefined" && navigator.clipboard) {
       navigator.clipboard.writeText(no).catch(() => {});
@@ -753,7 +770,7 @@ export default function StoreOrdersPage() {
 
                     {/* Footer: Address, Amount & After-Sale */}
                     <div className="pt-3 border-t border-[var(--el-border-color-light)] flex flex-wrap items-center justify-between gap-3">
-                      <div className="text-xs text-[var(--el-text-color-secondary)] max-w-md truncate">
+                      <div className="text-xs text-[var(--el-text-color-secondary)] w-full sm:w-auto sm:max-w-md truncate">
                         收货地址：{o.shippingAddr}
                       </div>
 
@@ -820,9 +837,12 @@ export default function StoreOrdersPage() {
           onClick={() => setRefundOrder(null)}
         >
           <form
+            role="dialog"
+            aria-modal="true"
+            aria-label="申请售后退款"
             onSubmit={submitRefund}
             onClick={(e) => e.stopPropagation()}
-            className="bg-[var(--el-bg-color)] border border-[var(--el-border-color-light)] rounded-2xl max-w-md w-full p-6 space-y-4 shadow-2xl"
+            className="bg-[var(--el-bg-color)] border border-[var(--el-border-color-light)] rounded-2xl max-w-md w-full max-h-[90dvh] overflow-y-auto p-5 sm:p-6 space-y-4 shadow-2xl"
           >
             <div className="flex items-center justify-between">
               <h3 className="text-base font-bold text-[var(--el-text-color-primary)]">
@@ -945,7 +965,7 @@ export default function StoreOrdersPage() {
               <button
                 type="submit"
                 disabled={refundSubmitting}
-                className="px-4 py-2 rounded-lg bg-[#1677ff] hover:bg-[#1d4ed8] disabled:opacity-50 text-white text-sm font-medium"
+                className="px-4 py-2 rounded-lg bg-[#1677ff] hover:bg-[#1d4ed8] disabled:opacity-50 disabled:cursor-not-allowed text-white text-sm font-medium"
               >
                 {refundSubmitting ? "提交中..." : "提交售后申请"}
               </button>
@@ -961,9 +981,12 @@ export default function StoreOrdersPage() {
           onClick={() => setReviewTarget(null)}
         >
           <form
+            role="dialog"
+            aria-modal="true"
+            aria-label="发表商品评价"
             onSubmit={submitReview}
             onClick={(e) => e.stopPropagation()}
-            className="bg-[var(--el-bg-color)] border border-[var(--el-border-color-light)] rounded-2xl max-w-md w-full p-6 space-y-4 shadow-2xl"
+            className="bg-[var(--el-bg-color)] border border-[var(--el-border-color-light)] rounded-2xl max-w-md w-full max-h-[90dvh] overflow-y-auto p-5 sm:p-6 space-y-4 shadow-2xl"
           >
             <div className="flex items-center justify-between">
               <h3 className="text-base font-bold text-[var(--el-text-color-primary)]">
@@ -1062,7 +1085,7 @@ export default function StoreOrdersPage() {
               <button
                 type="submit"
                 disabled={reviewSubmitting || reviewContent.trim().length < 2}
-                className="px-4 py-2 rounded-lg bg-[#1677ff] hover:bg-[#1d4ed8] disabled:opacity-50 text-white text-sm font-medium"
+                className="px-4 py-2 rounded-lg bg-[#1677ff] hover:bg-[#1d4ed8] disabled:opacity-50 disabled:cursor-not-allowed text-white text-sm font-medium"
               >
                 {reviewSubmitting ? "发布中..." : "发布评价"}
               </button>

@@ -1,6 +1,6 @@
 "use client";
 
-import React, { useRef, useState } from "react";
+import React, { useEffect, useRef, useState } from "react";
 import Link from "next/link";
 import { Bot, MessageCircle, Send, ShoppingCart, Sparkles, X } from "lucide-react";
 import { useCart } from "./CartContext";
@@ -57,10 +57,19 @@ export function StoreAiGuide() {
     {
       role: "assistant",
       content:
-        "你好！我是智联优品 **AI 智能导购**（买家只读导购通道）。告诉我你的预算、品类或使用场景，我结合实时在售现货为你挑商品，支持一键加购。",
+        "你好！我是智联优品「AI 智能导购」（买家只读导购通道）。告诉我你的预算、品类或使用场景，我结合实时在售现货为你挑商品，支持一键加购。",
     },
   ]);
   const listRef = useRef<HTMLDivElement>(null);
+
+  useEffect(() => {
+    if (!open) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") setOpen(false);
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [open]);
 
   async function sendQuestion(text: string) {
     const q = text.trim();
@@ -122,7 +131,7 @@ export function StoreAiGuide() {
   return (
     <div className="fixed bottom-4 right-4 z-40" data-testid="store-ai-guide-container">
       {open ? (
-        <div className="w-[calc(100vw-2rem)] sm:w-[375px] h-[520px] max-h-[80vh] rounded-2xl bg-[var(--el-bg-color)] border border-[var(--el-border-color-light)] shadow-2xl flex flex-col overflow-hidden">
+        <div className="w-[calc(100vw-2rem)] sm:w-[375px] h-[520px] max-h-[calc(100dvh-5.5rem)] rounded-2xl bg-[var(--el-bg-color)] border border-[var(--el-border-color-light)] shadow-2xl flex flex-col overflow-hidden">
           {/* Header */}
           <div className="px-4 py-3 bg-gradient-to-r from-[#1677ff] to-indigo-600 text-white flex items-center justify-between">
             <div className="flex items-center gap-2.5">
@@ -198,6 +207,7 @@ export function StoreAiGuide() {
                               </span>
                               <button
                                 type="button"
+                                disabled={rec.stock <= 0}
                                 onClick={() =>
                                   addItem({
                                     productId: rec.id,
@@ -212,7 +222,7 @@ export function StoreAiGuide() {
                                     quantity: 1,
                                   })
                                 }
-                                className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-[#1677ff] hover:bg-[#1d4ed8] text-white text-[10px] font-medium"
+                                className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-[#1677ff] hover:bg-[#1d4ed8] disabled:opacity-40 disabled:cursor-not-allowed text-white text-[10px] font-medium"
                               >
                                 <ShoppingCart className="w-3 h-3" />
                                 加购
