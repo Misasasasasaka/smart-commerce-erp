@@ -1,7 +1,17 @@
 "use client";
 
 import React, { useCallback, useEffect, useState } from "react";
-import { AFTER_SALE_STATUS_LABEL, formatCurrency } from "@/lib/format";
+import {
+  AlertCircle,
+  CheckCircle2,
+  PackageCheck,
+  RefreshCw,
+  Search,
+  Sparkles,
+  X,
+  XCircle,
+} from "lucide-react";
+import { AFTER_SALE_STATUS_LABEL, formatCurrency, formatDateTime, ORDER_STATUS_LABEL } from "@/lib/format";
 
 interface AfterSaleRow {
   id: string;
@@ -11,63 +21,265 @@ interface AfterSaleRow {
   quantity: number;
   refundAmount: number;
   refundType: string;
+  refundChannel: string;
   reason: string;
   status: string;
-  order: { orderNo: string };
-  user: { nickname: string };
+  createdAt: string;
+  updatedAt: string;
+  order: {
+    id: string;
+    orderNo: string;
+    status: string;
+    totalAmount: number;
+    channel: string;
+    paymentMethod: string;
+  };
+  user: {
+    id: string;
+    nickname: string;
+    username: string;
+    region: string;
+  };
 }
+
+const DARK_SAFE_AFTERSALE_BADGE: Record<string, string> = {
+  PENDING:
+    "bg-amber-50 text-amber-700 border-amber-200 [html.dark_&]:bg-amber-950/50 [html.dark_&]:text-amber-300 [html.dark_&]:border-amber-800/60",
+  COMPLETED:
+    "bg-emerald-50 text-emerald-700 border-emerald-200 [html.dark_&]:bg-emerald-950/50 [html.dark_&]:text-emerald-300 [html.dark_&]:border-emerald-800/60",
+  REJECTED:
+    "bg-rose-50 text-rose-700 border-rose-200 [html.dark_&]:bg-rose-950/50 [html.dark_&]:text-rose-300 [html.dark_&]:border-rose-800/60",
+};
 
 export default function AdminAfterSalesPage() {
   const [items, setItems] = useState<AfterSaleRow[]>([]);
   const [summary, setSummary] = useState({ totalCount: 0, totalAmount: 0, refundedAmount: 0 });
   const [counts, setCounts] = useState<Record<string, number>>({});
+
   const [status, setStatus] = useState("ALL");
+  const [refundType, setRefundType] = useState("ALL");
+  const [searchInput, setSearchInput] = useState("");
+  const [q, setQ] = useState("");
+
+  const [loading, setLoading] = useState(true);
+  const [submitting, setSubmitting] = useState(false);
+  const [feedback, setFeedback] = useState<{ type: "success" | "error"; text: string } | null>(null);
+
+  // 审核详情弹窗
+  const [activeItem, setActiveItem] = useState<AfterSaleRow | null>(null);
+  const [auditNote, setAuditNote] = useState("");
+  const [aiLoading, setAiLoading] = useState(false);
+  const [aiAdvice, setAiAdvice] = useState<string | null>(null);
+
+  const showToast = useCallback((type: "success" | "error", text: string) => {
+    setFeedback({ type, text });
+    setTimeout(() => {
+      setFeedback((prev) => (prev?.text === text ? null : prev));
+    }, 4500);
+  }, []);
 
   const load = useCallback(async () => {
-    const res = await fetch(`/api/after-sales?status=${status}`);
-    const data = await res.json();
-    setItems(data.items || []);
-    setSummary(data.summary || { totalCount: 0, totalAmount: 0, refundedAmount: 0 });
-    setCounts(data.counts || {});
-  }, [status]);
+    setLoading(true);
+    try {
+      const params = new URLSearchParams();
+      if (status !== "ALL") params.set("status", status);
+      if (refundType !== "ALL") params.set("refundType", refundType);
+      if (q) params.set("q", q);
+      const res = await fetch(`/api/after-sales${params.toString() ? `?${params.toString()}` : ""}`);
+      const data = await res.json();
+      if (!res.ok) {
+        showToast("error", data.error || "加载售后列表失败");
+        return;
+      }
+      setItems(data.items || []);
+      setSummary(data.summary || { totalCount: 0, totalAmount: 0, refundedAmount: 0 });
+      setCounts(data.counts || {});
+    } catch {
+      showToast("error", "网络异常，无法加载售后数据");
+    } finally {
+      setLoading(false);
+    }
+  }, [status, refundType, q, showToast]);
 
   useEffect(() => {
     load();
   }, [load]);
 
-  async function handleAudit(id: string, nextStatus: "COMPLETED" | "REJECTED") {
-    await fetch("/api/after-sales", {
-      method: "PATCH",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ id, status: nextStatus }),
-    });
-    load();
+  function openModal(item: AfterSaleRow) {
+    setActiveItem(item);
+    setAuditNote("");
+    setAiAdvice(null);
+  }
+
+  async function handleAudit(id: string, nextStatus: "COMPLETED" | "REJECTED", note?: string) {
+    setSubmitting(true);
+    try {
+      const res = await fetch("/api/after-sales", {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ id, status: nextStatus, auditNote: note }),
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        showToast("error", data.error || "售后审核失败");
+        return;
+      }
+
+      if (nextStatus === "COMPLETED") {
+        const restockTip = data.restocked
+          ? `，并已自动回补「${data.restocked.productName}」库存 +${data.restocked.quantity}（结余 ${data.restocked.balanceAfter}）`
+          : "";
+        showToast("success", `已同意退款${restockTip}`);
+      } else {
+        showToast("success", "已驳回该售后申请");
+      }
+
+      setActiveItem(null);
+      await load();
+    } catch {
+      showToast("error", "网络异常，审核请求未完成");
+    } finally {
+      setSubmitting(false);
+    }
+  }
+
+  async function requestAiAdvice(item: AfterSaleRow) {
+    setAiLoading(true);
+    setAiAdvice(null);
+    try {
+      const prompt = `请针对售后退款单 ${item.refundNo}（订单号 ${item.order.orderNo}，商品 ${item.productName} ${item.spec} × ${item.quantity}，退款金额 ¥${item.refundAmount}，类型：${
+        item.refundType === "RETURN_REFUND" ? "退货退款" : "仅退款"
+      }，买家：${item.user.nickname}，申请原因：${item.reason}）给出简洁的售后审核建议与风险核查要点。`;
+      const res = await fetch("/api/ai/chat", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ message: prompt, pageContext: "售后管理" }),
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        setAiAdvice(data.error || "暂时无法获取 AI 审核建议");
+        return;
+      }
+      setAiAdvice(data.reply || "建议核实物流签收与商品完好度后再决定同意或驳回。");
+    } catch {
+      setAiAdvice("AI 服务请求失败，请稍后重试。");
+    } finally {
+      setAiLoading(false);
+    }
   }
 
   return (
     <div className="space-y-5">
-      {/* 顶部三栏汇总（复刻参考图售后页） */}
-      <div className="saas-card p-6 grid grid-cols-1 sm:grid-cols-3 divide-y sm:divide-y-0 sm:divide-x divide-slate-200 text-center">
+      {/* 操作反馈 */}
+      {feedback && (
+        <div
+          className={`flex items-center justify-between px-4 py-3 rounded-xl border text-xs font-medium ${
+            feedback.type === "success"
+              ? "bg-emerald-50 border-emerald-200 text-emerald-700 [html.dark_&]:bg-emerald-950/50 [html.dark_&]:border-emerald-800/60 [html.dark_&]:text-emerald-300"
+              : "bg-rose-50 border-rose-200 text-rose-700 [html.dark_&]:bg-rose-950/50 [html.dark_&]:border-rose-800/60 [html.dark_&]:text-rose-300"
+          }`}
+        >
+          <div className="flex items-center gap-2">
+            {feedback.type === "success" ? (
+              <CheckCircle2 className="w-4 h-4 shrink-0" />
+            ) : (
+              <AlertCircle className="w-4 h-4 shrink-0" />
+            )}
+            <span>{feedback.text}</span>
+          </div>
+          <button type="button" onClick={() => setFeedback(null)} className="opacity-70 hover:opacity-100">
+            <X className="w-4 h-4" />
+          </button>
+        </div>
+      )}
+
+      {/* 顶部三栏汇总 */}
+      <div className="saas-card p-6 grid grid-cols-1 sm:grid-cols-3 divide-y sm:divide-y-0 sm:divide-x divide-[var(--el-border-color-light)] text-center">
         <div className="py-2">
-          <div className="text-xs text-slate-500">退货/退款订单量</div>
-          <div className="text-2xl font-bold text-[#1677ff] mt-2">{summary.totalCount}</div>
+          <div className="text-xs text-[var(--el-text-color-secondary)]">退货/退款订单量</div>
+          <div className="text-2xl font-bold text-[#409eff] mt-2">{summary.totalCount}</div>
         </div>
         <div className="py-2">
-          <div className="text-xs text-slate-500">售后总金额</div>
-          <div className="text-2xl font-bold text-[#1677ff] mt-2">{formatCurrency(summary.totalAmount)}</div>
+          <div className="text-xs text-[var(--el-text-color-secondary)]">售后总金额</div>
+          <div className="text-2xl font-bold text-[#409eff] mt-2">
+            {formatCurrency(summary.totalAmount)}
+          </div>
         </div>
         <div className="py-2">
-          <div className="text-xs text-slate-500">已完成退款金额</div>
-          <div className="text-2xl font-bold text-[#1677ff] mt-2">{formatCurrency(summary.refundedAmount)}</div>
+          <div className="text-xs text-[var(--el-text-color-secondary)]">已完成退款金额</div>
+          <div className="text-2xl font-bold text-emerald-600 [html.dark_&]:text-emerald-400 mt-2">
+            {formatCurrency(summary.refundedAmount)}
+          </div>
         </div>
       </div>
 
       {/* 列表卡片 */}
       <div className="saas-card p-5 space-y-4">
+        {/* 多维筛选 */}
+        <div className="flex flex-wrap items-center gap-2.5">
+          <form
+            onSubmit={(e) => {
+              e.preventDefault();
+              setQ(searchInput.trim());
+            }}
+            className="flex items-center gap-1.5 flex-1 min-w-[220px]"
+          >
+            <div className="relative flex-1">
+              <Search className="w-3.5 h-3.5 text-[var(--el-text-color-secondary)] absolute left-3 top-1/2 -translate-y-1/2" />
+              <input
+                value={searchInput}
+                onChange={(e) => setSearchInput(e.target.value)}
+                placeholder="搜索订单号 / 退款单号 / 商品名称 / 买家昵称..."
+                className="w-full pl-8 pr-3 py-1.5 text-xs rounded-lg border border-[var(--el-border-color-light)] bg-[var(--el-fill-color-blank)] text-[var(--el-text-color-primary)] focus:outline-none focus:border-[#409eff]"
+              />
+            </div>
+            <button
+              type="submit"
+              className="px-3 py-1.5 rounded-lg bg-[#409eff] text-white text-xs font-medium hover:bg-[#1677ff] transition"
+            >
+              搜索
+            </button>
+            {(q || refundType !== "ALL" || status !== "ALL") && (
+              <button
+                type="button"
+                onClick={() => {
+                  setSearchInput("");
+                  setQ("");
+                  setRefundType("ALL");
+                  setStatus("ALL");
+                }}
+                className="px-2.5 py-1.5 rounded-lg border border-[var(--el-border-color-light)] text-xs text-[var(--el-text-color-secondary)] hover:text-[var(--el-text-color-primary)]"
+              >
+                重置
+              </button>
+            )}
+          </form>
+
+          <select
+            value={refundType}
+            onChange={(e) => setRefundType(e.target.value)}
+            className="px-2.5 py-1.5 text-xs rounded-lg border border-[var(--el-border-color-light)] bg-[var(--el-fill-color-blank)] text-[var(--el-text-color-primary)]"
+          >
+            <option value="ALL">全部退款类型</option>
+            <option value="RETURN_REFUND">退货退款（自动回补库存）</option>
+            <option value="REFUND_ONLY">仅退款</option>
+          </select>
+
+          <button
+            type="button"
+            onClick={load}
+            className="inline-flex items-center gap-1 px-3 py-1.5 rounded-lg border border-[var(--el-border-color-light)] bg-[var(--el-fill-color-blank)] text-xs text-[var(--el-text-color-regular)] hover:border-[#409eff] hover:text-[#409eff]"
+          >
+            <RefreshCw className={`w-3.5 h-3.5 ${loading ? "animate-spin" : ""}`} />
+            刷新
+          </button>
+        </div>
+
+        {/* 状态 Tab */}
         <div className="flex flex-wrap items-center gap-2">
-          <span className="text-sm text-slate-500 mr-2">退货状态：</span>
+          <span className="text-xs text-[var(--el-text-color-secondary)] mr-1">售后状态：</span>
           {[
-            { key: "ALL", label: "全部订单" },
+            { key: "ALL", label: "全部申请" },
             { key: "PENDING", label: "待审核" },
             { key: "COMPLETED", label: "已完成退款" },
             { key: "REJECTED", label: "审核未通过" },
@@ -76,20 +288,21 @@ export default function AdminAfterSalesPage() {
               key={t.key}
               type="button"
               onClick={() => setStatus(t.key)}
-              className={`px-4 py-1.5 rounded-lg text-xs font-medium border transition ${
+              className={`px-3.5 py-1.5 rounded-lg text-xs font-medium border transition ${
                 status === t.key
-                  ? "bg-[#1677ff] text-white border-[#1677ff]"
-                  : "bg-white text-slate-600 border-slate-200 hover:border-[#1677ff]"
+                  ? "bg-[#409eff] text-white border-[#409eff]"
+                  : "bg-[var(--el-fill-color-blank)] text-[var(--el-text-color-regular)] border-[var(--el-border-color-light)] hover:border-[#409eff]"
               }`}
             >
-              {t.label} {counts[t.key] ?? 0}
+              {t.label} ({counts[t.key] ?? 0})
             </button>
           ))}
         </div>
 
+        {/* 表格 */}
         <div className="overflow-x-auto">
-          <table className="w-full text-sm text-left">
-            <thead className="bg-slate-50 text-slate-500 text-xs">
+          <table className="w-full text-xs text-left">
+            <thead className="bg-[var(--el-fill-color-light)] text-[var(--el-text-color-secondary)]">
               <tr>
                 <th className="p-3">订单编号 / 退款单号</th>
                 <th className="p-3">商品信息</th>
@@ -101,66 +314,255 @@ export default function AdminAfterSalesPage() {
                 <th className="p-3">操作</th>
               </tr>
             </thead>
-            <tbody className="divide-y divide-slate-100">
-              {items.map((item) => {
-                const st = AFTER_SALE_STATUS_LABEL[item.status] || {
-                  label: item.status,
-                  color: "bg-slate-100",
-                };
-                return (
-                  <tr key={item.id} className="hover:bg-slate-50/70">
-                    <td className="p-3 font-mono text-xs">
-                      <div className="text-slate-800">{item.order.orderNo}</div>
-                      <div className="text-slate-400">{item.refundNo}</div>
-                    </td>
-                    <td className="p-3">
-                      <div className="font-medium text-slate-900">{item.productName}</div>
-                      <div className="text-xs text-slate-400">
-                        {item.spec} × {item.quantity}
-                      </div>
-                    </td>
-                    <td className="p-3 text-slate-700">{item.user.nickname}</td>
-                    <td className="p-3 font-semibold text-rose-600">
-                      {formatCurrency(item.refundAmount)}
-                    </td>
-                    <td className="p-3 text-xs text-slate-600">
-                      {item.refundType === "REFUND_ONLY" ? "仅退款" : "退货退款"}
-                    </td>
-                    <td className="p-3 text-xs text-slate-500 max-w-xs truncate">{item.reason}</td>
-                    <td className="p-3">
-                      <span className={`px-2 py-0.5 rounded border text-xs ${st.color}`}>
-                        {st.label}
-                      </span>
-                    </td>
-                    <td className="p-3 text-xs space-x-2">
-                      {item.status === "PENDING" ? (
-                        <>
-                          <button
-                            type="button"
-                            onClick={() => handleAudit(item.id, "COMPLETED")}
-                            className="text-emerald-600 font-medium hover:underline"
-                          >
-                            同意退款
-                          </button>
-                          <button
-                            type="button"
-                            onClick={() => handleAudit(item.id, "REJECTED")}
-                            className="text-rose-500 hover:underline"
-                          >
-                            驳回
-                          </button>
-                        </>
-                      ) : (
-                        <span className="text-slate-400">已处理</span>
-                      )}
-                    </td>
-                  </tr>
-                );
-              })}
+            <tbody className="divide-y divide-[var(--el-border-color-light)]">
+              {loading ? (
+                <tr>
+                  <td colSpan={8} className="p-8 text-center text-[var(--el-text-color-secondary)]">
+                    正在加载售后数据...
+                  </td>
+                </tr>
+              ) : items.length === 0 ? (
+                <tr>
+                  <td colSpan={8} className="p-8 text-center text-[var(--el-text-color-secondary)]">
+                    暂无符合条件的售后申请
+                  </td>
+                </tr>
+              ) : (
+                items.map((item) => {
+                  const st = AFTER_SALE_STATUS_LABEL[item.status] || {
+                    label: item.status,
+                    color: "",
+                  };
+                  const badgeCls =
+                    DARK_SAFE_AFTERSALE_BADGE[item.status] ||
+                    "bg-[var(--el-fill-color-light)] text-[var(--el-text-color-regular)] border-[var(--el-border-color-light)]";
+                  return (
+                    <tr
+                      key={item.id}
+                      className="hover:bg-[var(--el-fill-color-light)]/70 transition-colors"
+                    >
+                      <td className="p-3 font-mono">
+                        <div className="text-[var(--el-text-color-primary)] font-medium">
+                          {item.order.orderNo}
+                        </div>
+                        <div className="text-[11px] text-[var(--el-text-color-secondary)]">
+                          {item.refundNo}
+                        </div>
+                      </td>
+                      <td className="p-3">
+                        <div className="font-medium text-[var(--el-text-color-primary)]">
+                          {item.productName}
+                        </div>
+                        <div className="text-[11px] text-[var(--el-text-color-secondary)]">
+                          {item.spec} × {item.quantity}
+                        </div>
+                      </td>
+                      <td className="p-3 text-[var(--el-text-color-regular)]">
+                        {item.user.nickname}
+                      </td>
+                      <td className="p-3 font-semibold text-rose-600 [html.dark_&]:text-rose-400">
+                        {formatCurrency(item.refundAmount)}
+                      </td>
+                      <td className="p-3">
+                        <span
+                          className={`px-2 py-0.5 rounded text-[11px] ${
+                            item.refundType === "RETURN_REFUND"
+                              ? "bg-blue-50 text-blue-700 [html.dark_&]:bg-blue-950/50 [html.dark_&]:text-blue-300"
+                              : "bg-[var(--el-fill-color-light)] text-[var(--el-text-color-regular)]"
+                          }`}
+                        >
+                          {item.refundType === "REFUND_ONLY" ? "仅退款" : "退货退款"}
+                        </span>
+                      </td>
+                      <td className="p-3 text-[var(--el-text-color-secondary)] max-w-[200px] truncate">
+                        {item.reason}
+                      </td>
+                      <td className="p-3">
+                        <span className={`px-2 py-0.5 rounded border inline-block ${badgeCls}`}>
+                          {st.label}
+                        </span>
+                      </td>
+                      <td className="p-3 whitespace-nowrap space-x-2">
+                        <button
+                          type="button"
+                          onClick={() => openModal(item)}
+                          className="text-[#409eff] font-medium hover:underline"
+                        >
+                          {item.status === "PENDING" ? "审核详情" : "查看详情"}
+                        </button>
+                      </td>
+                    </tr>
+                  );
+                })
+              )}
             </tbody>
           </table>
         </div>
       </div>
+
+      {/* 售后审核详情弹窗 */}
+      {activeItem && (
+        <div
+          className="fixed inset-0 z-50 bg-slate-900/50 backdrop-blur-[1px] flex items-center justify-center p-4"
+          onClick={() => setActiveItem(null)}
+        >
+          <div
+            className="w-full max-w-xl rounded-2xl bg-[var(--el-bg-color)] text-[var(--el-text-color-primary)] border border-[var(--el-border-color-light)] shadow-2xl overflow-hidden flex flex-col max-h-[90vh]"
+            onClick={(e) => e.stopPropagation()}
+          >
+            {/* Modal Header */}
+            <div className="px-5 py-4 border-b border-[var(--el-border-color-light)] flex items-center justify-between">
+              <div>
+                <h3 className="text-sm font-bold flex items-center gap-2">
+                  售后审核详情
+                  <span
+                    className={`text-xs font-medium px-2 py-0.5 rounded border ${
+                      DARK_SAFE_AFTERSALE_BADGE[activeItem.status] || ""
+                    }`}
+                  >
+                    {AFTER_SALE_STATUS_LABEL[activeItem.status]?.label || activeItem.status}
+                  </span>
+                </h3>
+                <div className="text-xs font-mono text-[var(--el-text-color-secondary)] mt-0.5">
+                  {activeItem.refundNo} · 申请于 {formatDateTime(activeItem.createdAt)}
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() => setActiveItem(null)}
+                className="p-1.5 rounded-lg text-[var(--el-text-color-secondary)] hover:bg-[var(--el-fill-color-light)]"
+              >
+                <X className="w-5 h-5" />
+              </button>
+            </div>
+
+            {/* Modal Body */}
+            <div className="p-5 overflow-y-auto space-y-4 text-xs">
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                <div className="p-3 rounded-xl bg-[var(--el-fill-color-light)] border border-[var(--el-border-color-light)] space-y-1">
+                  <div className="text-[var(--el-text-color-secondary)]">关联销售订单</div>
+                  <div className="font-mono font-semibold">{activeItem.order.orderNo}</div>
+                  <div className="text-[var(--el-text-color-secondary)]">
+                    订单状态：{ORDER_STATUS_LABEL[activeItem.order.status]?.label || activeItem.order.status}
+                  </div>
+                </div>
+                <div className="p-3 rounded-xl bg-[var(--el-fill-color-light)] border border-[var(--el-border-color-light)] space-y-1">
+                  <div className="text-[var(--el-text-color-secondary)]">申请退款金额</div>
+                  <div className="text-lg font-bold text-rose-600 [html.dark_&]:text-rose-400">
+                    {formatCurrency(activeItem.refundAmount)}
+                  </div>
+                  <div className="text-[var(--el-text-color-secondary)]">
+                    退回渠道：{activeItem.refundChannel}
+                  </div>
+                </div>
+              </div>
+
+              <div className="p-3.5 rounded-xl border border-[var(--el-border-color-light)] space-y-2">
+                <div className="flex items-center justify-between">
+                  <span className="font-semibold">
+                    {activeItem.productName}（{activeItem.spec}）× {activeItem.quantity}
+                  </span>
+                  <span className="px-2 py-0.5 rounded bg-[var(--el-color-primary-light-9)] text-[#409eff]">
+                    {activeItem.refundType === "RETURN_REFUND" ? "退货退款" : "仅退款"}
+                  </span>
+                </div>
+                <div className="text-[var(--el-text-color-regular)]">
+                  买家：{activeItem.user.nickname}（{activeItem.user.region}）
+                </div>
+                <div className="p-2.5 rounded-lg bg-[var(--el-fill-color-light)] text-[var(--el-text-color-regular)]">
+                  <span className="text-[var(--el-text-color-secondary)]">退款原因：</span>
+                  {activeItem.reason}
+                </div>
+              </div>
+
+              {activeItem.refundType === "RETURN_REFUND" && activeItem.status === "PENDING" && (
+                <div className="flex items-start gap-2 p-3 rounded-xl bg-emerald-50 border border-emerald-200 text-emerald-700 [html.dark_&]:bg-emerald-950/40 [html.dark_&]:border-emerald-800/60 [html.dark_&]:text-emerald-300">
+                  <PackageCheck className="w-4 h-4 shrink-0 mt-0.5" />
+                  <span>
+                    本单为<strong>退货退款</strong>，点击「同意退款」后系统将在数据库事务内自动回补对应商品库存 +{activeItem.quantity}，并同步写入库存流水（StockLedger）与业务动态。
+                  </span>
+                </div>
+              )}
+
+              {/* AI 审核建议 */}
+              <div className="space-y-2">
+                <div className="flex items-center justify-between">
+                  <span className="font-semibold text-[var(--el-text-color-primary)]">
+                    AI 辅助审核
+                  </span>
+                  <button
+                    type="button"
+                    disabled={aiLoading}
+                    onClick={() => requestAiAdvice(activeItem)}
+                    className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-[var(--el-color-primary-light-9)] border border-[var(--el-color-primary-light-5)] text-[#409eff] font-medium hover:opacity-90 disabled:opacity-50"
+                  >
+                    <Sparkles className={`w-3.5 h-3.5 ${aiLoading ? "animate-pulse" : ""}`} />
+                    {aiLoading ? "正在生成 AI 审核建议..." : "AI 审核建议"}
+                  </button>
+                </div>
+                {aiAdvice && (
+                  <div className="p-3 rounded-xl border border-[var(--el-color-primary-light-5)] bg-[var(--el-color-primary-light-9)] text-[var(--el-text-color-primary)] whitespace-pre-wrap leading-relaxed">
+                    {aiAdvice}
+                  </div>
+                )}
+              </div>
+
+              {/* 审核备注 */}
+              {activeItem.status === "PENDING" && (
+                <div className="space-y-1.5">
+                  <label className="block font-medium text-[var(--el-text-color-regular)]">
+                    审核备注（选填，将记入业务动态）
+                  </label>
+                  <textarea
+                    rows={2}
+                    value={auditNote}
+                    onChange={(e) => setAuditNote(e.target.value)}
+                    placeholder="填写核实情况或驳回理由..."
+                    className="w-full px-3 py-2 rounded-lg border border-[var(--el-border-color-light)] bg-[var(--el-fill-color-blank)] text-[var(--el-text-color-primary)] focus:outline-none focus:border-[#409eff]"
+                  />
+                </div>
+              )}
+            </div>
+
+            {/* Modal Footer */}
+            <div className="px-5 py-3.5 border-t border-[var(--el-border-color-light)] flex flex-wrap items-center justify-end gap-2">
+              {activeItem.status === "PENDING" ? (
+                <>
+                  <button
+                    type="button"
+                    disabled={submitting}
+                    onClick={() => handleAudit(activeItem.id, "REJECTED", auditNote)}
+                    className="inline-flex items-center gap-1 px-4 py-1.5 rounded-lg border border-rose-300 [html.dark_&]:border-rose-800 text-rose-600 [html.dark_&]:text-rose-400 text-xs font-medium hover:bg-rose-50 [html.dark_&]:hover:bg-rose-950/40 disabled:opacity-50"
+                  >
+                    <XCircle className="w-3.5 h-3.5" />
+                    驳回申请
+                  </button>
+                  <button
+                    type="button"
+                    disabled={submitting}
+                    onClick={() => handleAudit(activeItem.id, "COMPLETED", auditNote)}
+                    className="inline-flex items-center gap-1 px-4 py-1.5 rounded-lg bg-emerald-600 text-white text-xs font-medium hover:bg-emerald-700 disabled:opacity-50"
+                  >
+                    <CheckCircle2 className="w-3.5 h-3.5" />
+                    同意退款
+                  </button>
+                </>
+              ) : (
+                <span className="text-xs text-[var(--el-text-color-secondary)] mr-auto">
+                  该售后单已审结，防重保护已锁定不可二次操作
+                </span>
+              )}
+              <button
+                type="button"
+                onClick={() => setActiveItem(null)}
+                className="px-4 py-1.5 rounded-lg border border-[var(--el-border-color-light)] text-xs text-[var(--el-text-color-regular)] hover:bg-[var(--el-fill-color-light)]"
+              >
+                关闭
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 }
