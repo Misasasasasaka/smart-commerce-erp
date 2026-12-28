@@ -14,6 +14,7 @@ import {
   FileSpreadsheet,
   FolderTree,
   ListChecks,
+  LogOut,
   Megaphone,
   Menu as MenuIconGlyph,
   MessageSquareText,
@@ -37,6 +38,13 @@ import { ADMIN_MENU_TREE, AdminMenuItem, findMenuTrailByPath } from "@/lib/admin
 import { initThemeTransition, ThemeMode, toggleThemeWithRipple } from "@/lib/theme-animation";
 import { AiAssistantDrawer } from "./AiAssistantDrawer";
 import { TagsBar } from "./TagsBar";
+
+interface SessionUser {
+  id: string;
+  username: string;
+  nickname: string;
+  role: string;
+}
 
 function MenuIcon({ name, className = "w-[17px] h-[17px]" }: { name: AdminMenuItem["icon"]; className?: string }) {
   switch (name) {
@@ -101,6 +109,7 @@ export function AdminShell({ children }: { children: React.ReactNode }) {
   const [theme, setTheme] = useState<ThemeMode>("light");
   const [aiOpen, setAiOpen] = useState(false);
   const [accountMenuOpen, setAccountMenuOpen] = useState(false);
+  const [sessionUser, setSessionUser] = useState<SessionUser | null>(null);
   const [openGroups, setOpenGroups] = useState<Record<string, boolean>>({
     "catalog-group": true,
     "procurement-group": false,
@@ -116,6 +125,26 @@ export function AdminShell({ children }: { children: React.ReactNode }) {
     const initial = initThemeTransition();
     setTheme(initial);
   }, []);
+
+  useEffect(() => {
+    let active = true;
+    fetch("/api/auth/session", { cache: "no-store" })
+      .then(async (res) => {
+        if (!active) return;
+        if (res.status === 401 || res.status === 403) {
+          router.replace(`/login?redirect=${encodeURIComponent(pathname || "/admin")}`);
+          return;
+        }
+        const data = await res.json().catch(() => null);
+        if (active && data?.authenticated && data?.user) {
+          setSessionUser(data.user);
+        }
+      })
+      .catch(() => {});
+    return () => {
+      active = false;
+    };
+  }, [pathname, router]);
 
   const breadcrumbTrail = useMemo(() => findMenuTrailByPath(ADMIN_MENU_TREE, pathname), [pathname]);
   useEffect(() => {
@@ -155,6 +184,18 @@ export function AdminShell({ children }: { children: React.ReactNode }) {
     setTheme(next);
   }
 
+  async function handleLogout() {
+    setAccountMenuOpen(false);
+    try {
+      await fetch("/api/auth/session", { method: "DELETE" });
+    } catch {
+      // ignore network error and redirect to login
+    }
+    setSessionUser(null);
+    router.replace("/login");
+    router.refresh();
+  }
+
   function toggleGroup(id: string) {
     if (isCollapse) {
       setIsCollapse(false);
@@ -163,6 +204,9 @@ export function AdminShell({ children }: { children: React.ReactNode }) {
     }
     setOpenGroups((prev) => ({ ...prev, [id]: !prev[id] }));
   }
+
+  const displayName = sessionUser?.nickname || sessionUser?.username || "未登录";
+  const avatarGlyph = displayName.slice(0, 1).toUpperCase();
 
   return (
     <div className="h-screen w-full overflow-hidden flex" style={{ backgroundColor: "var(--el-bg-color-page)" }}>
@@ -283,15 +327,26 @@ export function AdminShell({ children }: { children: React.ReactNode }) {
                 style={{ color: "var(--el-text-color-regular)" }}
               >
                 <div className="w-[30px] h-[30px] rounded-full bg-[#409eff] text-white text-xs font-semibold flex items-center justify-center">
-                  随
+                  {avatarGlyph}
                 </div>
-                <span className="hidden sm:inline">随心系</span>
+                <span className="hidden sm:inline">{displayName}</span>
+                {sessionUser?.role && (
+                  <span
+                    className="hidden md:inline text-[10px] px-1.5 py-0.5 rounded font-mono"
+                    style={{
+                      backgroundColor: "var(--el-fill-color-light)",
+                      color: "var(--el-text-color-secondary)",
+                    }}
+                  >
+                    {sessionUser.role}
+                  </span>
+                )}
                 <span style={{ color: "var(--el-text-color-secondary)" }}>⌄</span>
               </button>
 
               {accountMenuOpen && (
                 <div
-                  className="absolute right-0 mt-2 w-40 rounded-lg border shadow-lg py-1 z-40 text-xs"
+                  className="absolute right-0 mt-2 w-44 rounded-lg border shadow-lg py-1 z-40 text-xs"
                   style={{
                     backgroundColor: "var(--el-bg-color)",
                     borderColor: "var(--el-border-color-light)",
@@ -303,7 +358,7 @@ export function AdminShell({ children }: { children: React.ReactNode }) {
                       setAccountMenuOpen(false);
                       router.push("/admin");
                     }}
-                    className="w-full text-left px-3.5 py-2 hover:bg-blue-50/70 hover:text-[#409eff]"
+                    className="w-full text-left px-3.5 py-2 hover:bg-blue-50/70 dark:hover:bg-white/5 hover:text-[#409eff]"
                   >
                     返回电商工作台
                   </button>
@@ -313,20 +368,28 @@ export function AdminShell({ children }: { children: React.ReactNode }) {
                       setAccountMenuOpen(false);
                       router.push("/store");
                     }}
-                    className="w-full text-left px-3.5 py-2 hover:bg-blue-50/70 hover:text-[#409eff]"
+                    className="w-full text-left px-3.5 py-2 hover:bg-blue-50/70 dark:hover:bg-white/5 hover:text-[#409eff]"
                   >
                     访问 C 端买家商城
                   </button>
-                  <div className="my-1 border-t" style={{ borderColor: "var(--el-border-color-light)" }} />
                   <button
                     type="button"
                     onClick={() => {
                       setAccountMenuOpen(false);
                       setAiOpen(true);
                     }}
-                    className="w-full text-left px-3.5 py-2 hover:bg-blue-50/70 hover:text-[#409eff]"
+                    className="w-full text-left px-3.5 py-2 hover:bg-blue-50/70 dark:hover:bg-white/5 hover:text-[#409eff]"
                   >
                     打开 AI 智能助手
+                  </button>
+                  <div className="my-1 border-t" style={{ borderColor: "var(--el-border-color-light)" }} />
+                  <button
+                    type="button"
+                    onClick={handleLogout}
+                    className="w-full text-left px-3.5 py-2 text-rose-500 hover:bg-rose-500/10 flex items-center gap-1.5"
+                  >
+                    <LogOut className="w-3.5 h-3.5" />
+                    <span>退出登录</span>
                   </button>
                 </div>
               )}
