@@ -1,11 +1,15 @@
 import { NextRequest, NextResponse } from "next/server";
 import { prisma } from "@/lib/prisma";
+import { requireAuthAndPermission } from "@/lib/auth";
 import { formatNowLabel, parseStrictInteger } from "@/app/api/warehouse/_shared";
 
 export const dynamic = "force-dynamic";
 
 export async function GET(req: NextRequest) {
   try {
+    const gate = await requireAuthAndPermission(req, ["warehouse:bins"]);
+    if (!gate.ok) return gate.response;
+
     const warehouse = new URL(req.url).searchParams.get("warehouse")?.trim() || "";
     const where = warehouse && warehouse !== "ALL" ? { warehouse } : {};
 
@@ -38,6 +42,10 @@ export async function GET(req: NextRequest) {
 
 export async function PATCH(req: NextRequest) {
   try {
+    const gate = await requireAuthAndPermission(req, ["warehouse:bins"]);
+    if (!gate.ok) return gate.response;
+    const operator = gate.auth.user.nickname || gate.auth.user.username;
+
     const body = await req.json();
     const id = typeof body.id === "string" ? body.id.trim() : "";
     const warehouse = typeof body.warehouse === "string" ? body.warehouse.trim() : "主仓库";
@@ -82,7 +90,7 @@ export async function PATCH(req: NextRequest) {
         data: {
           type: "STOCK",
           title: "库位利用率已调整",
-          detail: `${bin.warehouse} ${bin.zone}-${String(bin.slot).padStart(2, "0")} 利用率由 ${target.utilization}% 调整为 ${bin.utilization}%（存放 ${bin.skuCount} 款 SKU）`,
+          detail: `${bin.warehouse} ${bin.zone}-${String(bin.slot).padStart(2, "0")} 利用率由 ${target.utilization}% 调整为 ${bin.utilization}%（存放 ${bin.skuCount} 款 SKU；操作人：${operator}）`,
           timeLabel: formatNowLabel(),
         },
       });

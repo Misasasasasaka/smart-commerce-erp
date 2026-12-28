@@ -1,6 +1,7 @@
 import { NextRequest, NextResponse } from "next/server";
 import { Prisma } from "@prisma/client";
 import { prisma } from "@/lib/prisma";
+import { requireAuthAndPermission } from "@/lib/auth";
 import {
   formatNowLabel,
   generateBusinessNo,
@@ -379,6 +380,9 @@ async function executeOrderShipmentInTx(
 
 export async function GET(req: NextRequest) {
   try {
+    const gate = await requireAuthAndPermission(req, ["warehouse:shipment"]);
+    if (!gate.ok) return gate.response;
+
     const { searchParams } = new URL(req.url);
     const status = searchParams.get("status") || "ALL"; // ALL | PENDING_SHIP | MISSING_TRACKING | SHIPPED | PENDING_AUDIT | BLOCKED
     const q = searchParams.get("q")?.trim() || "";
@@ -518,13 +522,15 @@ export async function GET(req: NextRequest) {
 // 单笔录入运单发货 / 已完成缺运单补录（持久库存预扣契约 + 人工核对兜底）
 export async function PATCH(req: NextRequest) {
   try {
+    const gate = await requireAuthAndPermission(req, ["warehouse:shipment"]);
+    if (!gate.ok) return gate.response;
+    const operator = gate.auth.user.nickname || gate.auth.user.username;
+
     const body = await req.json();
     const id = typeof body.id === "string" ? body.id.trim() : "";
     const carrier =
       typeof body.carrier === "string" && body.carrier.trim() ? body.carrier.trim() : "顺丰速运";
     const trackingInput = typeof body.trackingNo === "string" ? body.trackingNo.trim() : "";
-    const operator =
-      typeof body.operator === "string" && body.operator.trim() ? body.operator.trim() : "陈仓管";
     const rawDecision = typeof body.reconciliationDecision === "string" ? body.reconciliationDecision.trim() : "";
     const reconciliationDecision: ReconciliationDecision | undefined =
       rawDecision === "DEDUCT_NOW" || rawDecision === "ALREADY_DEDUCTED"
@@ -625,6 +631,10 @@ export async function PATCH(req: NextRequest) {
 // 批量一键生成运单发货 / 批量补录缺失运单（绝不对无预扣证据订单盲目扣库存，缺少证据自动跳过并提示人工核对）
 export async function POST(req: NextRequest) {
   try {
+    const gate = await requireAuthAndPermission(req, ["warehouse:shipment"]);
+    if (!gate.ok) return gate.response;
+    const operator = gate.auth.user.nickname || gate.auth.user.username;
+
     const body = await req.json();
     const rawIds: unknown[] = Array.isArray(body.orderIds) ? body.orderIds : [];
     const orderIds = Array.from(
@@ -632,8 +642,6 @@ export async function POST(req: NextRequest) {
     );
     const carrier =
       typeof body.carrier === "string" && body.carrier.trim() ? body.carrier.trim() : "顺丰速运";
-    const operator =
-      typeof body.operator === "string" && body.operator.trim() ? body.operator.trim() : "陈仓管";
 
     if (orderIds.length === 0) {
       return NextResponse.json({ error: "请至少选择一笔待发货或待补录运单的订单" }, { status: 400 });

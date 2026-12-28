@@ -1,5 +1,6 @@
 import { NextRequest, NextResponse } from "next/server";
 import { prisma } from "@/lib/prisma";
+import { hasAnyRequiredPermission, requireAuthAndPermission } from "@/lib/auth";
 import {
   formatNowLabel,
   generateBusinessNo,
@@ -51,6 +52,13 @@ function findReliableProductMatch<T extends MatchableProduct>(
 
 export async function GET(req: NextRequest) {
   try {
+    const gate = await requireAuthAndPermission(req, [
+      "procurement:read",
+      "procurement:receive",
+      "warehouse:inventory",
+    ]);
+    if (!gate.ok) return gate.response;
+
     const { searchParams } = new URL(req.url);
     const status = searchParams.get("status") || "ALL";
     const q = searchParams.get("q")?.trim() || "";
@@ -133,6 +141,10 @@ export async function GET(req: NextRequest) {
 
 export async function POST(req: NextRequest) {
   try {
+    const gate = await requireAuthAndPermission(req, ["procurement:write"]);
+    if (!gate.ok) return gate.response;
+    const operator = gate.auth.user.nickname || gate.auth.user.username;
+
     const body = await req.json();
     const materialName = typeof body.materialName === "string" ? body.materialName.trim() : "";
     const quantity = parseStrictInteger(body.quantity);
@@ -187,7 +199,7 @@ export async function POST(req: NextRequest) {
         data: {
           type: "PURCHASE",
           title: "新建采购申请单",
-          detail: `采购单 ${created.poNo}（${created.materialName} × ${created.quantity}${created.unit}）已提交待审批`,
+          detail: `采购单 ${created.poNo}（${created.materialName} × ${created.quantity}${created.unit}）已提交待审批（操作人：${operator}）`,
           timeLabel: formatNowLabel(),
         },
       });
@@ -204,6 +216,15 @@ export async function POST(req: NextRequest) {
 
 export async function PATCH(req: NextRequest) {
   try {
+    const gate = await requireAuthAndPermission(req, [
+      "procurement:receive",
+      "procurement:approve",
+      "procurement:write",
+      "warehouse:inbound",
+    ]);
+    if (!gate.ok) return gate.response;
+    const operator = gate.auth.user.nickname || gate.auth.user.username;
+
     const body = await req.json();
     const id = typeof body.id === "string" ? body.id.trim() : "";
     const targetStatus = typeof body.status === "string" ? body.status.trim() : "";
@@ -213,8 +234,20 @@ export async function PATCH(req: NextRequest) {
         : null;
     const confirmTargetSku = body.confirmTargetSku === true;
     const confirmUnitConversion = body.confirmUnitConversion === true;
-    const operator =
-      typeof body.operator === "string" && body.operator.trim() ? body.operator.trim() : "陈仓管";
+
+    const requiredForAction =
+      targetStatus === "ARRIVED"
+        ? ["procurement:receive", "warehouse:inbound"]
+        : ["procurement:approve", "procurement:write"];
+    if (!hasAnyRequiredPermission(gate.auth.permissions, requiredForAction)) {
+      return NextResponse.json(
+        {
+          error: `权限不足：当前角色 ${gate.auth.user.role} 无法执行采购单状态变更（${targetStatus || "UNKNOWN"}），缺少权限 ${requiredForAction.join(" 或 ")}`,
+          code: "FORBIDDEN",
+        },
+        { status: 403 }
+      );
+    }
     const hasCustomReceiveQty =
       body.receiveQuantity !== undefined &&
       body.receiveQuantity !== null &&
@@ -333,7 +366,7 @@ export async function PATCH(req: NextRequest) {
           data: {
             type: "PURCHASE",
             title: "采购单审批通过",
-            detail: `采购单 ${current.poNo}（${current.supplier.name}）已批准采购，数量 ${current.quantity}${current.unit}`,
+            detail: `采购单 ${current.poNo}（${current.supplier.name}）已批准采购，数量 ${current.quantity}${current.unit}（审批人：${operator}）`,
             timeLabel: formatNowLabel(),
           },
         });
@@ -342,7 +375,7 @@ export async function PATCH(req: NextRequest) {
           data: {
             type: "PURCHASE",
             title: "采购单已关闭",
-            detail: `采购单 ${current.poNo}（${current.materialName}）已被驳回或取消`,
+            detail: `采购单 ${current.poNo}（${current.materialName}）已被驳回或取消（操作人：${operator}）`,
             timeLabel: formatNowLabel(),
           },
         });
@@ -395,7 +428,7 @@ export async function PATCH(req: NextRequest) {
           data: {
             type: "PURCHASE",
             title: "采购单验收结单",
-            detail: `采购单 ${current.poNo}（${current.materialName}）已完成最终质检与结单`,
+            detail: `采购单 ${current.poNo}（${current.materialName}）已完成最终质检与结单（操作人：${operator}）`,
             timeLabel: formatNowLabel(),
           },
         });
