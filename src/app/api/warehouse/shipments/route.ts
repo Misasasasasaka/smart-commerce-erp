@@ -56,20 +56,26 @@ interface OrderWithItemsAndRefunds {
   }>;
 }
 
-function getCompletedRefundAmount(order: {
+function toCents(amount: number): number {
+  return Math.round(amount * 100);
+}
+
+function getCompletedRefundCents(order: {
   afterSales: Array<{ status: string; refundAmount: number }>;
 }): number {
   return order.afterSales
     .filter((a) => a.status === "COMPLETED")
-    .reduce((sum, a) => sum + a.refundAmount, 0);
+    .reduce((sum, a) => sum + toCents(a.refundAmount), 0);
 }
 
+// 与 Agent 3 统一采用整数分口径判定全额退款，杜绝浮点容差导致剩 1 分钱被误判为全额退款而阻发
 function isOrderFullyRefunded(order: {
   totalAmount: number;
   afterSales: Array<{ status: string; refundAmount: number }>;
 }): boolean {
-  const refunded = getCompletedRefundAmount(order);
-  return order.totalAmount > 0 && refunded >= order.totalAmount - 0.001;
+  const totalCents = toCents(order.totalAmount);
+  const refundedCents = getCompletedRefundCents(order);
+  return totalCents > 0 && refundedCents >= totalCents;
 }
 
 function aggregateOrderSkuTotals(order: OrderWithItemsAndRefunds) {
@@ -125,13 +131,23 @@ function isLegacyStoreCheckoutOrderShape(order: {
  *    仅在订单形态（XL- / 线上商城 / 线上自营 / 单明细）与同事务写入的 ActivityLog（±15s 时间窗）完全吻合时判定为已预扣；
  * 3. UNVERIFIED_MISSING_LEDGER：缺少可靠预扣证据的历史/线下/手工订单，严禁盲目再次扣减库存，必须人工核对确认。
  */
+interface UncoveredSkuItem {
+  skuCode: string;
+  productId: string;
+  productName: string;
+  warehouse: string;
+  orderedQty: number;
+  coveredQty: number;
+  remainingQty: number;
+}
+
 async function resolveOrderStockEvidenceInTx(
   tx: Prisma.TransactionClient,
   order: OrderWithItemsAndRefunds
 ): Promise<{
   evidence: DeductionEvidence;
   skuTotals: Map<string, { productId: string; productName: string; warehouse: string; quantity: number }>;
-  uncoveredSkus: string[];
+  uncoveredItems: UncoveredSkuItem[];
 }> {
   const skuTotals = aggregateOrderSkuTotals(order);
 
@@ -149,15 +165,25 @@ async function resolveOrderStockEvidenceInTx(
     deductedQtyBySku.set(l.skuCode, (deductedQtyBySku.get(l.skuCode) || 0) + deducted);
   }
 
-  const uncoveredSkus: string[] = [];
+  const uncoveredItems: UncoveredSkuItem[] = [];
   for (const [skuCode, agg] of Array.from(skuTotals.entries())) {
-    if ((deductedQtyBySku.get(skuCode) || 0) < agg.quantity) {
-      uncoveredSkus.push(skuCode);
+    const coveredQty = deductedQtyBySku.get(skuCode) || 0;
+    const remainingQty = Math.max(0, agg.quantity - coveredQty);
+    if (remainingQty > 0) {
+      uncoveredItems.push({
+        skuCode,
+        productId: agg.productId,
+        productName: agg.productName,
+        warehouse: agg.warehouse,
+        orderedQty: agg.quantity,
+        coveredQty,
+        remainingQty,
+      });
     }
   }
 
-  if (skuTotals.size > 0 && uncoveredSkus.length === 0) {
-    return { evidence: "LEDGER_CONFIRMED", skuTotals, uncoveredSkus: [] };
+  if (skuTotals.size > 0 && uncoveredItems.length === 0) {
+    return { evidence: "LEDGER_CONFIRMED", skuTotals, uncoveredItems: [] };
   }
 
   // 兼容旧版 /api/orders 下单路径：未写 ORDER_DEDUCT 但同事务扣减库存并写入了精确匹配的 ActivityLog
@@ -176,12 +202,12 @@ async function resolveOrderStockEvidenceInTx(
         select: { id: true },
       });
       if (legacyLog) {
-        return { evidence: "LEGACY_CHECKOUT_EVIDENCE", skuTotals, uncoveredSkus: [] };
+        return { evidence: "LEGACY_CHECKOUT_EVIDENCE", skuTotals, uncoveredItems: [] };
       }
     }
   }
 
-  return { evidence: "UNVERIFIED_MISSING_LEDGER", skuTotals, uncoveredSkus };
+  return { evidence: "UNVERIFIED_MISSING_LEDGER", skuTotals, uncoveredItems };
 }
 
 /**
@@ -265,7 +291,7 @@ async function executeOrderShipmentInTx(
   }
 
   // 持久库存预扣契约校验（在更新订单状态前执行，防止无证据订单被盲目扣库存或改状态）
-  const { evidence, skuTotals, uncoveredSkus } = await resolveOrderStockEvidenceInTx(tx, order);
+  const { evidence, uncoveredItems } = await resolveOrderStockEvidenceInTx(tx, order);
 
   if (evidence === "UNVERIFIED_MISSING_LEDGER" && !reconciliationDecision) {
     return {
@@ -296,38 +322,37 @@ async function executeOrderShipmentInTx(
 
   let deductedAny = false;
 
-  // 仅当运营员对无预扣流水订单显式确认 DEDUCT_NOW 时，才对未覆盖 SKU 执行原子防负扣减与 OUTBOUND 记账
+  // 仅当运营员对无预扣/部分预扣订单显式确认 DEDUCT_NOW 时，逐 SKU 仅对剩余未覆盖数量（orderedQty - coveredQty）执行原子扣减与 OUTBOUND 记账
   if (evidence === "UNVERIFIED_MISSING_LEDGER" && reconciliationDecision === "DEDUCT_NOW") {
-    for (const skuCode of uncoveredSkus) {
-      const agg = skuTotals.get(skuCode);
-      if (!agg) continue;
+    for (const item of uncoveredItems) {
+      if (item.remainingQty <= 0) continue;
 
       const decRes = await tx.product.updateMany({
         where: {
-          id: agg.productId,
-          stock: { gte: agg.quantity },
+          id: item.productId,
+          stock: { gte: item.remainingQty },
         },
         data: {
-          stock: { decrement: agg.quantity },
+          stock: { decrement: item.remainingQty },
         },
       });
       if (decRes.count === 0) {
-        throw new Error(`INSUFFICIENT_STOCK:${agg.productName}:${agg.quantity}`);
+        throw new Error(`INSUFFICIENT_STOCK:${item.productName}:${item.remainingQty}`);
       }
 
       const updatedProduct = await tx.product.findUniqueOrThrow({
-        where: { id: agg.productId },
+        where: { id: item.productId },
         select: { stock: true },
       });
 
       await tx.stockLedger.create({
         data: {
           ledgerNo: generateBusinessNo("SL"),
-          skuCode,
-          productName: agg.productName,
-          warehouse: agg.warehouse,
+          skuCode: item.skuCode,
+          productName: item.productName,
+          warehouse: item.warehouse,
           changeType: "OUTBOUND",
-          delta: -agg.quantity,
+          delta: -item.remainingQty,
           balanceAfter: updatedProduct.stock,
           refNo: order.orderNo,
           operator,
