@@ -3,6 +3,7 @@
 import React, { useCallback, useEffect, useState } from "react";
 import {
   AlertCircle,
+  AlertTriangle,
   CheckCircle2,
   Eye,
   Package,
@@ -26,6 +27,12 @@ interface ShipmentOrder {
   trackingNo: string | null;
   createdAt: string;
   updatedAt: string;
+  fullRefunded: boolean;
+  hasPendingAfterSale: boolean;
+  isShipped: boolean;
+  isMissingTracking: boolean;
+  isPendingShip: boolean;
+  isBlocked: boolean;
   items: Array<{
     id: string;
     productName: string;
@@ -42,12 +49,13 @@ interface ShipmentOrder {
 interface ShipmentSummary {
   totalCount: number;
   pendingShipCount: number;
+  missingTrackingCount: number;
   shippedCount: number;
   pendingAuditCount: number;
+  blockedCount: number;
 }
 
 const CARRIERS = ["顺丰速运", "京东物流", "中通快递", "圆通速递", "韵达快递"];
-const SHIPPABLE_STATUSES = ["PENDING_SHIP", "PENDING_CONFIRM", "PARTIAL_SHIPPED"];
 
 const ORDER_BADGE_CLASS: Record<string, string> = {
   PENDING_AUDIT: "bg-amber-500/15 text-amber-500 border-amber-500/30",
@@ -63,20 +71,22 @@ export default function AdminShipmentsPage() {
   const [summary, setSummary] = useState<ShipmentSummary>({
     totalCount: 0,
     pendingShipCount: 0,
+    missingTrackingCount: 0,
     shippedCount: 0,
     pendingAuditCount: 0,
+    blockedCount: 0,
   });
 
   const [statusTab, setStatusTab] = useState("ALL");
   const [query, setQuery] = useState("");
   const [loading, setLoading] = useState(true);
 
-  // 批量发货
+  // 批量发货/补录运单
   const [selectedIds, setSelectedIds] = useState<string[]>([]);
   const [batchCarrier, setBatchCarrier] = useState("顺丰速运");
   const [batchSubmitting, setBatchSubmitting] = useState(false);
 
-  // 单笔发货弹窗
+  // 单笔发货 / 补录运单弹窗
   const [shippingOrder, setShippingOrder] = useState<ShipmentOrder | null>(null);
   const [carrier, setCarrier] = useState("顺丰速运");
   const [trackingNo, setTrackingNo] = useState("");
@@ -92,7 +102,7 @@ export default function AdminShipmentsPage() {
     setToast({ type, text });
     setTimeout(() => {
       setToast((prev) => (prev?.text === text ? null : prev));
-    }, 4000);
+    }, 4500);
   }, []);
 
   const load = useCallback(async () => {
@@ -113,7 +123,7 @@ export default function AdminShipmentsPage() {
       if (data.summary) setSummary(data.summary);
       setSelectedIds((prev) =>
         prev.filter((id) =>
-          nextItems.some((o) => o.id === id && !o.trackingNo && SHIPPABLE_STATUSES.includes(o.status))
+          nextItems.some((o) => o.id === id && (o.isPendingShip || o.isMissingTracking))
         )
       );
       setDetailOrder((prev) => (prev ? nextItems.find((o) => o.id === prev.id) || prev : null));
@@ -131,17 +141,15 @@ export default function AdminShipmentsPage() {
     return () => clearTimeout(timer);
   }, [load]);
 
-  const shippableOrders = orders.filter(
-    (o) => !o.trackingNo && SHIPPABLE_STATUSES.includes(o.status)
-  );
-  const allShippableSelected =
-    shippableOrders.length > 0 && shippableOrders.every((o) => selectedIds.includes(o.id));
+  const actionableOrders = orders.filter((o) => o.isPendingShip || o.isMissingTracking);
+  const allActionableSelected =
+    actionableOrders.length > 0 && actionableOrders.every((o) => selectedIds.includes(o.id));
 
   function toggleSelectAll() {
-    if (allShippableSelected) {
+    if (allActionableSelected) {
       setSelectedIds([]);
     } else {
-      setSelectedIds(shippableOrders.map((o) => o.id));
+      setSelectedIds(actionableOrders.map((o) => o.id));
     }
   }
 
@@ -168,12 +176,18 @@ export default function AdminShipmentsPage() {
       });
       const data = await res.json();
       if (!res.ok) {
-        setShipError(data.error || "发货失败");
+        setShipError(data.error || "操作失败");
         return;
       }
+      const modeHint =
+        data.mode === "BACKFILL_TRACKING"
+          ? "已补录运单（历史已完成订单未重复扣库存）"
+          : data.mode === "SHIPPED_REUSED_ORDER_DEDUCT"
+            ? "已确认发货（复用下单扣减流水，未重复扣库存）"
+            : "已出库发货并同步记录出库流水";
       showToast(
         "success",
-        `订单 ${shippingOrder.orderNo} 已通过 ${data.item.carrier} 发出（单号 ${data.item.trackingNo}）`
+        `订单 ${shippingOrder.orderNo} ${modeHint}（${data.item.carrier} ${data.item.trackingNo}）`
       );
       setShippingOrder(null);
       setTrackingNo("");
@@ -205,7 +219,7 @@ export default function AdminShipmentsPage() {
       const skipMsg = data.skipped?.length ? `，跳过 ${data.skipped.length} 笔` : "";
       showToast(
         "success",
-        `已一键生成 ${data.shippedCount} 笔 ${batchCarrier} 运单并完成出库${skipMsg}`
+        `已批量处理 ${data.shippedCount} 笔 ${batchCarrier} 运单${skipMsg}`
       );
       setSelectedIds([]);
       await load();
@@ -219,8 +233,10 @@ export default function AdminShipmentsPage() {
   const tabs = [
     { key: "ALL", label: "全部订单", count: summary.totalCount },
     { key: "PENDING_SHIP", label: "待发货", count: summary.pendingShipCount },
-    { key: "SHIPPED", label: "已发货", count: summary.shippedCount },
+    { key: "MISSING_TRACKING", label: "待补录运单", count: summary.missingTrackingCount },
+    { key: "SHIPPED", label: "已录运单", count: summary.shippedCount },
     { key: "PENDING_AUDIT", label: "待审核", count: summary.pendingAuditCount },
+    { key: "BLOCKED", label: "已关闭/退款", count: summary.blockedCount },
   ];
 
   return (
@@ -250,26 +266,36 @@ export default function AdminShipmentsPage() {
       {/* KPI 行 */}
       <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
         <div className="saas-card p-4">
-          <div className="text-xs text-[var(--el-text-color-secondary)]">履约订单总数</div>
-          <div className="text-xl font-bold text-[var(--el-text-color-primary)] mt-1">
-            {summary.totalCount} 单
-          </div>
-          <div className="text-xs text-[var(--el-text-color-secondary)] mt-1">C 端与渠道统一出库</div>
-        </div>
-        <div className="saas-card p-4">
           <div className="text-xs text-[var(--el-text-color-secondary)]">待发货订单</div>
           <div className="text-xl font-bold text-[#409eff] mt-1">{summary.pendingShipCount} 单</div>
-          <div className="text-xs text-[var(--el-text-color-secondary)] mt-1">支持批量一键生成运单</div>
+          <div className="text-xs text-[var(--el-text-color-secondary)] mt-1">
+            支持批量一键生成运单出库
+          </div>
         </div>
         <div className="saas-card p-4">
-          <div className="text-xs text-[var(--el-text-color-secondary)]">已发货完成</div>
+          <div className="text-xs text-[var(--el-text-color-secondary)]">已完成待补录运单</div>
+          <div className="text-xl font-bold text-amber-500 mt-1">
+            {summary.missingTrackingCount} 单
+          </div>
+          <div className="text-xs text-[var(--el-text-color-secondary)] mt-1">
+            支持补录物流信息，不重复扣库存
+          </div>
+        </div>
+        <div className="saas-card p-4">
+          <div className="text-xs text-[var(--el-text-color-secondary)]">已录入运单</div>
           <div className="text-xl font-bold text-emerald-500 mt-1">{summary.shippedCount} 单</div>
-          <div className="text-xs text-[var(--el-text-color-secondary)] mt-1">均已同步记录出库流水</div>
+          <div className="text-xs text-[var(--el-text-color-secondary)] mt-1">
+            总订单 {summary.totalCount} 单
+          </div>
         </div>
         <div className="saas-card p-4">
-          <div className="text-xs text-[var(--el-text-color-secondary)]">待审核拦截</div>
-          <div className="text-xl font-bold text-amber-500 mt-1">{summary.pendingAuditCount} 单</div>
-          <div className="text-xs text-[var(--el-text-color-secondary)] mt-1">审核通过后方可出库</div>
+          <div className="text-xs text-[var(--el-text-color-secondary)]">禁发拦截（待审/关闭/退款）</div>
+          <div className="text-xl font-bold text-rose-500 mt-1">
+            {summary.pendingAuditCount + summary.blockedCount} 单
+          </div>
+          <div className="text-xs text-[var(--el-text-color-secondary)] mt-1">
+            待审核 {summary.pendingAuditCount} · 关闭/退款 {summary.blockedCount}
+          </div>
         </div>
       </div>
 
@@ -283,7 +309,7 @@ export default function AdminShipmentsPage() {
                 发货与物流单管理
               </h2>
               <p className="text-xs text-[var(--el-text-color-secondary)]">
-                支持按待发货/已发货筛选、批量一键生成运单出库与物流单详情追溯
+                复用已扣减订单流水防重扣、支持已完成订单补录运单、严格拦截已关闭与全额退款订单
               </p>
             </div>
           </div>
@@ -309,8 +335,8 @@ export default function AdminShipmentsPage() {
             >
               <Send className="w-3.5 h-3.5" />
               {batchSubmitting
-                ? "批量发货中..."
-                : `批量一键发货${selectedIds.length > 0 ? ` (${selectedIds.length})` : ""}`}
+                ? "处理中..."
+                : `批量一键生成运单${selectedIds.length > 0 ? ` (${selectedIds.length})` : ""}`}
             </button>
           </div>
         </div>
@@ -356,9 +382,9 @@ export default function AdminShipmentsPage() {
                 <th className="p-3 w-10">
                   <input
                     type="checkbox"
-                    aria-label="全选待发货订单"
-                    checked={allShippableSelected}
-                    disabled={shippableOrders.length === 0}
+                    aria-label="全选可操作订单"
+                    checked={allActionableSelected}
+                    disabled={actionableOrders.length === 0}
                     onChange={toggleSelectAll}
                     className="accent-[#409eff]"
                   />
@@ -391,15 +417,14 @@ export default function AdminShipmentsPage() {
                   const badgeCls =
                     ORDER_BADGE_CLASS[o.status] ||
                     "bg-slate-500/15 text-slate-500 border-slate-500/30";
-                  const canShip = !o.trackingNo && SHIPPABLE_STATUSES.includes(o.status);
-                  const isShipped = Boolean(o.trackingNo) || o.status === "COMPLETED";
+                  const canAction = o.isPendingShip || o.isMissingTracking;
 
                   return (
                     <tr key={o.id} className="hover:bg-[var(--el-fill-color-light)] transition">
                       <td className="p-3">
                         <input
                           type="checkbox"
-                          disabled={!canShip}
+                          disabled={!canAction}
                           checked={selectedIds.includes(o.id)}
                           onChange={() => toggleSelectOne(o.id)}
                           aria-label={`选择订单 ${o.orderNo}`}
@@ -428,14 +453,26 @@ export default function AdminShipmentsPage() {
                             </div>
                           </div>
                         ) : (
-                          <span className="text-[var(--el-text-color-secondary)]">未录入运单</span>
+                          <span className="text-[var(--el-text-color-secondary)]">
+                            {o.isMissingTracking ? "已完成·缺运单" : "未录入运单"}
+                          </span>
                         )}
                       </td>
-                      <td className="p-3 whitespace-nowrap">
-                        <span className={`px-2 py-0.5 rounded border ${badgeCls}`}>{st.label}</span>
+                      <td className="p-3 whitespace-nowrap space-y-1">
+                        <div>
+                          <span className={`px-2 py-0.5 rounded border ${badgeCls}`}>
+                            {st.label}
+                          </span>
+                        </div>
+                        {o.fullRefunded && (
+                          <div className="text-[10px] text-rose-500">已全额退款</div>
+                        )}
+                        {!o.fullRefunded && o.hasPendingAfterSale && (
+                          <div className="text-[10px] text-amber-500">有待审售后</div>
+                        )}
                       </td>
                       <td className="p-3 text-right whitespace-nowrap space-x-2">
-                        {canShip && (
+                        {o.isPendingShip && (
                           <button
                             type="button"
                             onClick={() => {
@@ -449,13 +486,27 @@ export default function AdminShipmentsPage() {
                             录入运单发货
                           </button>
                         )}
+                        {o.isMissingTracking && (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setShippingOrder(o);
+                              setCarrier("顺丰速运");
+                              setTrackingNo("");
+                              setShipError(null);
+                            }}
+                            className="text-amber-500 font-medium hover:underline"
+                          >
+                            补录运单
+                          </button>
+                        )}
                         <button
                           type="button"
                           onClick={() => setDetailOrder(o)}
                           className="inline-flex items-center gap-1 text-[var(--el-text-color-regular)] hover:text-[#409eff]"
                         >
                           <Eye className="w-3.5 h-3.5" />
-                          {isShipped ? "物流详情" : "详情"}
+                          {o.isShipped ? "物流详情" : "详情"}
                         </button>
                       </td>
                     </tr>
@@ -467,7 +518,7 @@ export default function AdminShipmentsPage() {
         </div>
       </div>
 
-      {/* 单笔发货弹窗 */}
+      {/* 单笔发货 / 补录运单弹窗 */}
       {shippingOrder && (
         <div className="fixed inset-0 z-50 bg-black/50 flex items-center justify-center p-4">
           <form
@@ -476,7 +527,7 @@ export default function AdminShipmentsPage() {
           >
             <div className="flex items-center justify-between">
               <h3 className="text-base font-bold text-[var(--el-text-color-primary)]">
-                录入物流单并确认发货
+                {shippingOrder.isMissingTracking ? "历史已完成订单补录运单" : "录入物流单并确认发货"}
               </h3>
               <button
                 type="button"
@@ -486,6 +537,15 @@ export default function AdminShipmentsPage() {
                 <X className="w-4 h-4" />
               </button>
             </div>
+
+            {shippingOrder.isMissingTracking && (
+              <div className="flex items-start gap-2 p-3 rounded-lg bg-amber-500/15 border border-amber-500/30 text-amber-500 text-xs">
+                <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5" />
+                <span>
+                  该订单状态已为「已完成」但缺少运单号。本次操作仅补录承运商与快递单号，不会重复扣减库存或写入负流水。
+                </span>
+              </div>
+            )}
 
             <div className="p-3 rounded-lg bg-[var(--el-fill-color-light)] border border-[var(--el-border-color-light)] text-xs space-y-1">
               <div className="flex justify-between">
@@ -552,7 +612,11 @@ export default function AdminShipmentsPage() {
                 disabled={shipSubmitting}
                 className="px-4 py-2 rounded-lg bg-[#409eff] hover:bg-[#1677ff] disabled:opacity-60 text-white text-xs font-medium"
               >
-                {shipSubmitting ? "发货中..." : "确认发货并记流水"}
+                {shipSubmitting
+                  ? "提交中..."
+                  : shippingOrder.isMissingTracking
+                    ? "确认补录运单"
+                    : "确认发货"}
               </button>
             </div>
           </form>
@@ -668,16 +732,22 @@ export default function AdminShipmentsPage() {
                 {detailOrder.trackingNo ? (
                   <div>
                     <div className="font-medium text-emerald-500">
-                      已出库揽收 · {detailOrder.carrier}（{detailOrder.trackingNo}）
+                      已录入物流 · {detailOrder.carrier}（{detailOrder.trackingNo}）
                     </div>
                     <div className="text-[var(--el-text-color-secondary)]">
-                      {formatDateTime(detailOrder.updatedAt)} · 已同步写入库存出库流水
+                      {formatDateTime(detailOrder.updatedAt)}
+                    </div>
+                  </div>
+                ) : detailOrder.isMissingTracking ? (
+                  <div>
+                    <div className="font-medium text-amber-500">已完成待补录运单</div>
+                    <div className="text-[var(--el-text-color-secondary)]">
+                      可点击「补录运单」回填物流单号（不重复扣库存）
                     </div>
                   </div>
                 ) : (
                   <div>
-                    <div className="font-medium text-amber-500">等待仓库打单出库</div>
-                    <div className="text-[var(--el-text-color-secondary)]">
+                    <div className="font-medium text-[var(--el-text-color-secondary)]">
                       当前状态：{ORDER_STATUS_LABEL[detailOrder.status]?.label || detailOrder.status}
                     </div>
                   </div>

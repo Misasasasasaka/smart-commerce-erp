@@ -1,6 +1,10 @@
 import { NextRequest, NextResponse } from "next/server";
 import { prisma } from "@/lib/prisma";
-import { formatNowLabel, generateBusinessNo, parseStrictInteger } from "@/app/api/warehouse/_shared";
+import {
+  formatNowLabel,
+  generateBusinessNo,
+  parseStrictInteger,
+} from "@/app/api/warehouse/_shared";
 
 export const dynamic = "force-dynamic";
 
@@ -11,6 +15,39 @@ const ALLOWED_TRANSITIONS: Record<string, string[]> = {
   COMPLETED: [],
   CLOSED: [],
 };
+
+interface MatchableProduct {
+  id: string;
+  skuCode: string;
+  name: string;
+  unit: string;
+}
+
+/**
+ * 仅在采购物料名明确包含商品 SKU 编码或商品全名时视为“可靠匹配”。
+ * 严禁按品类、最低库存或 products[0] 兜底，防止原料误入库到无关成品。
+ */
+function findReliableProductMatch<T extends MatchableProduct>(
+  materialName: string,
+  products: T[]
+): T | null {
+  const normalizedMaterial = materialName.trim().toLowerCase();
+  if (!normalizedMaterial) return null;
+
+  const skuMatches = products.filter(
+    (p) => p.skuCode && normalizedMaterial.includes(p.skuCode.trim().toLowerCase())
+  );
+  if (skuMatches.length === 1) return skuMatches[0];
+  if (skuMatches.length > 1) return null;
+
+  const nameMatches = products.filter((p) => {
+    const prodName = p.name.trim().toLowerCase();
+    return prodName.length >= 2 && normalizedMaterial.includes(prodName);
+  });
+  if (nameMatches.length === 1) return nameMatches[0];
+
+  return null;
+}
 
 export async function GET(req: NextRequest) {
   try {
@@ -40,17 +77,26 @@ export async function GET(req: NextRequest) {
       }),
     ]);
 
-    const purchaseOrders = allPurchaseOrders.filter((po) => {
-      if (status !== "ALL" && po.status !== status) return false;
-      if (!q) return true;
-      const lower = q.toLowerCase();
-      return (
-        po.poNo.toLowerCase().includes(lower) ||
-        po.materialName.toLowerCase().includes(lower) ||
-        po.category.toLowerCase().includes(lower) ||
-        po.supplier.name.toLowerCase().includes(lower)
-      );
-    });
+    const purchaseOrders = allPurchaseOrders
+      .filter((po) => {
+        if (status !== "ALL" && po.status !== status) return false;
+        if (!q) return true;
+        const lower = q.toLowerCase();
+        return (
+          po.poNo.toLowerCase().includes(lower) ||
+          po.materialName.toLowerCase().includes(lower) ||
+          po.category.toLowerCase().includes(lower) ||
+          po.supplier.name.toLowerCase().includes(lower)
+        );
+      })
+      .map((po) => {
+        const matched = findReliableProductMatch(po.materialName, products);
+        return {
+          ...po,
+          matchedProductId: matched?.id ?? null,
+          matchedSkuCode: matched?.skuCode ?? null,
+        };
+      });
 
     const totalAmount = allPurchaseOrders.reduce((s, p) => s + p.amount, 0);
     const pendingCount = allPurchaseOrders.filter((p) => p.status === "PENDING_AUDIT").length;
@@ -107,7 +153,7 @@ export async function POST(req: NextRequest) {
       return NextResponse.json({ error: "采购金额不能为负数" }, { status: 400 });
     }
 
-    let supplier = body.supplierId
+    const supplier = body.supplierId
       ? await prisma.supplier.findUnique({ where: { id: String(body.supplierId) } })
       : await prisma.supplier.findFirst({ orderBy: { rating: "desc" } });
 
@@ -165,10 +211,14 @@ export async function PATCH(req: NextRequest) {
       typeof body.targetProductId === "string" && body.targetProductId.trim()
         ? body.targetProductId.trim()
         : null;
+    const confirmTargetSku = body.confirmTargetSku === true;
+    const confirmUnitConversion = body.confirmUnitConversion === true;
     const operator =
       typeof body.operator === "string" && body.operator.trim() ? body.operator.trim() : "陈仓管";
     const hasCustomReceiveQty =
-      body.receiveQuantity !== undefined && body.receiveQuantity !== null && body.receiveQuantity !== "";
+      body.receiveQuantity !== undefined &&
+      body.receiveQuantity !== null &&
+      body.receiveQuantity !== "";
     const customReceiveQty = hasCustomReceiveQty ? parseStrictInteger(body.receiveQuantity) : null;
 
     if (!id || !targetStatus) {
@@ -196,8 +246,16 @@ export async function PATCH(req: NextRequest) {
         };
       }
 
-      // 到货入库前置校验（放在 updateMany 之前，避免失败时误提交状态变更）
-      let preValidatedProduct = null;
+      // 到货入库严格前置校验（置于 updateMany 之前，避免任何失败导致状态脏改）
+      let validatedProduct: {
+        id: string;
+        skuCode: string;
+        name: string;
+        warehouse: string;
+        unit: string;
+        stock: number;
+      } | null = null;
+
       if (targetStatus === "ARRIVED") {
         const existingInbound = await tx.stockLedger.findFirst({
           where: { refNo: current.poNo, changeType: "INBOUND" },
@@ -205,11 +263,44 @@ export async function PATCH(req: NextRequest) {
         if (existingInbound) {
           throw new Error("DUPLICATE_INBOUND");
         }
+
+        const allProducts = await tx.product.findMany({
+          select: {
+            id: true,
+            skuCode: true,
+            name: true,
+            warehouse: true,
+            unit: true,
+            stock: true,
+          },
+        });
+        const reliableMatch = findReliableProductMatch(current.materialName, allProducts);
+
         if (targetProductId) {
-          preValidatedProduct = await tx.product.findUnique({ where: { id: targetProductId } });
-          if (!preValidatedProduct) {
+          const picked = allProducts.find((p) => p.id === targetProductId) || null;
+          if (!picked) {
             throw new Error("TARGET_PRODUCT_NOT_FOUND");
           }
+
+          const isReliablePick = reliableMatch?.id === picked.id;
+          // 非可靠匹配（如原料/半成品）必须由运营员显式确认真实目标 SKU
+          if (!isReliablePick && !confirmTargetSku) {
+            throw new Error("TARGET_SKU_CONFIRM_REQUIRED");
+          }
+          // 计量单位不一致（例如 米 vs 件）必须由运营员显式确认换算，防止把 5000 米面料误当 5000 件成品入库
+          if (picked.unit !== current.unit && !confirmUnitConversion) {
+            throw new Error(`UNIT_MISMATCH:${current.unit}:${picked.unit}`);
+          }
+          validatedProduct = picked;
+        } else {
+          // 未指定 targetProductId 时，仅允许唯一可靠匹配且单位一致；禁止回退到同类/最低库存/products[0]
+          if (!reliableMatch) {
+            throw new Error("NO_RELIABLE_SKU_MATCH");
+          }
+          if (reliableMatch.unit !== current.unit && !confirmUnitConversion) {
+            throw new Error(`UNIT_MISMATCH:${current.unit}:${reliableMatch.unit}`);
+          }
+          validatedProduct = reliableMatch;
         }
       }
 
@@ -228,6 +319,7 @@ export async function PATCH(req: NextRequest) {
         skuCode: string;
         name: string;
         stock: number;
+        unit: string;
       } | null = null;
       let ledgerRecord: {
         id: string;
@@ -254,76 +346,50 @@ export async function PATCH(req: NextRequest) {
             timeLabel: formatNowLabel(),
           },
         });
-      } else if (targetStatus === "ARRIVED") {
-        let product = preValidatedProduct;
-
-        if (!product) {
-          const allProducts = await tx.product.findMany({ orderBy: { stock: "asc" } });
-          product =
-            allProducts.find(
-              (p) =>
-                current.materialName.includes(p.name) ||
-                p.name.includes(current.materialName) ||
-                current.materialName.includes(p.skuCode)
-            ) ||
-            allProducts.find((p) => p.category === current.category) ||
-            allProducts[0] ||
-            null;
-        }
-
+      } else if (targetStatus === "ARRIVED" && validatedProduct) {
         const receiveQty = customReceiveQty ?? current.quantity;
 
-        if (product) {
-          const updatedProduct = await tx.product.update({
-            where: { id: product.id },
-            data: { stock: { increment: receiveQty } },
-          });
+        const updatedProduct = await tx.product.update({
+          where: { id: validatedProduct.id },
+          data: { stock: { increment: receiveQty } },
+        });
 
-          const ledger = await tx.stockLedger.create({
-            data: {
-              ledgerNo: generateBusinessNo("SL"),
-              skuCode: updatedProduct.skuCode,
-              productName: updatedProduct.name,
-              warehouse: updatedProduct.warehouse,
-              changeType: "INBOUND",
-              delta: receiveQty,
-              balanceAfter: updatedProduct.stock,
-              refNo: current.poNo,
-              operator,
-            },
-          });
-
-          restockedProduct = {
-            id: updatedProduct.id,
+        const ledger = await tx.stockLedger.create({
+          data: {
+            ledgerNo: generateBusinessNo("SL"),
             skuCode: updatedProduct.skuCode,
-            name: updatedProduct.name,
-            stock: updatedProduct.stock,
-          };
-          ledgerRecord = {
-            id: ledger.id,
-            ledgerNo: ledger.ledgerNo,
-            delta: ledger.delta,
-            balanceAfter: ledger.balanceAfter,
-          };
+            productName: updatedProduct.name,
+            warehouse: updatedProduct.warehouse,
+            changeType: "INBOUND",
+            delta: receiveQty,
+            balanceAfter: updatedProduct.stock,
+            refNo: current.poNo,
+            operator,
+          },
+        });
 
-          await tx.activityLog.create({
-            data: {
-              type: "PURCHASE",
-              title: "采购到货入库完成",
-              detail: `采购单 ${current.poNo} 到货入库 +${receiveQty}${updatedProduct.unit} 至【${updatedProduct.name}】（结存 ${updatedProduct.stock}），流水号 ${ledger.ledgerNo}`,
-              timeLabel: formatNowLabel(),
-            },
-          });
-        } else {
-          await tx.activityLog.create({
-            data: {
-              type: "PURCHASE",
-              title: "采购单已到货",
-              detail: `采购单 ${current.poNo}（${current.materialName}）已确认到货`,
-              timeLabel: formatNowLabel(),
-            },
-          });
-        }
+        restockedProduct = {
+          id: updatedProduct.id,
+          skuCode: updatedProduct.skuCode,
+          name: updatedProduct.name,
+          stock: updatedProduct.stock,
+          unit: updatedProduct.unit,
+        };
+        ledgerRecord = {
+          id: ledger.id,
+          ledgerNo: ledger.ledgerNo,
+          delta: ledger.delta,
+          balanceAfter: ledger.balanceAfter,
+        };
+
+        await tx.activityLog.create({
+          data: {
+            type: "PURCHASE",
+            title: "采购到货入库完成",
+            detail: `采购单 ${current.poNo} 到货入库 +${receiveQty}${updatedProduct.unit} 至【${updatedProduct.name}】（结存 ${updatedProduct.stock}），流水号 ${ledger.ledgerNo}`,
+            timeLabel: formatNowLabel(),
+          },
+        });
       } else if (targetStatus === "COMPLETED") {
         await tx.activityLog.create({
           data: {
@@ -353,17 +419,43 @@ export async function PATCH(req: NextRequest) {
       ledger: result.ledger,
     });
   } catch (err) {
-    if (err instanceof Error && err.message === "DUPLICATE_INBOUND") {
-      return NextResponse.json(
-        { error: "该采购单已完成入库记账，禁止重复入库" },
-        { status: 409 }
-      );
-    }
-    if (err instanceof Error && err.message === "TARGET_PRODUCT_NOT_FOUND") {
-      return NextResponse.json(
-        { error: "指定的入库目标商品不存在" },
-        { status: 400 }
-      );
+    if (err instanceof Error) {
+      if (err.message === "DUPLICATE_INBOUND") {
+        return NextResponse.json(
+          { error: "该采购单已完成入库记账，禁止重复入库" },
+          { status: 409 }
+        );
+      }
+      if (err.message === "TARGET_PRODUCT_NOT_FOUND") {
+        return NextResponse.json({ error: "指定的入库目标商品不存在" }, { status: 400 });
+      }
+      if (err.message === "NO_RELIABLE_SKU_MATCH") {
+        return NextResponse.json(
+          {
+            error:
+              "采购物料未匹配到唯一可靠的商品 SKU（原料不可自动入库至无关成品），请明确选择并确认真实目标 SKU 及单位",
+          },
+          { status: 400 }
+        );
+      }
+      if (err.message === "TARGET_SKU_CONFIRM_REQUIRED") {
+        return NextResponse.json(
+          {
+            error:
+              "所选目标 SKU 与采购物料名称无直接匹配，请勾选运营员确认后再入库，避免原料误加到无关成品",
+          },
+          { status: 400 }
+        );
+      }
+      if (err.message.startsWith("UNIT_MISMATCH:")) {
+        const [, poUnit, prodUnit] = err.message.split(":");
+        return NextResponse.json(
+          {
+            error: `采购单位（${poUnit}）与目标商品单位（${prodUnit}）不一致，请确认实收折算数量并勾选单位核对确认`,
+          },
+          { status: 400 }
+        );
+      }
     }
     console.error("PATCH /api/procurement error:", err);
     return NextResponse.json({ error: "更新采购订单状态失败" }, { status: 500 });

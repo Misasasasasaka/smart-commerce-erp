@@ -3,6 +3,7 @@
 import React, { useCallback, useEffect, useState } from "react";
 import {
   AlertCircle,
+  AlertTriangle,
   CheckCircle2,
   PackageCheck,
   Plus,
@@ -22,6 +23,8 @@ interface PoRow {
   amount: number;
   expectedDate: string;
   status: string;
+  matchedProductId: string | null;
+  matchedSkuCode: string | null;
   supplier: { id: string; name: string };
 }
 
@@ -100,11 +103,13 @@ export default function AdminProcurementPage() {
   const [createSubmitting, setCreateSubmitting] = useState(false);
   const [createError, setCreateError] = useState<string | null>(null);
 
-  // 到货入库弹窗
+  // 到货入库弹窗（严格禁止默认回退到 products[0]）
   const [receivingPo, setReceivingPo] = useState<PoRow | null>(null);
   const [targetProductId, setTargetProductId] = useState("");
   const [receiveQty, setReceiveQty] = useState("");
   const [receiveOperator, setReceiveOperator] = useState("陈仓管");
+  const [confirmTargetSku, setConfirmTargetSku] = useState(false);
+  const [confirmUnitConversion, setConfirmUnitConversion] = useState(false);
   const [receiveSubmitting, setReceiveSubmitting] = useState(false);
   const [receiveError, setReceiveError] = useState<string | null>(null);
 
@@ -213,22 +218,45 @@ export default function AdminProcurementPage() {
     setReceivingPo(po);
     setReceiveQty(String(po.quantity));
     setReceiveError(null);
-    const matched =
-      products.find(
-        (p) => po.materialName.includes(p.name) || p.name.includes(po.materialName)
-      ) ||
-      products.find((p) => p.category === po.category) ||
-      products[0];
-    setTargetProductId(matched?.id || "");
+    // 仅在存在后端验证的可靠 SKU 匹配时才预选；无可靠匹配时必须置空由运营员明确选择
+    setTargetProductId(po.matchedProductId || "");
+    setConfirmTargetSku(false);
+    setConfirmUnitConversion(false);
   }
+
+  const selectedProduct = products.find((p) => p.id === targetProductId) || null;
+  const isReliableMatch = Boolean(
+    receivingPo && selectedProduct && receivingPo.matchedProductId === selectedProduct.id
+  );
+  const hasUnitMismatch = Boolean(
+    receivingPo && selectedProduct && selectedProduct.unit !== receivingPo.unit
+  );
 
   async function handleConfirmReceive(e: React.FormEvent) {
     e.preventDefault();
     if (!receivingPo) return;
     setReceiveError(null);
-    const qty = Math.trunc(Number(receiveQty));
-    if (!Number.isFinite(qty) || qty <= 0) {
+
+    if (!targetProductId || !selectedProduct) {
+      setReceiveError("请明确选择真实的目标入库商品 SKU，原料不可自动入库到无关成品");
+      return;
+    }
+
+    const qty = Number(receiveQty);
+    if (!Number.isInteger(qty) || qty <= 0) {
       setReceiveError("实际入库数量必须为正整数");
+      return;
+    }
+
+    if (!isReliableMatch && !confirmTargetSku) {
+      setReceiveError("该物料与所选商品无直接名称/SKU 匹配，请勾选确认目标 SKU");
+      return;
+    }
+
+    if (hasUnitMismatch && !confirmUnitConversion) {
+      setReceiveError(
+        `采购单位（${receivingPo.unit}）与商品单位（${selectedProduct.unit}）不一致，请勾选单位折算确认`
+      );
       return;
     }
 
@@ -240,7 +268,9 @@ export default function AdminProcurementPage() {
         body: JSON.stringify({
           id: receivingPo.id,
           status: "ARRIVED",
-          targetProductId: targetProductId || undefined,
+          targetProductId,
+          confirmTargetSku: isReliableMatch ? true : confirmTargetSku,
+          confirmUnitConversion: hasUnitMismatch ? confirmUnitConversion : true,
           receiveQuantity: qty,
           operator: receiveOperator.trim() || "陈仓管",
         }),
@@ -272,7 +302,11 @@ export default function AdminProcurementPage() {
     { key: "COMPLETED", label: "已完成", count: summary.completedCount },
   ];
 
-  const selectedProduct = products.find((p) => p.id === targetProductId);
+  const canSubmitReceive =
+    Boolean(selectedProduct) &&
+    (isReliableMatch || confirmTargetSku) &&
+    (!hasUnitMismatch || confirmUnitConversion) &&
+    !receiveSubmitting;
 
   return (
     <div className="space-y-5">
@@ -321,12 +355,14 @@ export default function AdminProcurementPage() {
           <div className="text-xl font-bold text-[var(--el-text-color-primary)] mt-1">
             {summary.supplierCount} 家
           </div>
-          <div className="text-xs text-emerald-500 mt-1">已到货 {summary.arrivedCount} · 已完成 {summary.completedCount}</div>
+          <div className="text-xs text-emerald-500 mt-1">
+            已到货 {summary.arrivedCount} · 已完成 {summary.completedCount}
+          </div>
         </div>
         <div className="saas-card p-4">
           <div className="text-xs text-[var(--el-text-color-secondary)]">平均到货及时率</div>
           <div className="text-xl font-bold text-[#409eff] mt-1">{summary.avgOnTimeRate}%</div>
-          <div className="text-xs text-emerald-500 mt-1">到货自动联动库存与流水</div>
+          <div className="text-xs text-emerald-500 mt-1">到货核对 SKU 后联动库存与流水</div>
         </div>
       </div>
 
@@ -339,7 +375,7 @@ export default function AdminProcurementPage() {
                 采购订单与审批入库闭环
               </h3>
               <p className="text-xs text-[var(--el-text-color-secondary)] mt-0.5">
-                待审批 → 批准采购 → 确认到货入库（事务内自动补货并记入库存流水） → 验收结单
+                待审批 → 批准采购 → 核对目标 SKU 与单位后确认到货入库 → 验收结单
               </p>
             </div>
             <button
@@ -406,13 +442,19 @@ export default function AdminProcurementPage() {
               <tbody className="divide-y divide-[var(--el-border-color-light)]">
                 {loading ? (
                   <tr>
-                    <td colSpan={8} className="p-8 text-center text-[var(--el-text-color-secondary)]">
+                    <td
+                      colSpan={8}
+                      className="p-8 text-center text-[var(--el-text-color-secondary)]"
+                    >
                       正在加载采购订单...
                     </td>
                   </tr>
                 ) : pos.length === 0 ? (
                   <tr>
-                    <td colSpan={8} className="p-8 text-center text-[var(--el-text-color-secondary)]">
+                    <td
+                      colSpan={8}
+                      className="p-8 text-center text-[var(--el-text-color-secondary)]"
+                    >
                       当前筛选条件下暂无采购订单
                     </td>
                   </tr>
@@ -435,6 +477,7 @@ export default function AdminProcurementPage() {
                           <div>{po.materialName}</div>
                           <div className="text-[11px] text-[var(--el-text-color-secondary)]">
                             {po.category}
+                            {po.matchedSkuCode ? ` · 匹配 SKU: ${po.matchedSkuCode}` : " · 未自动匹配成品 SKU"}
                           </div>
                         </td>
                         <td className="p-2.5 text-[var(--el-text-color-regular)] whitespace-nowrap">
@@ -671,7 +714,7 @@ export default function AdminProcurementPage() {
         </div>
       )}
 
-      {/* 确认到货入库弹窗 */}
+      {/* 确认到货入库弹窗（禁止默认挂靠无关成品） */}
       {receivingPo && (
         <div className="fixed inset-0 z-50 bg-black/50 flex items-center justify-center p-4">
           <form
@@ -696,19 +739,28 @@ export default function AdminProcurementPage() {
                 <span className="text-[var(--el-text-color-secondary)]">采购单号</span>
                 <span className="font-mono font-semibold text-[#409eff]">{receivingPo.poNo}</span>
               </div>
-              <div className="flex justify-between">
-                <span className="text-[var(--el-text-color-secondary)]">采购物料</span>
-                <span className="font-medium text-[var(--el-text-color-primary)]">
+              <div className="flex justify-between gap-2">
+                <span className="text-[var(--el-text-color-secondary)] shrink-0">采购物料</span>
+                <span className="font-medium text-[var(--el-text-color-primary)] text-right">
                   {receivingPo.materialName}
                 </span>
               </div>
               <div className="flex justify-between">
-                <span className="text-[var(--el-text-color-secondary)]">供应商</span>
-                <span className="text-[var(--el-text-color-regular)]">
-                  {receivingPo.supplier.name}
+                <span className="text-[var(--el-text-color-secondary)]">采购数量与单位</span>
+                <span className="font-semibold text-[var(--el-text-color-primary)]">
+                  {receivingPo.quantity.toLocaleString()} {receivingPo.unit}
                 </span>
               </div>
             </div>
+
+            {!receivingPo.matchedProductId && (
+              <div className="flex items-start gap-2 p-3 rounded-lg bg-amber-500/15 border border-amber-500/30 text-amber-500 text-xs">
+                <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5" />
+                <div>
+                  未自动匹配到对应成品 SKU（可能是原料/面料/包材）。系统已禁用自动兜底，请确认该物料确需计入下方目标商品库存，切勿将原料误加到无关成品。
+                </div>
+              </div>
+            )}
 
             {receiveError && (
               <div className="px-3 py-2 rounded-lg bg-rose-500/15 border border-rose-500/30 text-rose-500 text-xs">
@@ -719,16 +771,23 @@ export default function AdminProcurementPage() {
             <div className="space-y-3 text-xs">
               <div>
                 <label className="block mb-1 text-[var(--el-text-color-secondary)]">
-                  入库目标商品 SKU（事务内自动累加库存并写入流水）
+                  入库目标商品 SKU *
                 </label>
                 <select
+                  required
                   value={targetProductId}
-                  onChange={(e) => setTargetProductId(e.target.value)}
+                  onChange={(e) => {
+                    setTargetProductId(e.target.value);
+                    setConfirmTargetSku(false);
+                    setConfirmUnitConversion(false);
+                    setReceiveError(null);
+                  }}
                   className="w-full px-3 py-2 border border-[var(--el-border-color-light)] rounded-lg bg-[var(--el-fill-color-blank)] text-[var(--el-text-color-primary)]"
                 >
+                  <option value="">-- 请明确选择真实目标入库 SKU --</option>
                   {products.map((p) => (
                     <option key={p.id} value={p.id}>
-                      [{p.skuCode}] {p.name}（当前 {p.stock}/{p.safetyStock} · {p.warehouse}）
+                      [{p.skuCode}] {p.name}（{p.stock} {p.unit} · {p.warehouse}）
                     </option>
                   ))}
                 </select>
@@ -737,11 +796,12 @@ export default function AdminProcurementPage() {
               <div className="grid grid-cols-2 gap-3">
                 <div>
                   <label className="block mb-1 text-[var(--el-text-color-secondary)]">
-                    实收数量 *
+                    实收数量（{selectedProduct ? selectedProduct.unit : receivingPo.unit}） *
                   </label>
                   <input
                     type="number"
                     min="1"
+                    step="1"
                     required
                     value={receiveQty}
                     onChange={(e) => setReceiveQty(e.target.value)}
@@ -759,6 +819,37 @@ export default function AdminProcurementPage() {
                   />
                 </div>
               </div>
+
+              {selectedProduct && !isReliableMatch && (
+                <label className="flex items-start gap-2 p-2.5 rounded-lg bg-[var(--el-fill-color-light)] border border-[var(--el-border-color-light)] cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={confirmTargetSku}
+                    onChange={(e) => setConfirmTargetSku(e.target.checked)}
+                    className="mt-0.5 accent-[#409eff]"
+                  />
+                  <span className="text-[11px] text-[var(--el-text-color-regular)]">
+                    我已人工核对：采购单物料「{receivingPo.materialName}」确需入库至【
+                    {selectedProduct.name}（{selectedProduct.skuCode}）】。
+                  </span>
+                </label>
+              )}
+
+              {selectedProduct && hasUnitMismatch && (
+                <label className="flex items-start gap-2 p-2.5 rounded-lg bg-rose-500/10 border border-rose-500/30 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={confirmUnitConversion}
+                    onChange={(e) => setConfirmUnitConversion(e.target.checked)}
+                    className="mt-0.5 accent-rose-500"
+                  />
+                  <span className="text-[11px] text-rose-500">
+                    单位不一致警告：采购单单位为「{receivingPo.unit}」，目标商品单位为「
+                    {selectedProduct.unit}」。我已确认上方实收数量为换算后的「
+                    {selectedProduct.unit}」数量。
+                  </span>
+                </label>
+              )}
 
               {selectedProduct && (
                 <div className="p-2.5 rounded-lg bg-emerald-500/10 border border-emerald-500/25 text-emerald-500 text-[11px]">
@@ -781,8 +872,8 @@ export default function AdminProcurementPage() {
               </button>
               <button
                 type="submit"
-                disabled={receiveSubmitting}
-                className="px-4 py-2 rounded-lg bg-emerald-600 hover:bg-emerald-700 disabled:opacity-60 text-white text-xs font-medium"
+                disabled={!canSubmitReceive}
+                className="px-4 py-2 rounded-lg bg-emerald-600 hover:bg-emerald-700 disabled:opacity-50 text-white text-xs font-medium"
               >
                 {receiveSubmitting ? "入库处理中..." : "确认入库并记账"}
               </button>
