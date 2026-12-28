@@ -16,6 +16,7 @@ import {
   X,
 } from "lucide-react";
 import { useCart } from "@/components/store/CartContext";
+import { useAccessibleDialog } from "@/hooks/useAccessibleDialog";
 import {
   allocateOrderItemCents,
   computeIncrementalItemRefundCents,
@@ -353,26 +354,17 @@ export default function StoreOrdersPage() {
     };
   }, [sessionLoading, load]);
 
-  const hasStoreModalOpen = Boolean(refundOrder || reviewTarget);
-  useEffect(() => {
-    if (!hasStoreModalOpen) return;
-    const prevOverflow = document.body.style.overflow;
-    document.body.style.overflow = "hidden";
-    return () => {
-      document.body.style.overflow = prevOverflow;
-    };
-  }, [hasStoreModalOpen]);
+  const refundDialogRef = useAccessibleDialog<HTMLFormElement>({
+    open: Boolean(refundOrder),
+    canClose: !refundSubmitting,
+    onClose: () => setRefundOrder(null),
+  });
 
-  useEffect(() => {
-    if (!hasStoreModalOpen) return;
-    const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key !== "Escape") return;
-      if (refundOrder && !refundSubmitting) setRefundOrder(null);
-      if (reviewTarget && !reviewSubmitting) setReviewTarget(null);
-    };
-    window.addEventListener("keydown", onKeyDown);
-    return () => window.removeEventListener("keydown", onKeyDown);
-  }, [hasStoreModalOpen, refundOrder, reviewTarget, refundSubmitting, reviewSubmitting]);
+  const reviewDialogRef = useAccessibleDialog<HTMLFormElement>({
+    open: Boolean(reviewTarget),
+    canClose: !reviewSubmitting,
+    onClose: () => setReviewTarget(null),
+  });
 
   function copyTracking(no: string) {
     if (typeof navigator !== "undefined" && navigator.clipboard) {
@@ -841,6 +833,8 @@ export default function StoreOrdersPage() {
           onClick={() => !refundSubmitting && setRefundOrder(null)}
         >
           <form
+            ref={refundDialogRef}
+            tabIndex={-1}
             role="dialog"
             aria-modal="true"
             aria-label="申请售后退款"
@@ -854,8 +848,10 @@ export default function StoreOrdersPage() {
               </h3>
               <button
                 type="button"
-                onClick={() => setRefundOrder(null)}
-                className="p-1 rounded-lg text-[var(--el-text-color-secondary)] hover:bg-[var(--el-fill-color-light)]"
+                aria-label="关闭退款弹窗"
+                disabled={refundSubmitting}
+                onClick={() => !refundSubmitting && setRefundOrder(null)}
+                className="p-1 rounded-lg text-[var(--el-text-color-secondary)] hover:bg-[var(--el-fill-color-light)] disabled:opacity-40 disabled:cursor-not-allowed"
               >
                 <X className="w-4 h-4" />
               </button>
@@ -961,8 +957,9 @@ export default function StoreOrdersPage() {
             <div className="flex justify-end gap-2 pt-2">
               <button
                 type="button"
-                onClick={() => setRefundOrder(null)}
-                className="px-4 py-2 rounded-lg border border-[var(--el-border-color-light)] text-sm text-[var(--el-text-color-regular)]"
+                disabled={refundSubmitting}
+                onClick={() => !refundSubmitting && setRefundOrder(null)}
+                className="px-4 py-2 rounded-lg border border-[var(--el-border-color-light)] text-sm text-[var(--el-text-color-regular)] disabled:opacity-40 disabled:cursor-not-allowed"
               >
                 取消
               </button>
@@ -985,6 +982,8 @@ export default function StoreOrdersPage() {
           onClick={() => !reviewSubmitting && setReviewTarget(null)}
         >
           <form
+            ref={reviewDialogRef}
+            tabIndex={-1}
             role="dialog"
             aria-modal="true"
             aria-label="发表商品评价"
@@ -998,8 +997,10 @@ export default function StoreOrdersPage() {
               </h3>
               <button
                 type="button"
-                onClick={() => setReviewTarget(null)}
-                className="p-1 rounded-lg text-[var(--el-text-color-secondary)] hover:bg-[var(--el-fill-color-light)]"
+                aria-label="关闭评价弹窗"
+                disabled={reviewSubmitting}
+                onClick={() => !reviewSubmitting && setReviewTarget(null)}
+                className="p-1 rounded-lg text-[var(--el-text-color-secondary)] hover:bg-[var(--el-fill-color-light)] disabled:opacity-40 disabled:cursor-not-allowed"
               >
                 <X className="w-4 h-4" />
               </button>
@@ -1081,8 +1082,9 @@ export default function StoreOrdersPage() {
             <div className="flex justify-end gap-2 pt-2">
               <button
                 type="button"
-                onClick={() => setReviewTarget(null)}
-                className="px-4 py-2 rounded-lg border border-[var(--el-border-color-light)] text-sm text-[var(--el-text-color-regular)]"
+                disabled={reviewSubmitting}
+                onClick={() => !reviewSubmitting && setReviewTarget(null)}
+                className="px-4 py-2 rounded-lg border border-[var(--el-border-color-light)] text-sm text-[var(--el-text-color-regular)] disabled:opacity-40 disabled:cursor-not-allowed"
               >
                 取消
               </button>

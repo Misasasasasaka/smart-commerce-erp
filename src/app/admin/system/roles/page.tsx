@@ -11,6 +11,7 @@ import {
   X,
 } from "lucide-react";
 import { SessionUser, SystemAuthPanel } from "../_components/SystemAuthPanel";
+import { useAccessibleDialog } from "@/hooks/useAccessibleDialog";
 
 interface RoleRow {
   id: string;
@@ -101,26 +102,11 @@ export default function AdminSystemRolesPage() {
     load();
   }, [loadSession, load]);
 
-  const hasRoleModalOpen = Boolean(modalMode);
-  useEffect(() => {
-    if (!hasRoleModalOpen) return;
-    const prevOverflow = document.body.style.overflow;
-    document.body.style.overflow = "hidden";
-    return () => {
-      document.body.style.overflow = prevOverflow;
-    };
-  }, [hasRoleModalOpen]);
-
-  useEffect(() => {
-    if (!hasRoleModalOpen) return;
-    const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === "Escape" && !submitting) {
-        setModalMode(null);
-      }
-    };
-    window.addEventListener("keydown", onKeyDown);
-    return () => window.removeEventListener("keydown", onKeyDown);
-  }, [hasRoleModalOpen, submitting]);
+  const roleDialogRef = useAccessibleDialog<HTMLFormElement>({
+    open: Boolean(modalMode),
+    canClose: !submitting,
+    onClose: () => setModalMode(null),
+  });
 
   function handleAuthChanged() {
     loadSession();
@@ -435,6 +421,8 @@ export default function AdminSystemRolesPage() {
           onClick={() => !submitting && setModalMode(null)}
         >
           <form
+            ref={roleDialogRef}
+            tabIndex={-1}
             role="dialog"
             aria-modal="true"
             aria-label={modalMode === "create" ? "新增 RBAC 角色" : "编辑角色权限"}
@@ -453,7 +441,10 @@ export default function AdminSystemRolesPage() {
               </h3>
               <button
                 type="button"
-                onClick={() => setModalMode(null)}
+                aria-label="关闭角色权限弹窗"
+                disabled={submitting}
+                onClick={() => !submitting && setModalMode(null)}
+                className="disabled:opacity-40 disabled:cursor-not-allowed"
                 style={{ color: "var(--el-text-color-secondary)" }}
               >
                 <X className="w-4 h-4" />
@@ -603,8 +594,9 @@ export default function AdminSystemRolesPage() {
             >
               <button
                 type="button"
-                onClick={() => setModalMode(null)}
-                className="px-4 py-2 rounded-lg border text-xs"
+                disabled={submitting}
+                onClick={() => !submitting && setModalMode(null)}
+                className="px-4 py-2 rounded-lg border text-xs disabled:opacity-40 disabled:cursor-not-allowed"
                 style={{
                   borderColor: "var(--el-border-color-light)",
                   color: "var(--el-text-color-regular)",

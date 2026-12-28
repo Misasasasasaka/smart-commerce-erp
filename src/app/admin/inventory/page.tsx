@@ -11,6 +11,7 @@ import {
 } from "lucide-react";
 import { DonutChart } from "@/components/admin/MiniCharts";
 import { formatCurrency } from "@/lib/format";
+import { useAccessibleDialog } from "@/hooks/useAccessibleDialog";
 import {
   HeatmapBinItem,
   InteractiveWarehouseHeatmap,
@@ -91,26 +92,17 @@ export default function AdminInventoryPage() {
 
   const [toast, setToast] = useState<{ type: "success" | "error"; text: string } | null>(null);
 
-  const hasInventoryModalOpen = Boolean(editingBin || adjustProduct);
-  useEffect(() => {
-    if (!hasInventoryModalOpen) return;
-    const prevOverflow = document.body.style.overflow;
-    document.body.style.overflow = "hidden";
-    return () => {
-      document.body.style.overflow = prevOverflow;
-    };
-  }, [hasInventoryModalOpen]);
+  const binDialogRef = useAccessibleDialog<HTMLFormElement>({
+    open: Boolean(editingBin),
+    canClose: !binSubmitting,
+    onClose: () => setEditingBin(null),
+  });
 
-  useEffect(() => {
-    if (!hasInventoryModalOpen) return;
-    const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key !== "Escape") return;
-      if (editingBin && !binSubmitting) setEditingBin(null);
-      if (adjustProduct && !adjustSubmitting) setAdjustProduct(null);
-    };
-    window.addEventListener("keydown", onKeyDown);
-    return () => window.removeEventListener("keydown", onKeyDown);
-  }, [hasInventoryModalOpen, editingBin, adjustProduct, binSubmitting, adjustSubmitting]);
+  const adjustDialogRef = useAccessibleDialog<HTMLFormElement>({
+    open: Boolean(adjustProduct),
+    canClose: !adjustSubmitting,
+    onClose: () => setAdjustProduct(null),
+  });
 
   const showToast = useCallback((type: "success" | "error", text: string) => {
     setToast({ type, text });
@@ -577,6 +569,8 @@ export default function AdminInventoryPage() {
           onClick={() => !binSubmitting && setEditingBin(null)}
         >
           <form
+            ref={binDialogRef}
+            tabIndex={-1}
             role="dialog"
             aria-modal="true"
             aria-label="库位详情与利用率调整"
@@ -595,8 +589,10 @@ export default function AdminInventoryPage() {
               </div>
               <button
                 type="button"
-                onClick={() => setEditingBin(null)}
-                className="text-[var(--el-text-color-secondary)]"
+                aria-label="关闭库位弹窗"
+                disabled={binSubmitting}
+                onClick={() => !binSubmitting && setEditingBin(null)}
+                className="text-[var(--el-text-color-secondary)] disabled:opacity-40 disabled:cursor-not-allowed"
               >
                 <X className="w-4 h-4" />
               </button>
@@ -670,8 +666,9 @@ export default function AdminInventoryPage() {
             <div className="flex justify-end gap-2 pt-2">
               <button
                 type="button"
-                onClick={() => setEditingBin(null)}
-                className="px-4 py-2 rounded-lg border border-[var(--el-border-color-light)] text-xs text-[var(--el-text-color-regular)]"
+                disabled={binSubmitting}
+                onClick={() => !binSubmitting && setEditingBin(null)}
+                className="px-4 py-2 rounded-lg border border-[var(--el-border-color-light)] text-xs text-[var(--el-text-color-regular)] disabled:opacity-40 disabled:cursor-not-allowed"
               >
                 取消
               </button>
@@ -694,6 +691,8 @@ export default function AdminInventoryPage() {
           onClick={() => !adjustSubmitting && setAdjustProduct(null)}
         >
           <form
+            ref={adjustDialogRef}
+            tabIndex={-1}
             role="dialog"
             aria-modal="true"
             aria-label="库存入库出库盘点调账"
@@ -713,8 +712,10 @@ export default function AdminInventoryPage() {
               </div>
               <button
                 type="button"
-                onClick={() => setAdjustProduct(null)}
-                className="text-[var(--el-text-color-secondary)]"
+                aria-label="关闭库存调账弹窗"
+                disabled={adjustSubmitting}
+                onClick={() => !adjustSubmitting && setAdjustProduct(null)}
+                className="text-[var(--el-text-color-secondary)] disabled:opacity-40 disabled:cursor-not-allowed"
               >
                 <X className="w-4 h-4" />
               </button>
@@ -810,8 +811,9 @@ export default function AdminInventoryPage() {
             <div className="flex justify-end gap-2 pt-2">
               <button
                 type="button"
-                onClick={() => setAdjustProduct(null)}
-                className="px-4 py-2 rounded-lg border border-[var(--el-border-color-light)] text-xs text-[var(--el-text-color-regular)]"
+                disabled={adjustSubmitting}
+                onClick={() => !adjustSubmitting && setAdjustProduct(null)}
+                className="px-4 py-2 rounded-lg border border-[var(--el-border-color-light)] text-xs text-[var(--el-text-color-regular)] disabled:opacity-40 disabled:cursor-not-allowed"
               >
                 取消
               </button>

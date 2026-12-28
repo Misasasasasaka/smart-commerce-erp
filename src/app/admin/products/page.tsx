@@ -1,6 +1,7 @@
 "use client";
 
 import Link from "next/link";
+import { useAccessibleDialog } from "@/hooks/useAccessibleDialog";
 
 import React, { useCallback, useEffect, useRef, useState } from "react";
 import {
@@ -289,32 +290,23 @@ export default function AdminProductsPage() {
     setDrawerOpen(false);
   }
 
-  const hasProductModalOpen = Boolean(drawerOpen || batchModalOpen || deleteTarget);
-  useEffect(() => {
-    if (!hasProductModalOpen) return;
-    const prevOverflow = document.body.style.overflow;
-    document.body.style.overflow = "hidden";
-    return () => {
-      document.body.style.overflow = prevOverflow;
-    };
-  }, [hasProductModalOpen]);
+  const drawerDialogRef = useAccessibleDialog<HTMLDivElement>({
+    open: drawerOpen,
+    canClose: !saving,
+    onClose: closeDrawer,
+  });
 
-  useEffect(() => {
-    if (!hasProductModalOpen) return;
-    const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key !== "Escape" || saving) return;
-      if (deleteTarget) {
-        setDeleteTarget(null);
-      } else if (batchModalOpen) {
-        setBatchModalOpen(false);
-      } else if (drawerOpen) {
-        invalidateEditorSession();
-        setDrawerOpen(false);
-      }
-    };
-    window.addEventListener("keydown", onKeyDown);
-    return () => window.removeEventListener("keydown", onKeyDown);
-  }, [hasProductModalOpen, deleteTarget, batchModalOpen, drawerOpen, saving]);
+  const batchDialogRef = useAccessibleDialog<HTMLFormElement>({
+    open: batchModalOpen,
+    canClose: !saving,
+    onClose: () => setBatchModalOpen(false),
+  });
+
+  const deleteDialogRef = useAccessibleDialog<HTMLDivElement>({
+    open: Boolean(deleteTarget),
+    canClose: !saving,
+    onClose: () => setDeleteTarget(null),
+  });
 
   function openCreateDrawer() {
     invalidateEditorSession();
@@ -1031,6 +1023,8 @@ export default function AdminProductsPage() {
           onClick={() => !saving && closeDrawer()}
         >
           <div
+            ref={drawerDialogRef}
+            tabIndex={-1}
             role="dialog"
             aria-modal="true"
             aria-label={editingId ? "编辑商品档案" : "新增商品档案"}
@@ -1052,8 +1046,10 @@ export default function AdminProductsPage() {
               </div>
               <button
                 type="button"
-                onClick={closeDrawer}
-                className="p-1.5 rounded-lg hover:bg-[var(--el-fill-color-light)] text-[var(--el-text-color-secondary)]"
+                aria-label="关闭商品编辑抽屉"
+                disabled={saving}
+                onClick={() => !saving && closeDrawer()}
+                className="p-1.5 rounded-lg hover:bg-[var(--el-fill-color-light)] text-[var(--el-text-color-secondary)] disabled:opacity-40 disabled:cursor-not-allowed"
               >
                 <X className="w-4 h-4" />
               </button>
@@ -1302,8 +1298,9 @@ export default function AdminProductsPage() {
               <div className="flex justify-end gap-2 pt-3 border-t border-[var(--el-border-color-light)]">
                 <button
                   type="button"
-                  onClick={closeDrawer}
-                  className="px-4 py-2 rounded-lg border border-[var(--el-border-color-light)] text-xs text-[var(--el-text-color-regular)]"
+                  disabled={saving}
+                  onClick={() => !saving && closeDrawer()}
+                  className="px-4 py-2 rounded-lg border border-[var(--el-border-color-light)] text-xs text-[var(--el-text-color-regular)] disabled:opacity-40 disabled:cursor-not-allowed"
                 >
                   取消
                 </button>
@@ -1328,6 +1325,8 @@ export default function AdminProductsPage() {
           onClick={() => !saving && setBatchModalOpen(false)}
         >
           <form
+            ref={batchDialogRef}
+            tabIndex={-1}
             role="dialog"
             aria-modal="true"
             aria-label="批量改价与改库存"
@@ -1341,8 +1340,10 @@ export default function AdminProductsPage() {
               </h3>
               <button
                 type="button"
-                onClick={() => setBatchModalOpen(false)}
-                className="text-[var(--el-text-color-secondary)] hover:text-[var(--el-text-color-primary)]"
+                aria-label="关闭批量调整弹窗"
+                disabled={saving}
+                onClick={() => !saving && setBatchModalOpen(false)}
+                className="text-[var(--el-text-color-secondary)] hover:text-[var(--el-text-color-primary)] disabled:opacity-40 disabled:cursor-not-allowed"
               >
                 <X className="w-4 h-4" />
               </button>
@@ -1424,8 +1425,9 @@ export default function AdminProductsPage() {
             <div className="flex justify-end gap-2 pt-2">
               <button
                 type="button"
-                onClick={() => setBatchModalOpen(false)}
-                className="px-4 py-2 rounded-lg border border-[var(--el-border-color-light)] text-xs text-[var(--el-text-color-regular)]"
+                disabled={saving}
+                onClick={() => !saving && setBatchModalOpen(false)}
+                className="px-4 py-2 rounded-lg border border-[var(--el-border-color-light)] text-xs text-[var(--el-text-color-regular)] disabled:opacity-40 disabled:cursor-not-allowed"
               >
                 取消
               </button>
@@ -1449,6 +1451,8 @@ export default function AdminProductsPage() {
           onClick={() => !saving && setDeleteTarget(null)}
         >
           <div
+            ref={deleteDialogRef}
+            tabIndex={-1}
             role="dialog"
             aria-modal="true"
             aria-label="确认删除商品"
@@ -1463,8 +1467,9 @@ export default function AdminProductsPage() {
             <div className="flex justify-end gap-2">
               <button
                 type="button"
-                onClick={() => setDeleteTarget(null)}
-                className="px-4 py-2 rounded-lg border border-[var(--el-border-color-light)] text-xs text-[var(--el-text-color-regular)]"
+                disabled={saving}
+                onClick={() => !saving && setDeleteTarget(null)}
+                className="px-4 py-2 rounded-lg border border-[var(--el-border-color-light)] text-xs text-[var(--el-text-color-regular)] disabled:opacity-40 disabled:cursor-not-allowed"
               >
                 取消
               </button>

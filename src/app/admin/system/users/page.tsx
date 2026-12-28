@@ -13,6 +13,7 @@ import {
   X,
 } from "lucide-react";
 import { SessionUser, SystemAuthPanel } from "../_components/SystemAuthPanel";
+import { useAccessibleDialog } from "@/hooks/useAccessibleDialog";
 
 interface UserRow {
   id: string;
@@ -125,27 +126,17 @@ export default function AdminSystemUsersPage() {
     load();
   }, [loadSession, load]);
 
-  const hasUserModalOpen = Boolean(modalMode || resetTarget);
-  useEffect(() => {
-    if (!hasUserModalOpen) return;
-    const prevOverflow = document.body.style.overflow;
-    document.body.style.overflow = "hidden";
-    return () => {
-      document.body.style.overflow = prevOverflow;
-    };
-  }, [hasUserModalOpen]);
+  const userDialogRef = useAccessibleDialog<HTMLFormElement>({
+    open: Boolean(modalMode),
+    canClose: !submitting,
+    onClose: () => setModalMode(null),
+  });
 
-  useEffect(() => {
-    if (!hasUserModalOpen) return;
-    const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === "Escape" && !submitting && !resetLoading) {
-        setModalMode(null);
-        setResetTarget(null);
-      }
-    };
-    window.addEventListener("keydown", onKeyDown);
-    return () => window.removeEventListener("keydown", onKeyDown);
-  }, [hasUserModalOpen, submitting, resetLoading]);
+  const resetDialogRef = useAccessibleDialog<HTMLDivElement>({
+    open: Boolean(resetTarget),
+    canClose: !resetLoading,
+    onClose: () => setResetTarget(null),
+  });
 
   function handleAuthChanged() {
     loadSession();
@@ -557,6 +548,8 @@ export default function AdminSystemUsersPage() {
           onClick={() => !submitting && setModalMode(null)}
         >
           <form
+            ref={userDialogRef}
+            tabIndex={-1}
             role="dialog"
             aria-modal="true"
             aria-label={modalMode === "create" ? "新增后台账号" : "编辑后台账号"}
@@ -570,7 +563,10 @@ export default function AdminSystemUsersPage() {
               </h3>
               <button
                 type="button"
-                onClick={() => setModalMode(null)}
+                aria-label="关闭账号弹窗"
+                disabled={submitting}
+                onClick={() => !submitting && setModalMode(null)}
+                className="disabled:opacity-40 disabled:cursor-not-allowed"
                 style={{ color: "var(--el-text-color-secondary)" }}
               >
                 <X className="w-4 h-4" />
@@ -690,8 +686,9 @@ export default function AdminSystemUsersPage() {
             <div className="flex justify-end gap-2 pt-2">
               <button
                 type="button"
-                onClick={() => setModalMode(null)}
-                className="px-4 py-2 rounded-lg border text-xs"
+                disabled={submitting}
+                onClick={() => !submitting && setModalMode(null)}
+                className="px-4 py-2 rounded-lg border text-xs disabled:opacity-40 disabled:cursor-not-allowed"
                 style={{
                   borderColor: "var(--el-border-color-light)",
                   color: "var(--el-text-color-regular)",
@@ -718,6 +715,8 @@ export default function AdminSystemUsersPage() {
           onClick={() => !resetLoading && setResetTarget(null)}
         >
           <div
+            ref={resetDialogRef}
+            tabIndex={-1}
             role="dialog"
             aria-modal="true"
             aria-label="记录密码重置请求"
@@ -735,8 +734,9 @@ export default function AdminSystemUsersPage() {
             <div className="flex justify-end gap-2">
               <button
                 type="button"
-                onClick={() => setResetTarget(null)}
-                className="px-4 py-2 rounded-lg border text-xs"
+                disabled={resetLoading}
+                onClick={() => !resetLoading && setResetTarget(null)}
+                className="px-4 py-2 rounded-lg border text-xs disabled:opacity-40 disabled:cursor-not-allowed"
                 style={{
                   borderColor: "var(--el-border-color-light)",
                   color: "var(--el-text-color-regular)",

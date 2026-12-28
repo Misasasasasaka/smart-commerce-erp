@@ -1,9 +1,10 @@
 "use client";
 
-import React, { useEffect } from "react";
+import React from "react";
 import Link from "next/link";
 import { ArrowRight, Minus, Plus, ShoppingCart, Trash2, X } from "lucide-react";
 import { getMaxPurchasableQty, useCart } from "./CartContext";
+import { useAccessibleDialog } from "@/hooks/useAccessibleDialog";
 import { STORE_COUPONS } from "./coupons";
 import { formatCurrency } from "@/lib/format";
 
@@ -23,19 +24,11 @@ export function CartDrawer() {
     toggleSelectAll,
   } = useCart();
 
-  useEffect(() => {
-    if (!drawerOpen) return;
-    const prevOverflow = document.body.style.overflow;
-    document.body.style.overflow = "hidden";
-    const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === "Escape") setDrawerOpen(false);
-    };
-    window.addEventListener("keydown", onKeyDown);
-    return () => {
-      document.body.style.overflow = prevOverflow;
-      window.removeEventListener("keydown", onKeyDown);
-    };
-  }, [drawerOpen, setDrawerOpen]);
+  const drawerDialogRef = useAccessibleDialog<HTMLElement>({
+    open: drawerOpen,
+    onClose: () => setDrawerOpen(false),
+    canClose: true,
+  });
 
   if (!drawerOpen) return null;
 
@@ -50,6 +43,8 @@ export function CartDrawer() {
       onClick={() => setDrawerOpen(false)}
     >
       <aside
+        ref={drawerDialogRef}
+        tabIndex={-1}
         role="dialog"
         aria-modal="true"
         aria-label="购物车抽屉"
