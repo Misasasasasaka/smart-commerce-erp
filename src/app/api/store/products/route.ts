@@ -1,9 +1,102 @@
 import { NextRequest, NextResponse } from "next/server";
 import { prisma } from "@/lib/prisma";
 
+export const dynamic = "force-dynamic";
+
 export async function GET(req: NextRequest) {
   try {
     const { searchParams } = new URL(req.url);
+    const idsParam = searchParams.get("ids")?.trim() || "";
+
+    // 购物车显式库存与上架状态核验模式（包含已下架、审核中、售罄或已删除商品）
+    if (idsParam) {
+      const requestedIds = Array.from(
+        new Set(
+          idsParam
+            .split(",")
+            .map((s) => s.trim())
+            .filter(Boolean)
+        )
+      ).slice(0, 100);
+
+      const found = await prisma.product.findMany({
+        where: { id: { in: requestedIds } },
+        select: {
+          id: true,
+          status: true,
+          stock: true,
+          price: true,
+          originalPrice: true,
+          spec: true,
+          name: true,
+        },
+      });
+      const foundMap = new Map(found.map((p) => [p.id, p]));
+      const availability: Record<
+        string,
+        {
+          exists: boolean;
+          status: string;
+          stock: number;
+          price: number;
+          originalPrice: number;
+          spec: string;
+          available: boolean;
+          reason?: string;
+        }
+      > = {};
+
+      for (const id of requestedIds) {
+        const p = foundMap.get(id);
+        if (!p) {
+          availability[id] = {
+            exists: false,
+            status: "DELETED",
+            stock: 0,
+            price: 0,
+            originalPrice: 0,
+            spec: "",
+            available: false,
+            reason: "商品已失效或删除",
+          };
+        } else if (p.status !== "ON_SALE") {
+          availability[id] = {
+            exists: true,
+            status: p.status,
+            stock: 0,
+            price: p.price,
+            originalPrice: p.originalPrice,
+            spec: p.spec,
+            available: false,
+            reason: "商品已下架",
+          };
+        } else if (p.stock <= 0) {
+          availability[id] = {
+            exists: true,
+            status: p.status,
+            stock: 0,
+            price: p.price,
+            originalPrice: p.originalPrice,
+            spec: p.spec,
+            available: false,
+            reason: "商品已售罄",
+          };
+        } else {
+          availability[id] = {
+            exists: true,
+            status: p.status,
+            stock: p.stock,
+            price: p.price,
+            originalPrice: p.originalPrice,
+            spec: p.spec,
+            available: true,
+          };
+        }
+      }
+
+      return NextResponse.json({ availability });
+    }
+
     const category = searchParams.get("category")?.trim() || "ALL";
     const q = searchParams.get("q")?.trim() || "";
     const sort = searchParams.get("sort")?.trim() || "sales_desc";

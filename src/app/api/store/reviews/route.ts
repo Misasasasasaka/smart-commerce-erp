@@ -1,5 +1,8 @@
 import { NextRequest, NextResponse } from "next/server";
 import { prisma } from "@/lib/prisma";
+import { requireSignedBuyerSession } from "../_lib/buyer-session";
+
+export const dynamic = "force-dynamic";
 
 class ReviewError extends Error {
   status: number;
@@ -50,6 +53,12 @@ export async function GET(req: NextRequest) {
 
 export async function POST(req: NextRequest) {
   try {
+    const sessionCheck = await requireSignedBuyerSession(req);
+    if (!sessionCheck.ok) {
+      return sessionCheck.response;
+    }
+    const buyer = sessionCheck.buyer;
+
     let body: Record<string, unknown>;
     try {
       body = await req.json();
@@ -81,6 +90,12 @@ export async function POST(req: NextRequest) {
       if (!order) {
         throw new ReviewError("订单不存在", 404);
       }
+
+      // 严格归属校验：禁止替他人订单发表评价
+      if (order.userId !== buyer.id) {
+        throw new ReviewError("无权对他人订单提交商品评价", 403);
+      }
+
       if (order.status !== "COMPLETED") {
         throw new ReviewError("仅已完成的订单可提交商品评价", 400);
       }
@@ -93,7 +108,7 @@ export async function POST(req: NextRequest) {
       const existing = await tx.review.findFirst({
         where: {
           productId,
-          userId: order.userId,
+          userId: buyer.id,
         },
       });
       if (existing) {
@@ -103,7 +118,7 @@ export async function POST(req: NextRequest) {
       const created = await tx.review.create({
         data: {
           productId,
-          userId: order.userId,
+          userId: buyer.id,
           rating,
           content,
         },
@@ -117,7 +132,7 @@ export async function POST(req: NextRequest) {
         data: {
           type: "ORDER",
           title: "收到买家商品评价",
-          detail: `买家【${order.customerName}】给【${matchedItem.productName}】打了 ${rating} 星：${content.slice(0, 40)}`,
+          detail: `买家【${buyer.nickname}】给【${matchedItem.productName}】打了 ${rating} 星：${content.slice(0, 40)}`,
           timeLabel: "刚刚",
         },
       });

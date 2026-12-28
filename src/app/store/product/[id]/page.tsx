@@ -1,6 +1,6 @@
 "use client";
 
-import React, { useCallback, useEffect, useMemo, useState } from "react";
+import React, { useCallback, useEffect, useState } from "react";
 import Link from "next/link";
 import { useParams, useRouter } from "next/navigation";
 import {
@@ -80,7 +80,6 @@ export default function ProductDetailPage() {
   const [data, setData] = useState<ProductDetailResponse | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
-  const [selectedSpec, setSelectedSpec] = useState("");
   const [qty, setQty] = useState(1);
 
   const load = useCallback(async () => {
@@ -88,13 +87,14 @@ export default function ProductDetailPage() {
     setLoading(true);
     setError(null);
     try {
-      const res = await fetch(`/api/store/products/${encodeURIComponent(params.id)}`);
+      const res = await fetch(`/api/store/products/${encodeURIComponent(params.id)}`, {
+        cache: "no-store",
+      });
       const json = await res.json();
       if (!res.ok) {
         throw new Error(json.error || "商品加载失败");
       }
       setData(json);
-      setSelectedSpec(json.product.spec);
       setQty(1);
     } catch (e) {
       setError(e instanceof Error ? e.message : "加载商品详情失败");
@@ -106,23 +106,6 @@ export default function ProductDetailPage() {
   useEffect(() => {
     load();
   }, [load]);
-
-  const specOptions = useMemo(() => {
-    if (!data?.product) return [];
-    const base = data.product.spec;
-    const extras: string[] = [base];
-    if (base.includes("/")) {
-      const [prefix, suffix] = base.split("/");
-      if (suffix.includes("码") && suffix !== "41码") {
-        extras.push(`${prefix}/标准加宽版`);
-      } else if (suffix.includes("版")) {
-        extras.push(`${prefix}/礼盒装`);
-      } else {
-        extras.push(`${prefix}/常规款`);
-      }
-    }
-    return Array.from(new Set(extras));
-  }, [data?.product]);
 
   if (loading) {
     return (
@@ -170,7 +153,7 @@ export default function ProductDetailPage() {
       skuCode: product.skuCode,
       name: product.name,
       category: product.category,
-      spec: selectedSpec || product.spec,
+      spec: product.spec,
       price: product.price,
       originalPrice: product.originalPrice,
       stock: product.stock,
@@ -186,7 +169,7 @@ export default function ProductDetailPage() {
       skuCode: product.skuCode,
       name: product.name,
       category: product.category,
-      spec: selectedSpec || product.spec,
+      spec: product.spec,
       price: product.price,
       originalPrice: product.originalPrice,
       stock: product.stock,
@@ -297,26 +280,16 @@ export default function ProductDetailPage() {
               </div>
             </div>
 
-            {/* Spec Selector */}
+            {/* Real Catalog SKU Spec (only real inventory record, no fabricated variants) */}
             <div className="space-y-2">
               <div className="text-xs font-medium text-[var(--el-text-color-secondary)]">
-                选择规格
+                在售库存规格（严格对应真实 SKU）
               </div>
               <div className="flex flex-wrap gap-2">
-                {specOptions.map((sp) => (
-                  <button
-                    key={sp}
-                    type="button"
-                    onClick={() => setSelectedSpec(sp)}
-                    className={`px-3.5 py-2 rounded-xl text-xs font-medium border transition ${
-                      selectedSpec === sp
-                        ? "border-[#1677ff] bg-[var(--el-color-primary-light-9)] text-[#1677ff]"
-                        : "border-[var(--el-border-color-light)] bg-[var(--el-bg-color)] text-[var(--el-text-color-regular)] hover:border-[#1677ff]"
-                    }`}
-                  >
-                    {sp}
-                  </button>
-                ))}
+                <span className="inline-flex items-center gap-2 px-3.5 py-2 rounded-xl text-xs font-semibold border border-[#1677ff] bg-[var(--el-color-primary-light-9)] text-[#1677ff]">
+                  <span>{product.spec}</span>
+                  <span className="font-mono text-[10px] opacity-75">{product.skuCode}</span>
+                </span>
               </div>
             </div>
 

@@ -6,6 +6,7 @@ import {
   AlertCircle,
   Check,
   Copy,
+  Lock,
   MessageSquarePlus,
   Package,
   RotateCcw,
@@ -15,6 +16,7 @@ import {
   X,
 } from "lucide-react";
 import { useCart } from "@/components/store/CartContext";
+import { useBuyerSession } from "@/components/store/BuyerSessionContext";
 import {
   AFTER_SALE_STATUS_LABEL,
   formatCurrency,
@@ -36,6 +38,9 @@ interface OrderItemView {
 interface AfterSaleView {
   id: string;
   refundNo: string;
+  productName: string;
+  spec: string;
+  quantity: number;
   refundType: string;
   refundAmount: number;
   reason: string;
@@ -95,6 +100,7 @@ function getOrderBadgeClass(status: string): string {
 
 export default function StoreOrdersPage() {
   const { showToast } = useCart();
+  const { buyer, demoBuyers, loading: sessionLoading, loginAs } = useBuyerSession();
 
   const [orders, setOrders] = useState<BuyerOrder[]>([]);
   const [counts, setCounts] = useState<Record<string, number>>({});
@@ -106,6 +112,7 @@ export default function StoreOrdersPage() {
 
   // After-sale modal state
   const [refundOrder, setRefundOrder] = useState<BuyerOrder | null>(null);
+  const [refundItemId, setRefundItemId] = useState<string>("ALL");
   const [refundType, setRefundType] = useState("RETURN_REFUND");
   const [reason, setReason] = useState(REFUND_REASONS[0]);
   const [refundError, setRefundError] = useState<string | null>(null);
@@ -127,21 +134,34 @@ export default function StoreOrdersPage() {
   }, [q]);
 
   const load = useCallback(async () => {
+    if (!buyer) {
+      setOrders([]);
+      setCounts({});
+      setLoading(false);
+      return;
+    }
     setLoading(true);
     try {
       const params = new URLSearchParams({ status, q: debouncedQ });
-      const res = await fetch(`/api/store/orders?${params.toString()}`);
+      const res = await fetch(`/api/store/orders?${params.toString()}`, { cache: "no-store" });
+      if (!res.ok) {
+        setOrders([]);
+        setCounts({});
+        return;
+      }
       const data = await res.json();
       setOrders(data.orders || []);
       setCounts(data.counts || {});
     } finally {
       setLoading(false);
     }
-  }, [status, debouncedQ]);
+  }, [buyer, status, debouncedQ]);
 
   useEffect(() => {
-    load();
-  }, [load]);
+    if (!sessionLoading) {
+      load();
+    }
+  }, [sessionLoading, load]);
 
   function copyTracking(no: string) {
     if (typeof navigator !== "undefined" && navigator.clipboard) {
@@ -150,6 +170,15 @@ export default function StoreOrdersPage() {
     setCopiedNo(no);
     showToast(`已复制快递单号 ${no}`);
     setTimeout(() => setCopiedNo(null), 1800);
+  }
+
+  async function handleBuyerLogin(username: string, nickname: string) {
+    const res = await loginAs(username);
+    if (res.ok) {
+      showToast(`已登录买家会话：${nickname}`);
+    } else {
+      showToast(res.error || "登录失败");
+    }
   }
 
   async function submitRefund(e: React.FormEvent) {
@@ -163,6 +192,7 @@ export default function StoreOrdersPage() {
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
           orderId: refundOrder.id,
+          itemId: refundItemId !== "ALL" ? refundItemId : undefined,
           refundType,
           reason,
         }),
@@ -215,6 +245,21 @@ export default function StoreOrdersPage() {
     }
   }
 
+  const estimatedRefundAmount = (() => {
+    if (!refundOrder) return 0;
+    if (refundItemId === "ALL" || refundOrder.items.length <= 1) {
+      return refundOrder.totalAmount;
+    }
+    const target = refundOrder.items.find((it) => it.id === refundItemId);
+    if (!target) return refundOrder.totalAmount;
+    const grossSum = refundOrder.items.reduce((s, it) => s + it.unitPrice * it.quantity, 0);
+    const ratio = grossSum > 0 ? Math.min(1, refundOrder.totalAmount / grossSum) : 1;
+    return Math.min(
+      refundOrder.totalAmount,
+      Number(Math.max(0.01, target.unitPrice * target.quantity * ratio).toFixed(2))
+    );
+  })();
+
   return (
     <main className="max-w-5xl mx-auto px-4 sm:px-6 py-6 pb-20 space-y-5">
       <div className="flex flex-wrap items-center justify-between gap-3">
@@ -223,7 +268,7 @@ export default function StoreOrdersPage() {
             我的订单与售后中心
           </h1>
           <p className="text-xs text-[var(--el-text-color-secondary)] mt-1">
-            查看实时物流单号、发起售后/退款申请，并对已完成订单提交真实买家评价（同步至商品详情与 B 端评价管理）。
+            所有订单、售后与评价严格绑定服务端签名会话，仅展示当前登录买家本人记录。
           </p>
         </div>
         <Link href="/store" className="text-sm text-[#1677ff] hover:underline">
@@ -231,234 +276,280 @@ export default function StoreOrdersPage() {
         </Link>
       </div>
 
-      {/* Status Tabs + Search */}
-      <section className="saas-card p-3.5 flex flex-wrap items-center justify-between gap-3">
-        <div className="flex flex-wrap items-center gap-1.5">
-          {STATUS_TABS.map((tab) => {
-            const active = status === tab.key;
-            const cnt = counts[tab.key] ?? 0;
-            return (
+      {/* Signed Buyer Login Gate */}
+      {!sessionLoading && !buyer ? (
+        <section className="saas-card p-8 text-center space-y-4">
+          <div className="w-14 h-14 mx-auto rounded-2xl bg-[var(--el-color-primary-light-9)] flex items-center justify-center">
+            <Lock className="w-7 h-7 text-[#1677ff]" />
+          </div>
+          <div className="space-y-1">
+            <h2 className="text-base font-bold text-[var(--el-text-color-primary)]">
+              请先登录买家账号查看个人订单
+            </h2>
+            <p className="text-xs text-[var(--el-text-color-secondary)] max-w-md mx-auto">
+              为防止越权查看或冒充他人发起售后/评价，订单中心要求建立服务端 HMAC 签名 HttpOnly 会话。请选择一个演示买家账号登录：
+            </p>
+          </div>
+          <div className="flex flex-wrap justify-center gap-2.5 pt-1">
+            {demoBuyers.map((db) => (
               <button
-                key={tab.key}
+                key={db.username}
                 type="button"
-                onClick={() => setStatus(tab.key)}
-                className={`px-3 py-1.5 rounded-lg text-xs font-medium transition ${
-                  active
-                    ? "bg-[#1677ff] text-white shadow-sm"
-                    : "text-[var(--el-text-color-regular)] hover:bg-[var(--el-fill-color-light)]"
-                }`}
+                onClick={() => handleBuyerLogin(db.username, db.nickname)}
+                className="px-4 py-2 rounded-xl border border-[var(--el-border-color-light)] bg-[var(--el-bg-color)] hover:border-[#1677ff] hover:text-[#1677ff] text-xs sm:text-sm font-medium text-[var(--el-text-color-primary)] transition shadow-sm"
               >
-                {tab.label}
-                <span className={`ml-1 ${active ? "text-blue-100" : "text-[var(--el-text-color-secondary)]"}`}>
-                  ({cnt})
+                {db.nickname}
+                <span className="ml-1.5 text-[11px] text-[var(--el-text-color-secondary)]">
+                  ({db.region})
                 </span>
               </button>
-            );
-          })}
-        </div>
-
-        <div className="relative w-full sm:w-64">
-          <Search className="w-4 h-4 text-[var(--el-text-color-secondary)] absolute left-3 top-2" />
-          <input
-            value={q}
-            onChange={(e) => setQ(e.target.value)}
-            placeholder="搜索订单号、商品或运单号..."
-            className="w-full pl-9 pr-3 py-1.5 text-xs sm:text-sm rounded-lg border border-[var(--el-border-color-light)] bg-[var(--el-fill-color-light)] text-[var(--el-text-color-primary)] placeholder:text-[var(--el-text-color-secondary)] focus:outline-none focus:border-[#1677ff]"
-          />
-        </div>
-      </section>
-
-      {/* Order List */}
-      {loading ? (
-        <div className="space-y-3">
-          {[1, 2, 3].map((n) => (
-            <div key={n} className="saas-card p-5 h-36 animate-pulse bg-[var(--el-bg-color)]" />
-          ))}
-        </div>
-      ) : orders.length === 0 ? (
-        <div className="saas-card p-12 text-center space-y-3">
-          <Package className="w-10 h-10 mx-auto text-[var(--el-text-color-secondary)]" />
-          <div className="text-sm font-semibold text-[var(--el-text-color-primary)]">
-            暂无符合条件的订单
+            ))}
           </div>
-          <Link
-            href="/store"
-            className="inline-block px-4 py-2 rounded-lg bg-[#1677ff] text-white text-xs font-medium"
-          >
-            去逛商城下单
-          </Link>
-        </div>
+        </section>
       ) : (
-        <div className="space-y-4">
-          {orders.map((o) => {
-            const st = ORDER_STATUS_LABEL[o.status] || { label: o.status, color: "" };
-            const latestRefund = o.afterSales[0] || null;
-            const hasActiveRefund = o.afterSales.some(
-              (a) => a.status === "PENDING" || a.status === "COMPLETED"
-            );
-
-            return (
-              <article key={o.id} className="saas-card p-5 space-y-3.5">
-                {/* Order Header */}
-                <div className="flex flex-wrap items-center justify-between gap-2 pb-3 border-b border-[var(--el-border-color-light)] text-xs">
-                  <div className="flex flex-wrap items-center gap-x-3 gap-y-1">
-                    <span className="font-mono font-semibold text-[var(--el-text-color-primary)]">
-                      {o.orderNo}
-                    </span>
-                    <span className="text-[var(--el-text-color-secondary)]">
-                      {formatDateTime(o.createdAt)}
-                    </span>
-                    <span className="text-[var(--el-text-color-regular)]">
-                      买家：{o.customerName}（{o.region}）
-                    </span>
-                  </div>
-                  <span
-                    className={`px-2.5 py-0.5 rounded-full border text-[11px] font-medium ${getOrderBadgeClass(
-                      o.status
-                    )}`}
+        <>
+          {/* Status Tabs + Search */}
+          <section className="saas-card p-3.5 flex flex-wrap items-center justify-between gap-3">
+            <div className="flex flex-wrap items-center gap-1.5">
+              {STATUS_TABS.map((tab) => {
+                const active = status === tab.key;
+                const cnt = counts[tab.key] ?? 0;
+                return (
+                  <button
+                    key={tab.key}
+                    type="button"
+                    onClick={() => setStatus(tab.key)}
+                    className={`px-3 py-1.5 rounded-lg text-xs font-medium transition ${
+                      active
+                        ? "bg-[#1677ff] text-white shadow-sm"
+                        : "text-[var(--el-text-color-regular)] hover:bg-[var(--el-fill-color-light)]"
+                    }`}
                   >
-                    {st.label}
-                  </span>
-                </div>
-
-                {/* Logistics Bar */}
-                {(o.carrier || o.trackingNo) && (
-                  <div className="px-3.5 py-2 rounded-xl bg-[var(--el-fill-color-light)] border border-[var(--el-border-color-light)] flex flex-wrap items-center justify-between gap-2 text-xs">
-                    <div className="flex items-center gap-2 text-[var(--el-text-color-regular)]">
-                      <Truck className="w-4 h-4 text-[#1677ff] shrink-0" />
-                      <span>
-                        物流承运商：<strong className="text-[var(--el-text-color-primary)]">{o.carrier || "平台合作快递"}</strong>
-                      </span>
-                      {o.trackingNo && (
-                        <span>
-                          · 快递单号：<code className="font-mono text-[#1677ff]">{o.trackingNo}</code>
-                        </span>
-                      )}
-                    </div>
-                    {o.trackingNo && (
-                      <button
-                        type="button"
-                        onClick={() => copyTracking(o.trackingNo!)}
-                        className="inline-flex items-center gap-1 px-2 py-1 rounded-md border border-[var(--el-border-color-light)] bg-[var(--el-bg-color)] text-[var(--el-text-color-regular)] hover:border-[#1677ff] hover:text-[#1677ff] transition"
-                      >
-                        {copiedNo === o.trackingNo ? (
-                          <>
-                            <Check className="w-3 h-3 text-emerald-500" />
-                            已复制
-                          </>
-                        ) : (
-                          <>
-                            <Copy className="w-3 h-3" />
-                            复制单号
-                          </>
-                        )}
-                      </button>
-                    )}
-                  </div>
-                )}
-
-                {/* Items */}
-                <div className="space-y-2.5">
-                  {o.items.map((it) => (
-                    <div
-                      key={it.id}
-                      className="flex flex-wrap items-center justify-between gap-3 py-1"
+                    {tab.label}
+                    <span
+                      className={`ml-1 ${
+                        active ? "text-blue-100" : "text-[var(--el-text-color-secondary)]"
+                      }`}
                     >
-                      <div className="flex items-center gap-3 min-w-0">
-                        <Link
-                          href={`/store/product/${it.productId}`}
-                          className="w-11 h-11 rounded-xl bg-[var(--el-fill-color-light)] border border-[var(--el-border-color-light)] flex items-center justify-center text-xl shrink-0"
-                        >
-                          {it.imageEmoji}
-                        </Link>
-                        <div className="min-w-0">
-                          <Link
-                            href={`/store/product/${it.productId}`}
-                            className="text-sm font-medium text-[var(--el-text-color-primary)] hover:text-[#1677ff] block truncate"
-                          >
-                            {it.productName}
-                          </Link>
-                          <div className="text-xs text-[var(--el-text-color-secondary)]">
-                            {it.spec} · {formatCurrency(it.unitPrice)} × {it.quantity}
-                          </div>
-                        </div>
-                      </div>
+                      ({cnt})
+                    </span>
+                  </button>
+                );
+              })}
+            </div>
 
-                      {/* Review button for COMPLETED orders */}
-                      {o.status === "COMPLETED" && (
-                        <div>
-                          {it.review ? (
-                            <span className="inline-flex items-center gap-1 text-xs px-2.5 py-1 rounded-lg bg-emerald-500/10 text-emerald-600 dark:text-emerald-400 border border-emerald-500/20">
-                              <Star className="w-3 h-3 fill-amber-400 text-amber-400" />
-                              已评价 {it.review.rating}.0
+            <div className="relative w-full sm:w-64">
+              <Search className="w-4 h-4 text-[var(--el-text-color-secondary)] absolute left-3 top-2" />
+              <input
+                value={q}
+                onChange={(e) => setQ(e.target.value)}
+                placeholder="搜索订单号、商品或运单号..."
+                className="w-full pl-9 pr-3 py-1.5 text-xs sm:text-sm rounded-lg border border-[var(--el-border-color-light)] bg-[var(--el-fill-color-light)] text-[var(--el-text-color-primary)] placeholder:text-[var(--el-text-color-secondary)] focus:outline-none focus:border-[#1677ff]"
+              />
+            </div>
+          </section>
+
+          {/* Order List */}
+          {loading || sessionLoading ? (
+            <div className="space-y-3">
+              {[1, 2, 3].map((n) => (
+                <div key={n} className="saas-card p-5 h-36 animate-pulse bg-[var(--el-bg-color)]" />
+              ))}
+            </div>
+          ) : orders.length === 0 ? (
+            <div className="saas-card p-12 text-center space-y-3">
+              <Package className="w-10 h-10 mx-auto text-[var(--el-text-color-secondary)]" />
+              <div className="text-sm font-semibold text-[var(--el-text-color-primary)]">
+                暂无符合条件的订单
+              </div>
+              <Link
+                href="/store"
+                className="inline-block px-4 py-2 rounded-lg bg-[#1677ff] text-white text-xs font-medium"
+              >
+                去逛商城下单
+              </Link>
+            </div>
+          ) : (
+            <div className="space-y-4">
+              {orders.map((o) => {
+                const st = ORDER_STATUS_LABEL[o.status] || { label: o.status, color: "" };
+                const latestRefund = o.afterSales[0] || null;
+                const hasActiveRefund = o.afterSales.some(
+                  (a) => a.status === "PENDING" || a.status === "COMPLETED"
+                );
+
+                return (
+                  <article key={o.id} className="saas-card p-5 space-y-3.5">
+                    {/* Order Header */}
+                    <div className="flex flex-wrap items-center justify-between gap-2 pb-3 border-b border-[var(--el-border-color-light)] text-xs">
+                      <div className="flex flex-wrap items-center gap-x-3 gap-y-1">
+                        <span className="font-mono font-semibold text-[var(--el-text-color-primary)]">
+                          {o.orderNo}
+                        </span>
+                        <span className="text-[var(--el-text-color-secondary)]">
+                          {formatDateTime(o.createdAt)}
+                        </span>
+                        <span className="text-[var(--el-text-color-regular)]">
+                          买家：{o.customerName}（{o.region}）
+                        </span>
+                      </div>
+                      <span
+                        className={`px-2.5 py-0.5 rounded-full border text-[11px] font-medium ${getOrderBadgeClass(
+                          o.status
+                        )}`}
+                      >
+                        {st.label}
+                      </span>
+                    </div>
+
+                    {/* Logistics Bar */}
+                    {(o.carrier || o.trackingNo) && (
+                      <div className="px-3.5 py-2 rounded-xl bg-[var(--el-fill-color-light)] border border-[var(--el-border-color-light)] flex flex-wrap items-center justify-between gap-2 text-xs">
+                        <div className="flex items-center gap-2 text-[var(--el-text-color-regular)]">
+                          <Truck className="w-4 h-4 text-[#1677ff] shrink-0" />
+                          <span>
+                            物流承运商：
+                            <strong className="text-[var(--el-text-color-primary)]">
+                              {o.carrier || "平台合作快递"}
+                            </strong>
+                          </span>
+                          {o.trackingNo && (
+                            <span>
+                              · 快递单号：
+                              <code className="font-mono text-[#1677ff]">{o.trackingNo}</code>
                             </span>
-                          ) : (
-                            <button
-                              type="button"
-                              onClick={() => {
-                                setReviewTarget({ order: o, item: it });
-                                setRating(5);
-                                setReviewContent("");
-                                setReviewError(null);
-                              }}
-                              className="inline-flex items-center gap-1 text-xs px-3 py-1.5 rounded-lg border border-[#1677ff] text-[#1677ff] hover:bg-[var(--el-color-primary-light-9)] font-medium transition"
-                            >
-                              <MessageSquarePlus className="w-3.5 h-3.5" />
-                              发表评价
-                            </button>
                           )}
                         </div>
-                      )}
-                    </div>
-                  ))}
-                </div>
-
-                {/* Footer: Address, Amount & After-Sale */}
-                <div className="pt-3 border-t border-[var(--el-border-color-light)] flex flex-wrap items-center justify-between gap-3">
-                  <div className="text-xs text-[var(--el-text-color-secondary)] max-w-md truncate">
-                    收货地址：{o.shippingAddr}
-                  </div>
-
-                  <div className="flex flex-wrap items-center gap-3 ml-auto">
-                    <div className="text-right">
-                      <div className="text-[11px] text-[var(--el-text-color-secondary)]">
-                        {o.paymentMethod}
-                      </div>
-                      <div className="text-base font-bold text-[var(--el-text-color-primary)]">
-                        {formatCurrency(o.totalAmount)}
-                      </div>
-                    </div>
-
-                    {latestRefund && (
-                      <div className="text-xs px-3 py-1.5 rounded-lg bg-amber-500/10 text-amber-600 dark:text-amber-400 border border-amber-500/25">
-                        售后 {latestRefund.refundNo} ·{" "}
-                        {AFTER_SALE_STATUS_LABEL[latestRefund.status]?.label || latestRefund.status}
+                        {o.trackingNo && (
+                          <button
+                            type="button"
+                            onClick={() => copyTracking(o.trackingNo!)}
+                            className="inline-flex items-center gap-1 px-2 py-1 rounded-md border border-[var(--el-border-color-light)] bg-[var(--el-bg-color)] text-[var(--el-text-color-regular)] hover:border-[#1677ff] hover:text-[#1677ff] transition"
+                          >
+                            {copiedNo === o.trackingNo ? (
+                              <>
+                                <Check className="w-3 h-3 text-emerald-500" />
+                                已复制
+                              </>
+                            ) : (
+                              <>
+                                <Copy className="w-3 h-3" />
+                                复制单号
+                              </>
+                            )}
+                          </button>
+                        )}
                       </div>
                     )}
 
-                    {!hasActiveRefund && o.status !== "CLOSED" && (
-                      <button
-                        type="button"
-                        onClick={() => {
-                          setRefundOrder(o);
-                          setRefundType(o.status === "PENDING_SHIP" ? "REFUND_ONLY" : "RETURN_REFUND");
-                          setReason(
-                            o.status === "PENDING_SHIP" ? REFUND_REASONS[1] : REFUND_REASONS[0]
-                          );
-                          setRefundError(null);
-                        }}
-                        className="inline-flex items-center gap-1 text-xs px-3 py-1.5 rounded-lg border border-[var(--el-border-color-light)] hover:border-rose-400 hover:text-rose-500 text-[var(--el-text-color-regular)] transition"
-                      >
-                        <RotateCcw className="w-3.5 h-3.5" />
-                        申请售后/退款
-                      </button>
-                    )}
-                  </div>
-                </div>
-              </article>
-            );
-          })}
-        </div>
+                    {/* Items */}
+                    <div className="space-y-2.5">
+                      {o.items.map((it) => (
+                        <div
+                          key={it.id}
+                          className="flex flex-wrap items-center justify-between gap-3 py-1"
+                        >
+                          <div className="flex items-center gap-3 min-w-0">
+                            <Link
+                              href={`/store/product/${it.productId}`}
+                              className="w-11 h-11 rounded-xl bg-[var(--el-fill-color-light)] border border-[var(--el-border-color-light)] flex items-center justify-center text-xl shrink-0"
+                            >
+                              {it.imageEmoji}
+                            </Link>
+                            <div className="min-w-0">
+                              <Link
+                                href={`/store/product/${it.productId}`}
+                                className="text-sm font-medium text-[var(--el-text-color-primary)] hover:text-[#1677ff] block truncate"
+                              >
+                                {it.productName}
+                              </Link>
+                              <div className="text-xs text-[var(--el-text-color-secondary)]">
+                                {it.spec} · {formatCurrency(it.unitPrice)} × {it.quantity}
+                              </div>
+                            </div>
+                          </div>
+
+                          {/* Review button for COMPLETED orders */}
+                          {o.status === "COMPLETED" && (
+                            <div>
+                              {it.review ? (
+                                <span className="inline-flex items-center gap-1 text-xs px-2.5 py-1 rounded-lg bg-emerald-500/10 text-emerald-600 dark:text-emerald-400 border border-emerald-500/20">
+                                  <Star className="w-3 h-3 fill-amber-400 text-amber-400" />
+                                  已评价 {it.review.rating}.0
+                                </span>
+                              ) : (
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    setReviewTarget({ order: o, item: it });
+                                    setRating(5);
+                                    setReviewContent("");
+                                    setReviewError(null);
+                                  }}
+                                  className="inline-flex items-center gap-1 text-xs px-3 py-1.5 rounded-lg border border-[#1677ff] text-[#1677ff] hover:bg-[var(--el-color-primary-light-9)] font-medium transition"
+                                >
+                                  <MessageSquarePlus className="w-3.5 h-3.5" />
+                                  发表评价
+                                </button>
+                              )}
+                            </div>
+                          )}
+                        </div>
+                      ))}
+                    </div>
+
+                    {/* Footer: Address, Amount & After-Sale */}
+                    <div className="pt-3 border-t border-[var(--el-border-color-light)] flex flex-wrap items-center justify-between gap-3">
+                      <div className="text-xs text-[var(--el-text-color-secondary)] max-w-md truncate">
+                        收货地址：{o.shippingAddr}
+                      </div>
+
+                      <div className="flex flex-wrap items-center gap-3 ml-auto">
+                        <div className="text-right">
+                          <div className="text-[11px] text-[var(--el-text-color-secondary)]">
+                            {o.paymentMethod}
+                          </div>
+                          <div className="text-base font-bold text-[var(--el-text-color-primary)]">
+                            {formatCurrency(o.totalAmount)}
+                          </div>
+                        </div>
+
+                        {latestRefund && (
+                          <div className="text-xs px-3 py-1.5 rounded-lg bg-amber-500/10 text-amber-600 dark:text-amber-400 border border-amber-500/25 max-w-xs truncate">
+                            售后 {latestRefund.refundNo}（{latestRefund.quantity}件）·{" "}
+                            {AFTER_SALE_STATUS_LABEL[latestRefund.status]?.label ||
+                              latestRefund.status}
+                          </div>
+                        )}
+
+                        {!hasActiveRefund && o.status !== "CLOSED" && (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setRefundOrder(o);
+                              setRefundItemId("ALL");
+                              setRefundType(
+                                o.status === "PENDING_SHIP" ? "REFUND_ONLY" : "RETURN_REFUND"
+                              );
+                              setReason(
+                                o.status === "PENDING_SHIP" ? REFUND_REASONS[1] : REFUND_REASONS[0]
+                              );
+                              setRefundError(null);
+                            }}
+                            className="inline-flex items-center gap-1 text-xs px-3 py-1.5 rounded-lg border border-[var(--el-border-color-light)] hover:border-rose-400 hover:text-rose-500 text-[var(--el-text-color-regular)] transition"
+                          >
+                            <RotateCcw className="w-3.5 h-3.5" />
+                            申请售后/退款
+                          </button>
+                        )}
+                      </div>
+                    </div>
+                  </article>
+                );
+              })}
+            </div>
+          )}
+        </>
       )}
 
       {/* After-Sale Modal */}
@@ -491,12 +582,35 @@ export default function StoreOrdersPage() {
               </div>
               <div>
                 预计退款金额：
-                <strong className="text-rose-500">{formatCurrency(refundOrder.totalAmount)}</strong>（
+                <strong className="text-rose-500">{formatCurrency(estimatedRefundAmount)}</strong>（
                 {refundOrder.paymentMethod}原路退回）
               </div>
             </div>
 
             <div className="space-y-3 text-sm">
+              {refundOrder.items.length > 1 && (
+                <div className="space-y-1">
+                  <label className="text-xs text-[var(--el-text-color-secondary)]">
+                    退款商品范围（多商品订单）
+                  </label>
+                  <select
+                    value={refundItemId}
+                    onChange={(e) => setRefundItemId(e.target.value)}
+                    className="w-full px-3 py-2 border border-[var(--el-border-color-light)] bg-[var(--el-fill-color-light)] text-[var(--el-text-color-primary)] rounded-lg text-xs focus:outline-none focus:border-[#1677ff]"
+                  >
+                    <option value="ALL">
+                      整单退款（全部 {refundOrder.items.length} 款，共{" "}
+                      {refundOrder.items.reduce((s, i) => s + i.quantity, 0)} 件）
+                    </option>
+                    {refundOrder.items.map((it) => (
+                      <option key={it.id} value={it.id}>
+                        单品：{it.productName}（{it.spec}）× {it.quantity}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+              )}
+
               <div className="space-y-1">
                 <label className="text-xs text-[var(--el-text-color-secondary)]">售后类型</label>
                 <select
@@ -633,7 +747,9 @@ export default function StoreOrdersPage() {
                   key={tag}
                   type="button"
                   onClick={() =>
-                    setReviewContent((prev) => (prev.includes(tag) ? prev : `${prev ? prev + "，" : ""}${tag}`))
+                    setReviewContent((prev) =>
+                      prev.includes(tag) ? prev : `${prev ? prev + "，" : ""}${tag}`
+                    )
                   }
                   className="text-[11px] px-2.5 py-1 rounded-full bg-[var(--el-fill-color-light)] hover:bg-[var(--el-color-primary-light-9)] hover:text-[#1677ff] text-[var(--el-text-color-regular)] border border-[var(--el-border-color-light)] transition"
                 >

@@ -1,13 +1,23 @@
 import { NextRequest, NextResponse } from "next/server";
 import { prisma } from "@/lib/prisma";
+import { requireSignedBuyerSession } from "../_lib/buyer-session";
+
+export const dynamic = "force-dynamic";
 
 export async function GET(req: NextRequest) {
   try {
+    const sessionCheck = await requireSignedBuyerSession(req);
+    if (!sessionCheck.ok) {
+      return sessionCheck.response;
+    }
+    const buyer = sessionCheck.buyer;
+
     const { searchParams } = new URL(req.url);
     const status = searchParams.get("status")?.trim() || "ALL";
     const q = searchParams.get("q")?.trim() || "";
 
-    const where: Record<string, unknown> = {};
+    // 严格按签名会话 userId 隔离，忽略任何客户端伪造的 userId 参数
+    const where: Record<string, unknown> = { userId: buyer.id };
     if (status && status !== "ALL") {
       where.status = status;
     }
@@ -20,7 +30,7 @@ export async function GET(req: NextRequest) {
       ];
     }
 
-    const [orders, allOrderStatuses, allReviews] = await Promise.all([
+    const [orders, myOrderStatuses, myReviews] = await Promise.all([
       prisma.order.findMany({
         where,
         include: {
@@ -38,9 +48,11 @@ export async function GET(req: NextRequest) {
         orderBy: { createdAt: "desc" },
       }),
       prisma.order.findMany({
+        where: { userId: buyer.id },
         select: { status: true },
       }),
       prisma.review.findMany({
+        where: { userId: buyer.id },
         select: {
           id: true,
           productId: true,
@@ -52,12 +64,12 @@ export async function GET(req: NextRequest) {
       }),
     ]);
 
-    const reviewByUserProduct = new Map<
+    const reviewByProduct = new Map<
       string,
       { id: string; rating: number; content: string; createdAt: Date }
     >();
-    for (const r of allReviews) {
-      reviewByUserProduct.set(`${r.userId}:${r.productId}`, {
+    for (const r of myReviews) {
+      reviewByProduct.set(r.productId, {
         id: r.id,
         rating: r.rating,
         content: r.content,
@@ -66,7 +78,7 @@ export async function GET(req: NextRequest) {
     }
 
     const counts: Record<string, number> = {
-      ALL: allOrderStatuses.length,
+      ALL: myOrderStatuses.length,
       PENDING_SHIP: 0,
       PARTIAL_SHIPPED: 0,
       COMPLETED: 0,
@@ -74,7 +86,7 @@ export async function GET(req: NextRequest) {
       PENDING_CONFIRM: 0,
       CLOSED: 0,
     };
-    for (const o of allOrderStatuses) {
+    for (const o of myOrderStatuses) {
       counts[o.status] = (counts[o.status] || 0) + 1;
     }
 
@@ -95,7 +107,7 @@ export async function GET(req: NextRequest) {
       updatedAt: order.updatedAt,
       afterSales: order.afterSales,
       items: order.items.map((it) => {
-        const existingReview = reviewByUserProduct.get(`${order.userId}:${it.productId}`) || null;
+        const existingReview = reviewByProduct.get(it.productId) || null;
         return {
           id: it.id,
           productId: it.productId,
@@ -113,6 +125,12 @@ export async function GET(req: NextRequest) {
     return NextResponse.json({
       orders: enrichedOrders,
       counts,
+      buyer: {
+        id: buyer.id,
+        username: buyer.username,
+        nickname: buyer.nickname,
+        region: buyer.region,
+      },
     });
   } catch {
     return NextResponse.json({ error: "加载买家订单列表失败，请稍后重试" }, { status: 500 });

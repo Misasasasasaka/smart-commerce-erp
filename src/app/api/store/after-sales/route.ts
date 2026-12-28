@@ -2,6 +2,9 @@ import crypto from "crypto";
 import { NextRequest, NextResponse } from "next/server";
 import { Prisma } from "@prisma/client";
 import { prisma } from "@/lib/prisma";
+import { requireSignedBuyerSession } from "../_lib/buyer-session";
+
+export const dynamic = "force-dynamic";
 
 class AfterSaleError extends Error {
   status: number;
@@ -15,6 +18,12 @@ const ALLOWED_TYPES = ["REFUND_ONLY", "RETURN_REFUND"];
 
 export async function POST(req: NextRequest) {
   try {
+    const sessionCheck = await requireSignedBuyerSession(req);
+    if (!sessionCheck.ok) {
+      return sessionCheck.response;
+    }
+    const buyer = sessionCheck.buyer;
+
     let body: Record<string, unknown>;
     try {
       body = await req.json();
@@ -47,11 +56,16 @@ export async function POST(req: NextRequest) {
         throw new AfterSaleError("订单不存在", 404);
       }
 
+      // 严格归属校验：禁止越权对他人订单发起售后
+      if (order.userId !== buyer.id) {
+        throw new AfterSaleError("无权对他人订单发起售后申请", 403);
+      }
+
       if (order.status === "CLOSED") {
         throw new AfterSaleError("已关闭订单无法发起售后申请", 400);
       }
 
-      // 防重复申请：若已有待审核或已完成的售后单则拦截
+      // 防重复申请：与 Agent 3 (PR #2) 保持一致，若已有待审核或已完成的售后单则拦截
       const activeRefund = order.afterSales.find(
         (a) => a.status === "PENDING" || a.status === "COMPLETED"
       );
@@ -62,12 +76,53 @@ export async function POST(req: NextRequest) {
         );
       }
 
-      const targetItem =
-        (itemId ? order.items.find((it) => it.id === itemId) : null) || order.items[0];
-      const refundAmount =
-        itemId && targetItem
-          ? Math.min(order.totalAmount, Number((targetItem.unitPrice * targetItem.quantity).toFixed(2)))
-          : order.totalAmount;
+      if (order.items.length === 0) {
+        throw new AfterSaleError("订单无关联商品明细，无法发起售后", 400);
+      }
+
+      let productName: string;
+      let spec: string;
+      let quantity: number;
+      let refundAmount: number;
+
+      if (itemId) {
+        const targetItem = order.items.find((it) => it.id === itemId);
+        if (!targetItem) {
+          throw new AfterSaleError("所选商品不在该订单中", 400);
+        }
+        // 单商品售后：按优惠券后实付金额等比折算退款额，防止部分退款超实付总额
+        const itemsSubtotal = order.items.reduce(
+          (sum, it) => sum + it.unitPrice * it.quantity,
+          0
+        );
+        const itemGross = targetItem.unitPrice * targetItem.quantity;
+        const ratio = itemsSubtotal > 0 ? Math.min(1, order.totalAmount / itemsSubtotal) : 1;
+
+        productName = targetItem.productName;
+        spec = targetItem.spec;
+        quantity = targetItem.quantity;
+        refundAmount = Math.min(
+          order.totalAmount,
+          Number(Math.max(0.01, itemGross * ratio).toFixed(2))
+        );
+      } else if (order.items.length === 1) {
+        const onlyItem = order.items[0];
+        productName = onlyItem.productName;
+        spec = onlyItem.spec;
+        quantity = onlyItem.quantity;
+        refundAmount = order.totalAmount;
+      } else {
+        // 多商品整单售后：在不改动共享 schema 且兼容 Agent 3 单条 COMPLETED 契约前提下，
+        // 完整保留全部商品名称、各自数量、合并规格与总退货件数
+        productName = order.items
+          .map((it) => `${it.productName}×${it.quantity}`)
+          .join(" + ");
+        spec = order.items
+          .map((it) => `${it.productName}(${it.spec})`)
+          .join(" / ");
+        quantity = order.items.reduce((sum, it) => sum + it.quantity, 0);
+        refundAmount = order.totalAmount;
+      }
 
       const datePart = new Date().toISOString().slice(0, 10).replace(/-/g, "");
       const rand = crypto.randomBytes(4).toString("hex").toUpperCase();
@@ -77,10 +132,10 @@ export async function POST(req: NextRequest) {
         data: {
           refundNo,
           orderId: order.id,
-          userId: order.userId,
-          productName: targetItem?.productName || "商城订单商品",
-          spec: targetItem?.spec || "默认规格",
-          quantity: targetItem?.quantity || 1,
+          userId: buyer.id,
+          productName,
+          spec,
+          quantity,
           refundAmount,
           refundType,
           refundChannel: `${order.paymentMethod}原路退回`,
@@ -93,7 +148,7 @@ export async function POST(req: NextRequest) {
         data: {
           type: "ORDER",
           title: "收到 C 端售后申请",
-          detail: `订单 ${order.orderNo} 申请${refundType === "REFUND_ONLY" ? "仅退款" : "退货退款"} ¥${refundAmount}（${reason.slice(0, 60)}）`,
+          detail: `订单 ${order.orderNo} 申请${refundType === "REFUND_ONLY" ? "仅退款" : "退货退款"} ¥${refundAmount}（${productName}，共 ${quantity} 件；${reason.slice(0, 60)}）`,
           timeLabel: "刚刚",
         },
       });

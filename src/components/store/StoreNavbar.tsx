@@ -4,7 +4,9 @@ import React, { useEffect, useState } from "react";
 import Link from "next/link";
 import { usePathname } from "next/navigation";
 import {
+  ChevronDown,
   LayoutDashboard,
+  LogOut,
   Menu,
   Moon,
   PackageCheck,
@@ -12,16 +14,22 @@ import {
   ShoppingCart,
   Store,
   Sun,
+  UserCheck,
+  UserCircle2,
   X,
 } from "lucide-react";
 import { useCart } from "./CartContext";
+import { useBuyerSession } from "./BuyerSessionContext";
 import { getCurrentTheme, initThemeTransition, ThemeMode, toggleThemeWithRipple } from "@/lib/theme-animation";
 
 export function StoreNavbar() {
   const pathname = usePathname();
-  const { totalCount, setDrawerOpen, hydrated } = useCart();
+  const { totalCount, setDrawerOpen, hydrated, showToast } = useCart();
+  const { buyer, demoBuyers, loginAs, logout } = useBuyerSession();
+
   const [theme, setTheme] = useState<ThemeMode>("light");
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
+  const [accountMenuOpen, setAccountMenuOpen] = useState(false);
 
   useEffect(() => {
     const initial = initThemeTransition();
@@ -36,7 +44,26 @@ export function StoreNavbar() {
   useEffect(() => {
     setTheme(getCurrentTheme());
     setMobileMenuOpen(false);
+    setAccountMenuOpen(false);
   }, [pathname]);
+
+  async function handleSwitchBuyer(username: string, nickname: string) {
+    const res = await loginAs(username);
+    if (res.ok) {
+      showToast(`已切换买家会话：${nickname}`);
+      setAccountMenuOpen(false);
+      setMobileMenuOpen(false);
+    } else {
+      showToast(res.error || "登录失败");
+    }
+  }
+
+  async function handleLogout() {
+    await logout();
+    showToast("已退出买家会话");
+    setAccountMenuOpen(false);
+    setMobileMenuOpen(false);
+  }
 
   const isHome = pathname === "/store";
   const isCart = pathname === "/store/cart";
@@ -44,13 +71,13 @@ export function StoreNavbar() {
 
   return (
     <header className="sticky top-0 z-30 bg-[var(--el-bg-color)]/95 backdrop-blur border-b border-[var(--el-border-color-light)] transition-colors">
-      <div className="max-w-6xl mx-auto px-4 sm:px-6 h-16 flex items-center justify-between gap-3">
-        <Link href="/store" className="flex items-center gap-2.5 shrink-0">
-          <div className="w-9 h-9 rounded-xl bg-[#1677ff] text-white flex items-center justify-center shadow-sm">
-            <ShoppingBag className="w-5 h-5" />
+      <div className="max-w-6xl mx-auto px-3 sm:px-6 h-16 flex items-center justify-between gap-2 sm:gap-3">
+        <Link href="/store" className="flex items-center gap-2 sm:gap-2.5 shrink-0 min-w-0">
+          <div className="w-8 h-8 sm:w-9 sm:h-9 rounded-xl bg-[#1677ff] text-white flex items-center justify-center shadow-sm shrink-0">
+            <ShoppingBag className="w-4 h-4 sm:w-5 sm:h-5" />
           </div>
-          <div>
-            <div className="font-bold text-[var(--el-text-color-primary)] leading-tight text-sm sm:text-base">
+          <div className="min-w-0">
+            <div className="font-bold text-[var(--el-text-color-primary)] leading-tight text-sm sm:text-base truncate">
               智联优品商城
             </div>
             <div className="text-[11px] text-[var(--el-text-color-secondary)] hidden sm:block">
@@ -104,7 +131,61 @@ export function StoreNavbar() {
         </nav>
 
         {/* Right Actions */}
-        <div className="flex items-center gap-2">
+        <div className="flex items-center gap-1.5 sm:gap-2 shrink-0">
+          {/* Buyer Signed Session Switcher */}
+          <div className="relative">
+            <button
+              type="button"
+              onClick={() => setAccountMenuOpen((v) => !v)}
+              className="inline-flex items-center gap-1.5 px-2.5 h-9 rounded-lg border border-[var(--el-border-color-light)] bg-[var(--el-bg-color)] text-xs font-medium text-[var(--el-text-color-primary)] hover:border-[#1677ff] transition"
+            >
+              {buyer ? (
+                <UserCheck className="w-3.5 h-3.5 text-emerald-500 shrink-0" />
+              ) : (
+                <UserCircle2 className="w-3.5 h-3.5 text-[var(--el-text-color-secondary)] shrink-0" />
+              )}
+              <span className="max-w-[72px] truncate hidden min-[400px]:inline">
+                {buyer ? buyer.nickname : "买家登录"}
+              </span>
+              <ChevronDown className="w-3 h-3 text-[var(--el-text-color-secondary)]" />
+            </button>
+
+            {accountMenuOpen && (
+              <div className="absolute right-0 mt-2 w-56 rounded-xl bg-[var(--el-bg-color)] border border-[var(--el-border-color-light)] shadow-xl p-2 z-50 space-y-1">
+                <div className="px-2.5 py-1.5 text-[11px] text-[var(--el-text-color-secondary)] border-b border-[var(--el-border-color-light)]">
+                  {buyer ? `当前签名会话：${buyer.nickname} (${buyer.username})` : "选择演示买家建立签名会话"}
+                </div>
+                {demoBuyers.map((db) => (
+                  <button
+                    key={db.username}
+                    type="button"
+                    onClick={() => handleSwitchBuyer(db.username, db.nickname)}
+                    className={`w-full text-left px-2.5 py-1.5 rounded-lg text-xs flex items-center justify-between transition ${
+                      buyer?.username === db.username
+                        ? "bg-[var(--el-color-primary-light-9)] text-[#1677ff] font-semibold"
+                        : "text-[var(--el-text-color-primary)] hover:bg-[var(--el-fill-color-light)]"
+                    }`}
+                  >
+                    <span>{db.nickname}</span>
+                    <span className="text-[10px] text-[var(--el-text-color-secondary)]">
+                      {db.region}
+                    </span>
+                  </button>
+                ))}
+                {buyer && (
+                  <button
+                    type="button"
+                    onClick={handleLogout}
+                    className="w-full text-left px-2.5 py-1.5 rounded-lg text-xs text-rose-500 hover:bg-rose-500/10 flex items-center gap-1.5 border-t border-[var(--el-border-color-light)] mt-1 pt-2"
+                  >
+                    <LogOut className="w-3.5 h-3.5" />
+                    退出登录
+                  </button>
+                )}
+              </div>
+            )}
+          </div>
+
           <button
             type="button"
             onClick={() => setDrawerOpen(true)}

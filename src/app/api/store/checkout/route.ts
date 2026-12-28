@@ -3,6 +3,9 @@ import { NextRequest, NextResponse } from "next/server";
 import { Prisma } from "@prisma/client";
 import { prisma } from "@/lib/prisma";
 import { calculateCouponDiscount } from "@/components/store/coupons";
+import { requireSignedBuyerSession } from "../_lib/buyer-session";
+
+export const dynamic = "force-dynamic";
 
 interface CheckoutItemInput {
   productId: string;
@@ -20,11 +23,11 @@ class CheckoutBusinessError extends Error {
 
 const ALLOWED_PAYMENT_METHODS = ["微信支付", "支付宝", "银行卡"];
 
-function buildOrderNo(idempotencyKey?: string): string {
+function buildOrderNo(idempotencyKey?: string, userId?: string): string {
   if (idempotencyKey) {
     const hash = crypto
       .createHash("sha256")
-      .update(idempotencyKey)
+      .update(`${userId || ""}:${idempotencyKey}`)
       .digest("hex")
       .slice(0, 12)
       .toUpperCase();
@@ -41,7 +44,15 @@ function buildOrderNo(idempotencyKey?: string): string {
 export async function POST(req: NextRequest) {
   let idempotencyKey = "";
   let orderNo = "";
+  let sessionUserId = "";
   try {
+    const sessionCheck = await requireSignedBuyerSession(req);
+    if (!sessionCheck.ok) {
+      return sessionCheck.response;
+    }
+    const sessionBuyer = sessionCheck.buyer;
+    sessionUserId = sessionBuyer.id;
+
     let body: Record<string, unknown>;
     try {
       body = await req.json();
@@ -52,9 +63,9 @@ export async function POST(req: NextRequest) {
     const rawItems: CheckoutItemInput[] = Array.isArray(body.items)
       ? (body.items as CheckoutItemInput[])
       : [];
-    const customerName = String(body.customerName || "").trim();
+    const customerName = String(body.customerName || sessionBuyer.nickname || "").trim();
     const shippingAddr = String(body.shippingAddr || "").trim();
-    const region = String(body.region || "华东区").trim() || "华东区";
+    const region = String(body.region || sessionBuyer.region || "华东区").trim() || "华东区";
     const paymentMethod = String(body.paymentMethod || "微信支付").trim();
     const couponCode = body.couponCode ? String(body.couponCode).trim() : "";
     const headerIdem = req.headers.get("x-idempotency-key")?.trim() || "";
@@ -74,10 +85,11 @@ export async function POST(req: NextRequest) {
     }
 
     // 合并相同商品的购买数量并校验合法性（合并后再次校验单品上限）
-    const mergedMap = new Map<string, { productId: string; quantity: number; spec?: string }>();
+    const mergedMap = new Map<string, { productId: string; quantity: number; specs: string[] }>();
     for (const item of rawItems) {
       const productId = String(item?.productId || "").trim();
       const quantity = Number(item?.quantity);
+      const spec = item?.spec !== undefined && item?.spec !== null ? String(item.spec).trim() : "";
       if (!productId) {
         return NextResponse.json({ error: "商品参数缺失" }, { status: 400 });
       }
@@ -87,6 +99,7 @@ export async function POST(req: NextRequest) {
       const existing = mergedMap.get(productId);
       if (existing) {
         existing.quantity += quantity;
+        if (spec) existing.specs.push(spec);
         if (existing.quantity > 999) {
           return NextResponse.json({ error: "单款商品累计购买数量不能超过 999 件" }, { status: 400 });
         }
@@ -94,18 +107,18 @@ export async function POST(req: NextRequest) {
         mergedMap.set(productId, {
           productId,
           quantity,
-          spec: item.spec ? String(item.spec).trim() : undefined,
+          specs: spec ? [spec] : [],
         });
       }
     }
 
     const mergedItems = Array.from(mergedMap.values());
-    orderNo = buildOrderNo(idempotencyKey || undefined);
+    orderNo = buildOrderNo(idempotencyKey || undefined, sessionUserId);
 
-    // 幂等预检查：若同一幂等键已下单，直接返回原订单不重复扣库存
+    // 幂等预检查：若当前买家使用同一幂等键已下单，直接返回原订单不重复扣库存
     if (idempotencyKey) {
-      const existingOrder = await prisma.order.findUnique({
-        where: { orderNo },
+      const existingOrder = await prisma.order.findFirst({
+        where: { orderNo, userId: sessionUserId },
         include: { items: true },
       });
       if (existingOrder) {
@@ -123,8 +136,8 @@ export async function POST(req: NextRequest) {
     const result = await prisma.$transaction(async (tx) => {
       // 事务内再次幂等检查，防止并发竞态重复扣库存
       if (idempotencyKey) {
-        const dup = await tx.order.findUnique({
-          where: { orderNo },
+        const dup = await tx.order.findFirst({
+          where: { orderNo, userId: sessionUserId },
           include: { items: true },
         });
         if (dup) {
@@ -170,6 +183,16 @@ export async function POST(req: NextRequest) {
           throw new CheckoutBusinessError(`商品【${product.name}】已下架，暂无法购买`, 400);
         }
 
+        // 严格校验规格：只允许与真实库存记录完全一致的规格，禁止虚构规格下单
+        for (const requestedSpec of reqItem.specs) {
+          if (requestedSpec !== product.spec) {
+            throw new CheckoutBusinessError(
+              `商品【${product.name}】所选规格「${requestedSpec}」不存在，当前仅支持「${product.spec}」`,
+              400
+            );
+          }
+        }
+
         // 原子条件扣减库存，防止并发超卖
         const updated = await tx.product.updateMany({
           where: {
@@ -203,7 +226,7 @@ export async function POST(req: NextRequest) {
         orderItemsData.push({
           productId: product.id,
           productName: product.name,
-          spec: reqItem.spec || product.spec,
+          spec: product.spec,
           unitPrice: product.price,
           quantity: reqItem.quantity,
         });
@@ -226,33 +249,11 @@ export async function POST(req: NextRequest) {
 
       const totalAmount = Number(Math.max(0.01, subtotal - discountAmount).toFixed(2));
 
-      // 匹配现有买家或默认买家账号
-      let buyer = await tx.user.findFirst({
-        where: { role: "BUYER", nickname: customerName },
-      });
-      if (!buyer) {
-        buyer = await tx.user.findFirst({
-          where: { role: "BUYER" },
-          orderBy: { createdAt: "asc" },
-        });
-      }
-      if (!buyer) {
-        const ts = Date.now();
-        buyer = await tx.user.create({
-          data: {
-            username: `buyer_${ts}`,
-            nickname: customerName,
-            email: `buyer_${ts}@example.com`,
-            role: "BUYER",
-            region,
-          },
-        });
-      }
-
+      // 严格绑定当前已验证签名会话的买家 userId，绝不信任客户端传参 userId
       const order = await tx.order.create({
         data: {
           orderNo,
-          userId: buyer.id,
+          userId: sessionBuyer.id,
           customerName,
           region,
           channel: "线上商城",
@@ -318,9 +319,9 @@ export async function POST(req: NextRequest) {
       return NextResponse.json({ error: err.message }, { status: err.status });
     }
     if (err instanceof Prisma.PrismaClientKnownRequestError && err.code === "P2002") {
-      if (idempotencyKey && orderNo) {
-        const committed = await prisma.order.findUnique({
-          where: { orderNo },
+      if (idempotencyKey && orderNo && sessionUserId) {
+        const committed = await prisma.order.findFirst({
+          where: { orderNo, userId: sessionUserId },
           include: { items: true },
         });
         if (committed) {

@@ -99,7 +99,7 @@ export default function StorefrontPage() {
         sort,
         inStockOnly: String(inStockOnly),
       });
-      const res = await fetch(`/api/store/products?${params.toString()}`);
+      const res = await fetch(`/api/store/products?${params.toString()}`, { cache: "no-store" });
       const data = await res.json();
       if (!res.ok) {
         throw new Error(data.error || "加载商品失败");
@@ -201,15 +201,15 @@ export default function StorefrontPage() {
     <main className="max-w-6xl mx-auto px-4 sm:px-6 py-6 pb-24 space-y-6">
       {/* Campaign Hero Carousel */}
       <section
-        className={`relative rounded-2xl bg-gradient-to-r ${activeSlide.gradient} text-white p-6 sm:p-8 shadow-md overflow-hidden transition-all`}
+        className={`relative rounded-2xl bg-gradient-to-r ${activeSlide.gradient} text-white p-5 sm:p-8 shadow-md overflow-hidden transition-all`}
       >
         <div className="flex flex-col md:flex-row items-start md:items-center justify-between gap-5">
           <div className="space-y-2.5 max-w-2xl">
             <div className="inline-flex items-center gap-1.5 text-xs px-3 py-1 rounded-full bg-white/15 backdrop-blur">
-              <Sparkles className="w-3.5 h-3.5" />
-              {activeSlide.badge}
+              <Sparkles className="w-3.5 h-3.5 shrink-0" />
+              <span>{activeSlide.badge}</span>
             </div>
-            <h1 className="text-2xl sm:text-3xl font-bold tracking-tight">
+            <h1 className="text-xl sm:text-3xl font-bold tracking-tight">
               {activeSlide.title}
             </h1>
             <p className="text-xs sm:text-sm text-white/90 leading-relaxed">
@@ -545,25 +545,25 @@ export default function StorefrontPage() {
         </section>
       )}
 
-      {/* Floating Cart Bar (bottom-left to avoid overlapping bottom-right AI Guide) */}
+      {/* Floating Cart Bar (bottom-left, compact on <=320px so it never collides with bottom-right AI Guide) */}
       {hydrated && totalCount > 0 && (
-        <div className="fixed bottom-5 left-5 z-30">
+        <div className="fixed bottom-4 left-4 z-30" data-testid="store-floating-cart">
           <button
             type="button"
             onClick={() => setDrawerOpen(true)}
-            className="inline-flex items-center gap-2.5 px-4 py-2.5 rounded-full bg-[var(--el-bg-color)] border border-[var(--el-border-color-light)] shadow-xl hover:border-[#1677ff] transition"
+            className="inline-flex items-center gap-2 px-2.5 min-[380px]:px-3.5 py-2 rounded-full bg-[var(--el-bg-color)] border border-[var(--el-border-color-light)] shadow-xl hover:border-[#1677ff] transition max-w-[calc(100vw-6.5rem)]"
           >
-            <span className="relative inline-flex items-center justify-center w-8 h-8 rounded-full bg-[#1677ff] text-white">
+            <span className="relative inline-flex items-center justify-center w-8 h-8 rounded-full bg-[#1677ff] text-white shrink-0">
               <ShoppingCart className="w-4 h-4" />
-              <span className="absolute -top-1 -right-1 min-w-[16px] h-[16px] px-1 rounded-full bg-rose-500 text-[10px] font-bold flex items-center justify-center">
-                {totalCount}
+              <span className="absolute -top-1 -right-1 min-w-[16px] h-[16px] px-1 rounded-full bg-rose-500 text-white text-[10px] font-bold flex items-center justify-center">
+                {totalCount > 99 ? "99+" : totalCount}
               </span>
             </span>
-            <div className="text-left pr-1">
-              <div className="text-[11px] text-[var(--el-text-color-secondary)] leading-tight">
+            <div className="text-left pr-1 min-w-0">
+              <div className="text-[11px] text-[var(--el-text-color-secondary)] leading-tight hidden min-[380px]:block">
                 购物车已选
               </div>
-              <div className="text-xs sm:text-sm font-bold text-rose-500 leading-tight">
+              <div className="text-xs sm:text-sm font-bold text-rose-500 leading-tight truncate">
                 {formatCurrency(selectedSubtotal)}
               </div>
             </div>

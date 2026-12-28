@@ -1,22 +1,55 @@
 "use client";
 
 import React, { useRef, useState } from "react";
-import { Bot, MessageCircle, Send, Sparkles, X } from "lucide-react";
+import Link from "next/link";
+import { Bot, MessageCircle, Send, ShoppingCart, Sparkles, X } from "lucide-react";
+import { useCart } from "./CartContext";
+import { formatCurrency } from "@/lib/format";
+
+interface GuideProductRec {
+  id: string;
+  skuCode: string;
+  name: string;
+  category: string;
+  brand: string;
+  spec: string;
+  price: number;
+  originalPrice: number;
+  stock: number;
+  totalSales: number;
+  imageEmoji: string;
+  description: string;
+}
 
 interface GuideMessage {
   role: "user" | "assistant";
   content: string;
-  cards?: Array<{ label: string; value: string; hint?: string }>;
+  recommendations?: GuideProductRec[];
 }
 
 const BUYER_QUICK_PROMPTS = [
-  "预算 200 元内推荐什么高性价比好物？",
-  "哪些热销商品库存充足、适合日常通勤？",
-  "帮我生成热销鞋服的穿搭和卖点建议",
-  "现在有哪些满减优惠活动适合凑单？",
+  "预算 150 元内推荐什么高性价比好物？",
+  "推荐适合日常通勤的现货鞋靴或外套",
+  "预算 300 元以内的数码配件有哪些？",
+  "现在有哪些满减优惠券适合凑单？",
 ];
 
+function parseBuyerIntent(text: string): { query: string; budget?: number; category?: string } {
+  const budgetMatch = text.match(/(\d{2,5})\s*(元|块|以下|以内|内)/);
+  const budget = budgetMatch ? Number(budgetMatch[1]) : undefined;
+
+  let category: string | undefined;
+  if (/鞋|运动鞋|皮鞋/.test(text)) category = /运动|慢跑/.test(text) ? "运动户外" : "鞋靴";
+  else if (/男装|夹克/.test(text)) category = "男装";
+  else if (/女装|牛仔裤|衬衫裙|裙/.test(text)) category = "女装";
+  else if (/数码|耳机|键盘/.test(text)) category = "数码配件";
+  else if (/箱包|双肩包|包/.test(text)) category = "箱包配饰";
+
+  return { query: text, budget, category };
+}
+
 export function StoreAiGuide() {
+  const { addItem } = useCart();
   const [open, setOpen] = useState(false);
   const [input, setInput] = useState("");
   const [loading, setLoading] = useState(false);
@@ -24,7 +57,7 @@ export function StoreAiGuide() {
     {
       role: "assistant",
       content:
-        "你好！我是智联优品 **AI 智能导购**。告诉我你的预算、尺码或使用场景（如通勤、运动、送礼），我结合实时商品库存为你挑选最合适的好物。",
+        "你好！我是智联优品 **AI 智能导购**（买家只读导购通道）。告诉我你的预算、品类或使用场景，我结合实时在售现货为你挑商品，支持一键加购。",
     },
   ]);
   const listRef = useRef<HTMLDivElement>(null);
@@ -38,23 +71,38 @@ export function StoreAiGuide() {
     setLoading(true);
 
     try {
-      const res = await fetch("/api/ai/chat", {
+      const payload = parseBuyerIntent(q);
+      // 优先调用 Agent 6 的买家专用只读导购接口 /api/ai/guide；
+      // 若尚未合入 PR #1 返回 404，则自动降级到同契约的买家只读接口 /api/store/guide（绝不调用内部 /api/ai/chat）
+      let res = await fetch("/api/ai/guide", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          message: q,
-          pageContext: "C端买家商城",
-        }),
+        body: JSON.stringify(payload),
       });
+      if (res.status === 404) {
+        res = await fetch("/api/store/guide", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(payload),
+        });
+      }
+
       const data = await res.json();
-      setMessages((prev) => [
-        ...prev,
-        {
-          role: "assistant",
-          content: data.reply || data.error || "暂时无法获取导购建议，请稍后再试。",
-          cards: Array.isArray(data.cards) ? data.cards : undefined,
-        },
-      ]);
+      if (!res.ok) {
+        setMessages((prev) => [
+          ...prev,
+          { role: "assistant", content: data.error || "暂时无法获取导购推荐，请稍后再试。" },
+        ]);
+      } else {
+        setMessages((prev) => [
+          ...prev,
+          {
+            role: "assistant",
+            content: data.summary || "为你找到以下精选现货商品：",
+            recommendations: Array.isArray(data.recommendations) ? data.recommendations : [],
+          },
+        ]);
+      }
     } catch {
       setMessages((prev) => [
         ...prev,
@@ -72,9 +120,9 @@ export function StoreAiGuide() {
   }
 
   return (
-    <div className="fixed bottom-5 right-5 z-40">
+    <div className="fixed bottom-4 right-4 z-40" data-testid="store-ai-guide-container">
       {open ? (
-        <div className="w-[calc(100vw-2.5rem)] sm:w-[370px] h-[510px] max-h-[80vh] rounded-2xl bg-[var(--el-bg-color)] border border-[var(--el-border-color-light)] shadow-2xl flex flex-col overflow-hidden">
+        <div className="w-[calc(100vw-2rem)] sm:w-[375px] h-[520px] max-h-[80vh] rounded-2xl bg-[var(--el-bg-color)] border border-[var(--el-border-color-light)] shadow-2xl flex flex-col overflow-hidden">
           {/* Header */}
           <div className="px-4 py-3 bg-gradient-to-r from-[#1677ff] to-indigo-600 text-white flex items-center justify-between">
             <div className="flex items-center gap-2.5">
@@ -85,10 +133,10 @@ export function StoreAiGuide() {
                 <div className="text-sm font-semibold flex items-center gap-1.5">
                   AI 智能导购
                   <span className="text-[10px] px-1.5 py-0.5 rounded bg-white/20 font-normal">
-                    实时库存
+                    现货推荐
                   </span>
                 </div>
-                <div className="text-[11px] text-blue-100">按预算与场景为你挑选好物</div>
+                <div className="text-[11px] text-blue-100">按预算与场景为你挑选现货好物</div>
               </div>
             </div>
             <button
@@ -112,32 +160,64 @@ export function StoreAiGuide() {
                 className={`flex ${m.role === "user" ? "justify-end" : "justify-start"}`}
               >
                 <div
-                  className={`max-w-[86%] rounded-2xl px-3.5 py-2.5 text-xs sm:text-sm leading-relaxed whitespace-pre-wrap ${
+                  className={`max-w-[90%] rounded-2xl px-3.5 py-2.5 text-xs sm:text-sm leading-relaxed whitespace-pre-wrap ${
                     m.role === "user"
                       ? "bg-[#1677ff] text-white rounded-br-sm"
                       : "bg-[var(--el-bg-color)] border border-[var(--el-border-color-light)] text-[var(--el-text-color-primary)] rounded-bl-sm shadow-sm"
                   }`}
                 >
                   {m.content}
-                  {m.cards && m.cards.length > 0 && (
-                    <div className="mt-2.5 space-y-1.5">
-                      {m.cards.map((c, ci) => (
+                  {m.recommendations && m.recommendations.length > 0 && (
+                    <div className="mt-2.5 space-y-2">
+                      {m.recommendations.map((rec) => (
                         <div
-                          key={ci}
-                          className="rounded-lg bg-[var(--el-color-primary-light-9)] border border-[var(--el-border-color-light)] px-2.5 py-1.5 flex items-center justify-between gap-2"
+                          key={rec.id}
+                          className="rounded-xl bg-[var(--el-fill-color-light)] border border-[var(--el-border-color-light)] p-2.5 flex items-center gap-2.5"
                         >
-                          <div className="min-w-0">
-                            <div className="text-xs font-medium text-[var(--el-text-color-primary)] truncate">
-                              {c.label}
+                          <Link
+                            href={`/store/product/${rec.id}`}
+                            onClick={() => setOpen(false)}
+                            className="w-10 h-10 rounded-lg bg-[var(--el-bg-color)] border border-[var(--el-border-color-light)] flex items-center justify-center text-xl shrink-0"
+                          >
+                            {rec.imageEmoji}
+                          </Link>
+                          <div className="flex-1 min-w-0">
+                            <Link
+                              href={`/store/product/${rec.id}`}
+                              onClick={() => setOpen(false)}
+                              className="text-xs font-semibold text-[var(--el-text-color-primary)] hover:text-[#1677ff] block truncate"
+                            >
+                              {rec.name}
+                            </Link>
+                            <div className="text-[10px] text-[var(--el-text-color-secondary)] truncate">
+                              {rec.spec} · 现货 {rec.stock} 件
                             </div>
-                            {c.hint && (
-                              <div className="text-[10px] text-[var(--el-text-color-secondary)]">
-                                {c.hint}
-                              </div>
-                            )}
-                          </div>
-                          <div className="text-xs font-bold text-[#1677ff] shrink-0">
-                            {c.value}
+                            <div className="flex items-center justify-between mt-1">
+                              <span className="text-xs font-bold text-rose-500">
+                                {formatCurrency(rec.price)}
+                              </span>
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  addItem({
+                                    productId: rec.id,
+                                    skuCode: rec.skuCode,
+                                    name: rec.name,
+                                    category: rec.category,
+                                    spec: rec.spec,
+                                    price: rec.price,
+                                    originalPrice: rec.originalPrice,
+                                    stock: rec.stock,
+                                    imageEmoji: rec.imageEmoji,
+                                    quantity: 1,
+                                  })
+                                }
+                                className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-[#1677ff] hover:bg-[#1d4ed8] text-white text-[10px] font-medium"
+                              >
+                                <ShoppingCart className="w-3 h-3" />
+                                加购
+                              </button>
+                            </div>
                           </div>
                         </div>
                       ))}
@@ -149,7 +229,7 @@ export function StoreAiGuide() {
             {loading && (
               <div className="flex items-center gap-1.5 text-xs text-[var(--el-text-color-secondary)] pl-1">
                 <Sparkles className="w-3.5 h-3.5 text-[#1677ff] animate-pulse" />
-                正在为你检索商城实时数据...
+                正在为你挑选现货好物...
               </div>
             )}
           </div>
@@ -179,7 +259,7 @@ export function StoreAiGuide() {
             <input
               value={input}
               onChange={(e) => setInput(e.target.value)}
-              placeholder="输入预算、场景或想找的商品..."
+              placeholder="输入预算（如200元内）、品类或场景..."
               className="flex-1 px-3 py-2 text-xs sm:text-sm rounded-xl border border-[var(--el-border-color-light)] bg-[var(--el-fill-color-light)] text-[var(--el-text-color-primary)] placeholder:text-[var(--el-text-color-secondary)] focus:outline-none focus:border-[#1677ff]"
             />
             <button
@@ -196,10 +276,12 @@ export function StoreAiGuide() {
         <button
           type="button"
           onClick={() => setOpen(true)}
-          className="group inline-flex items-center gap-2 px-4 py-3 rounded-full bg-gradient-to-r from-[#1677ff] to-indigo-600 hover:from-[#1d4ed8] hover:to-indigo-700 text-white shadow-lg hover:shadow-xl transition"
+          aria-label="打开 AI 智能导购"
+          data-testid="store-ai-guide-btn"
+          className="group inline-flex items-center justify-center gap-2 h-12 min-w-[48px] px-3 min-[380px]:px-4 rounded-full bg-gradient-to-r from-[#1677ff] to-indigo-600 hover:from-[#1d4ed8] hover:to-indigo-700 text-white shadow-lg hover:shadow-xl transition"
         >
-          <MessageCircle className="w-5 h-5" />
-          <span className="text-sm font-semibold">AI 导购</span>
+          <MessageCircle className="w-5 h-5 shrink-0" />
+          <span className="text-sm font-semibold hidden min-[380px]:inline">AI 导购</span>
         </button>
       )}
     </div>
