@@ -59,6 +59,9 @@ const PO_STATUS_LABELS: Record<string, string> = {
   CLOSED: "已关闭",
 };
 
+// 仅已下单/采购中/已到货/已完成的采购单计入实际采购现金流出；待审批/待下单/已关闭不计入实付支出
+const PAID_PO_STATUSES = new Set(["PURCHASING", "ARRIVED", "COMPLETED"]);
+
 const CATEGORY_COLORS = ["#3b82f6", "#10b981", "#f59e0b", "#6366f1", "#ec4899", "#14b8a6"];
 
 function parseLedgerType(raw: string | null): { valid: boolean; type: LedgerFilterType } {
@@ -98,7 +101,7 @@ export async function GET(req: NextRequest) {
     const [budgets, campaigns, reviews, orders, afterSales, purchaseOrders] = await Promise.all([
       prisma.budgetItem.findMany({ orderBy: { id: "asc" } }),
       prisma.campaign.findMany(),
-      prisma.review.findMany({ include: { product: true, user: true }, orderBy: { createdAt: "desc" } }),
+      prisma.review.findMany({ include: { product: true, user: { select: { id: true, nickname: true } } }, orderBy: { createdAt: "desc" } }),
       prisma.order.findMany({
         include: {
           items: {
@@ -124,11 +127,18 @@ export async function GET(req: NextRequest) {
     // 按时间范围筛选真实业务数据
     const scopedOrders = orders.filter((o) => o.createdAt >= rangeStart);
     const validScopedOrders = scopedOrders.filter((o) => o.status !== "CLOSED");
-    const scopedAfterSales = afterSales.filter((a) => a.createdAt >= rangeStart);
-    // 严格区分：仅 COMPLETED 退款计入实际现金流出与财务流水；PENDING 仅作为待审核退款负债/待办
-    const completedScopedAfterSales = scopedAfterSales.filter((a) => a.status === "COMPLETED");
-    const pendingScopedAfterSales = scopedAfterSales.filter((a) => a.status === "PENDING");
-    const scopedPOs = purchaseOrders.filter((p) => p.createdAt >= rangeStart && p.status !== "CLOSED");
+    // 严格区分：仅 COMPLETED 退款计入实际现金流出与财务流水，且按退款完成时间 updatedAt 归属账期；
+    // PENDING 仅作为待审核退款负债/待办，按申请时间 createdAt 归属。
+    const completedScopedAfterSales = afterSales.filter(
+      (a) => a.status === "COMPLETED" && a.updatedAt >= rangeStart
+    );
+    const pendingScopedAfterSales = afterSales.filter(
+      (a) => a.status === "PENDING" && a.createdAt >= rangeStart
+    );
+    // 仅已下单/采购中/已到货/已完成的采购单计入实际采购现金流出（排除 PENDING_AUDIT / PENDING_ORDER / CLOSED）
+    const scopedPOs = purchaseOrders.filter(
+      (p) => p.createdAt >= rangeStart && PAID_PO_STATUSES.has(p.status)
+    );
 
     // 1. 交易流水聚合（与净现金流严格一致：Order 有效收款 + COMPLETED 售后退款 + 有效采购支出）
     const allLedger: LedgerEntry[] = [
@@ -160,7 +170,7 @@ export async function GET(req: NextRequest) {
         status: a.status,
         statusLabel: AFTER_SALE_STATUS_LABELS[a.status] || a.status,
         refNo: a.order.orderNo,
-        createdAt: a.createdAt.toISOString(),
+        createdAt: a.updatedAt.toISOString(),
       })),
       ...scopedPOs.map((po) => ({
         id: `po-${po.id}`,
@@ -245,24 +255,45 @@ export async function GET(req: NextRequest) {
       };
     });
 
-    // 4. 收入结构环形图（按商品分类 & 按销售渠道）
+    // 4. 收入结构环形图（按商品分类 & 按销售渠道；分类收入按订单实付 totalAmount 比例分摊，确保与总营收严格一致）
     const categoryCentsMap = new Map<string, number>();
     const channelCentsMap = new Map<string, number>();
     for (const order of validScopedOrders) {
+      const orderCents = toCents(order.totalAmount);
       channelCentsMap.set(
         order.channel,
-        (channelCentsMap.get(order.channel) || 0) + toCents(order.totalAmount)
+        (channelCentsMap.get(order.channel) || 0) + orderCents
       );
       if (order.items.length > 0) {
-        for (const item of order.items) {
-          const cat = item.product?.category || "其他品类";
-          const lineCents = Math.round(item.quantity * toCents(item.unitPrice));
-          categoryCentsMap.set(cat, (categoryCentsMap.get(cat) || 0) + lineCents);
+        const lineWeights = order.items.map((item) => ({
+          cat: item.product?.category || "其他品类",
+          weight: Math.max(0, Math.round(item.quantity * toCents(item.unitPrice))),
+        }));
+        const totalWeight = lineWeights.reduce((sum, lw) => sum + lw.weight, 0);
+        if (totalWeight > 0) {
+          let allocated = 0;
+          let maxIdx = 0;
+          const shares = lineWeights.map((lw, idx) => {
+            if (lw.weight > lineWeights[maxIdx].weight) maxIdx = idx;
+            const share = Math.floor((orderCents * lw.weight) / totalWeight);
+            allocated += share;
+            return share;
+          });
+          shares[maxIdx] += orderCents - allocated;
+          lineWeights.forEach((lw, idx) => {
+            categoryCentsMap.set(lw.cat, (categoryCentsMap.get(lw.cat) || 0) + shares[idx]);
+          });
+        } else {
+          const fallbackCat = lineWeights[0]?.cat || "其他品类";
+          categoryCentsMap.set(
+            fallbackCat,
+            (categoryCentsMap.get(fallbackCat) || 0) + orderCents
+          );
         }
       } else {
         categoryCentsMap.set(
           "其他品类",
-          (categoryCentsMap.get("其他品类") || 0) + toCents(order.totalAmount)
+          (categoryCentsMap.get("其他品类") || 0) + orderCents
         );
       }
     }
@@ -324,7 +355,7 @@ export async function GET(req: NextRequest) {
       );
       const refundOut = sumAmounts(
         completedScopedAfterSales
-          .filter((a) => a.createdAt >= bucket.start && a.createdAt <= bucket.end)
+          .filter((a) => a.updatedAt >= bucket.start && a.updatedAt <= bucket.end)
           .map((a) => a.refundAmount)
       );
       const poOut = sumAmounts(

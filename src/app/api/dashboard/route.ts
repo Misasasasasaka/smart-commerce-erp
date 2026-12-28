@@ -95,12 +95,13 @@ export async function GET(req: NextRequest) {
     const validScopedOrders = scopedOrders.filter((o) => o.status !== "CLOSED");
     const totalSales = sumAmounts(validScopedOrders.map((o) => o.totalAmount));
     const totalPurchase = sumAmounts(
-      scopedPOs.filter((p) => p.status !== "CLOSED").map((p) => p.amount)
+      scopedPOs.filter((p) => ["PURCHASING", "ARRIVED", "COMPLETED"].includes(p.status)).map((p) => p.amount)
     );
-    // 统一退款口径：仅 COMPLETED 计入已发生退款支出；PENDING 单独作为待审核负债/待办
-    const totalRefund = sumAmounts(
-      scopedAfterSales.filter((a) => a.status === "COMPLETED").map((a) => a.refundAmount)
+    // 统一退款口径：仅 COMPLETED 计入已发生退款支出（按退款审批完成时间 updatedAt 归属账期）；PENDING 单独作为待审核负债/待办
+    const completedScopedRefunds = afterSales.filter(
+      (a) => a.status === "COMPLETED" && a.updatedAt >= rangeStart
     );
+    const totalRefund = sumAmounts(completedScopedRefunds.map((a) => a.refundAmount));
     const pendingRefundAmount = sumAmounts(
       scopedAfterSales.filter((a) => a.status === "PENDING").map((a) => a.refundAmount)
     );

@@ -196,6 +196,7 @@ export default function AdminFinancePage() {
   const [editActualVal, setEditActualVal] = useState("");
   const [savingBudget, setSavingBudget] = useState(false);
   const editOpKeyRef = useRef<string | null>(null);
+  const editingIdRef = useRef<string | null>(null);
 
   // 新增预算科目表单状态（明确当前/用户选择的账期，不取数据库第一条）
   const [showAddBudget, setShowAddBudget] = useState(false);
@@ -266,6 +267,8 @@ export default function AdminFinancePage() {
   }, [range, ledgerType, appliedSearch, loadFinance]);
 
   const startEditBudget = (row: BudgetRow) => {
+    if (savingBudget) return;
+    editingIdRef.current = row.id;
     setEditingId(row.id);
     setEditBudgetVal(row.budgetAmt.toFixed(2));
     setEditActualVal(row.actualAmt.toFixed(2));
@@ -274,6 +277,7 @@ export default function AdminFinancePage() {
   };
 
   const cancelEditBudget = () => {
+    editingIdRef.current = null;
     setEditingId(null);
     setEditBudgetVal("");
     setEditActualVal("");
@@ -325,7 +329,9 @@ export default function AdminFinancePage() {
       if (!res.ok) {
         throw new Error(json?.error || "保存预算失败");
       }
-      cancelEditBudget();
+      if (editingIdRef.current === row.id) {
+        cancelEditBudget();
+      }
       showToast(
         "success",
         json.deduplicated
@@ -995,8 +1001,9 @@ export default function AdminFinancePage() {
                       ) : (
                         <button
                           type="button"
+                          disabled={savingBudget}
                           onClick={() => startEditBudget(b)}
-                          className="inline-flex items-center gap-1 text-[#1677ff] hover:underline font-medium"
+                          className="inline-flex items-center gap-1 text-[#1677ff] hover:underline font-medium disabled:opacity-40 disabled:cursor-not-allowed"
                         >
                           <Edit3 className="w-3 h-3" />
                           编辑
