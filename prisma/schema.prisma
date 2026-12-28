@@ -128,6 +128,9 @@ model AfterSale {
   order         Order    @relation(fields: [orderId], references: [id])
   userId        String
   user          User     @relation(fields: [userId], references: [id])
+  orderItemId   String?  // 稳定绑定 OrderItem.id，供精准退货回库校验
+  productId     String?  // 稳定绑定 Product.id，禁止模糊名称回库
+  skuCode       String?  // 冗余记录 SKU 编码便于审计与库存流水对账
   productName   String
   spec          String
   quantity      Int      @default(1)

@@ -1,7 +1,13 @@
 import { NextRequest, NextResponse } from "next/server";
 import { prisma } from "@/lib/prisma";
+import { requireAuthAndPermission } from "@/lib/auth";
 
-export async function GET() {
+export const dynamic = "force-dynamic";
+
+export async function GET(req: NextRequest) {
+  const authCheck = await requireAuthAndPermission(req, ["procurement:read", "procurement:*"]);
+  if (!authCheck.ok) return authCheck.response;
+
   const [purchaseOrders, suppliers] = await Promise.all([
     prisma.purchaseOrder.findMany({
       include: { supplier: true },
@@ -30,6 +36,9 @@ export async function GET() {
 }
 
 export async function POST(req: NextRequest) {
+  const authCheck = await requireAuthAndPermission(req, ["procurement:write", "procurement:*"]);
+  if (!authCheck.ok) return authCheck.response;
+
   const body = await req.json();
   let supplierId = body.supplierId;
   if (!supplierId) {
@@ -60,6 +69,9 @@ export async function POST(req: NextRequest) {
 }
 
 export async function PATCH(req: NextRequest) {
+  const authCheck = await requireAuthAndPermission(req, ["procurement:write", "procurement:*"]);
+  if (!authCheck.ok) return authCheck.response;
+
   const body = await req.json();
   const po = await prisma.purchaseOrder.update({
     where: { id: body.id },

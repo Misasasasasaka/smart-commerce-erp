@@ -20,12 +20,19 @@ interface BuyerOrder {
 
 export default function StoreOrdersPage() {
   const [orders, setOrders] = useState<BuyerOrder[]>([]);
+  const [requiresLogin, setRequiresLogin] = useState(false);
   const [refundOrder, setRefundOrder] = useState<BuyerOrder | null>(null);
   const [refundType, setRefundType] = useState("RETURN_REFUND");
   const [reason, setReason] = useState("尺码/规格不合适，申请退货退款");
 
   const load = useCallback(async () => {
-    const res = await fetch("/api/orders");
+    const res = await fetch("/api/orders", { cache: "no-store" });
+    if (res.status === 401) {
+      setRequiresLogin(true);
+      setOrders([]);
+      return;
+    }
+    setRequiresLogin(false);
     const data = await res.json();
     setOrders(data.orders || []);
   }, []);
@@ -37,7 +44,7 @@ export default function StoreOrdersPage() {
   async function submitRefund(e: React.FormEvent) {
     e.preventDefault();
     if (!refundOrder) return;
-    await fetch("/api/after-sales", {
+    const res = await fetch("/api/after-sales", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({
@@ -46,6 +53,10 @@ export default function StoreOrdersPage() {
         reason,
       }),
     });
+    if (res.status === 401) {
+      window.location.href = "/login?redirect=/store/orders";
+      return;
+    }
     setRefundOrder(null);
     load();
   }
@@ -66,6 +77,21 @@ export default function StoreOrdersPage() {
             返回继续购物
           </Link>
         </div>
+
+        {requiresLogin && (
+          <div className="saas-card p-6 text-center space-y-3">
+            <div className="text-base font-semibold text-slate-900">请先登录后查看我的订单与售后</div>
+            <p className="text-xs text-slate-500">
+              订单与售后记录受服务端签名会话保护，登录后将自动返回本页。
+            </p>
+            <Link
+              href="/login?redirect=/store/orders"
+              className="inline-flex items-center justify-center px-4 py-2 rounded-lg bg-[#1677ff] hover:bg-[#1d4ed8] text-white text-sm font-medium"
+            >
+              前往安全登录
+            </Link>
+          </div>
+        )}
 
         <div className="space-y-3">
           {orders.map((o) => {

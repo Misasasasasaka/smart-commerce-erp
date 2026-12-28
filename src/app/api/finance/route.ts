@@ -1,11 +1,20 @@
-import { NextResponse } from "next/server";
+import { NextRequest, NextResponse } from "next/server";
 import { prisma } from "@/lib/prisma";
+import { requireAuthAndPermission, USER_PUBLIC_SELECT } from "@/lib/auth";
 
-export async function GET() {
+export const dynamic = "force-dynamic";
+
+export async function GET(req: NextRequest) {
+  const authCheck = await requireAuthAndPermission(req, ["finance:read", "finance:*"]);
+  if (!authCheck.ok) return authCheck.response;
+
   const [budgets, campaigns, reviews] = await Promise.all([
     prisma.budgetItem.findMany(),
     prisma.campaign.findMany(),
-    prisma.review.findMany({ include: { product: true, user: true }, orderBy: { createdAt: "desc" } }),
+    prisma.review.findMany({
+      include: { product: true, user: { select: USER_PUBLIC_SELECT } },
+      orderBy: { createdAt: "desc" },
+    }),
   ]);
 
   const arAging = [

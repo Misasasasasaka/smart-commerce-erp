@@ -6,7 +6,8 @@ const MIN_DEV_SESSION_SECRET_LEN = 16;
 
 function base64UrlToUint8Array(b64url: string): Uint8Array | null {
   try {
-    const padded = b64url.replace(/-/g, "+").replace(/_/g, "/") + "===".slice((b64url.length + 3) % 4);
+    const padded =
+      b64url.replace(/-/g, "+").replace(/_/g, "/") + "===".slice((b64url.length + 3) % 4);
     const binary = atob(padded);
     const bytes = new Uint8Array(binary.length);
     for (let i = 0; i < binary.length; i++) {
@@ -83,23 +84,34 @@ async function verifyEdgeSessionToken(
   }
 }
 
-function isPublicApiRequest(pathname: string, method: string, searchParams: URLSearchParams): boolean {
-  // 认证入口始终放行（内部自行执行 fail-closed 与凭据校验）
-  if (pathname === "/api/auth/session" || pathname === "/api/system/auth") {
+function isPublicApiRequest(
+  pathname: string,
+  method: string,
+  searchParams: URLSearchParams
+): boolean {
+  // 认证入口始终放行（内部自行执行 fail-closed、限流与凭据校验）
+  if (
+    pathname === "/api/auth/session" ||
+    pathname === "/api/system/auth" ||
+    pathname === "/api/store/session"
+  ) {
     return true;
   }
   // C 端公开导购接口（仅查询在售商品公开字段）
-  if (pathname === "/api/ai/guide" && method === "POST") {
+  if ((pathname === "/api/ai/guide" || pathname === "/api/store/guide") && method === "POST") {
     return true;
   }
   // C 端公开商品目录与详情（仅 GET）
-  if ((pathname === "/api/store/products" || pathname.startsWith("/api/store/products/")) && method === "GET") {
+  if (
+    (pathname === "/api/store/products" || pathname.startsWith("/api/store/products/")) &&
+    method === "GET"
+  ) {
     return true;
   }
-  // 兼容现有首页/商城对 /api/products 的公开在售商品读取：仅放行 GET 且未请求非在售内部状态
+  // /api/products 默认拒绝匿名访问，仅当显式指定 status=ON_SALE 时放行（且 handler 同步执行公开字段最小化过滤）
   if (pathname === "/api/products" && method === "GET") {
-    const requestedStatus = (searchParams.get("status") || "ON_SALE").trim().toUpperCase();
-    return requestedStatus === "ON_SALE";
+    const explicitStatus = searchParams.get("status")?.trim().toUpperCase();
+    return explicitStatus === "ON_SALE";
   }
   return false;
 }

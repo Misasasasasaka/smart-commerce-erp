@@ -7,6 +7,26 @@ export const SESSION_TTL_SECONDS = 8 * 60 * 60; // 8 hours
 export const MIN_PRODUCTION_SESSION_SECRET_LEN = 32;
 export const MIN_DEV_SESSION_SECRET_LEN = 16;
 
+// 登录限流参数（与 Agent 6 保持统一契约：10 分钟滑动窗口内最多 5 次失败）
+export const LOGIN_RATE_LIMIT_WINDOW_MS = 10 * 60 * 1000;
+export const LOGIN_RATE_LIMIT_MAX_FAILURES = 5;
+
+/**
+ * 任何对外返回 User 关联对象的 Prisma 查询必须显式使用此 select，
+ * 严禁使用 `user: true`，防止 passwordHash / passwordUpdatedAt 泄漏。
+ */
+export const USER_PUBLIC_SELECT = {
+  id: true,
+  username: true,
+  nickname: true,
+  email: true,
+  role: true,
+  region: true,
+  status: true,
+  avatar: true,
+  createdAt: true,
+} as const;
+
 export class AuthConfigError extends Error {
   readonly code = "AUTH_NOT_CONFIGURED";
   constructor(message: string) {
@@ -15,9 +35,88 @@ export class AuthConfigError extends Error {
   }
 }
 
-const globalForSecret = globalThis as unknown as {
+interface LoginAttemptRecord {
+  failures: number[];
+  lockedUntil: number;
+}
+
+const globalForAuth = globalThis as unknown as {
   __smartCommerceDevOnlySessionSecret?: Buffer;
+  __smartCommerceLoginRateLimitMap?: Map<string, LoginAttemptRecord>;
 };
+
+function getLoginRateLimitMap(): Map<string, LoginAttemptRecord> {
+  if (!globalForAuth.__smartCommerceLoginRateLimitMap) {
+    globalForAuth.__smartCommerceLoginRateLimitMap = new Map<string, LoginAttemptRecord>();
+  }
+  return globalForAuth.__smartCommerceLoginRateLimitMap;
+}
+
+export function getClientIp(req: NextRequest): string {
+  const xff = req.headers.get("x-forwarded-for");
+  if (xff) {
+    const first = xff.split(",")[0]?.trim();
+    if (first) return first;
+  }
+  const realIp = req.headers.get("x-real-ip")?.trim();
+  if (realIp) return realIp;
+  return "local";
+}
+
+function buildLoginRateKey(req: NextRequest, username: string): string {
+  return `${getClientIp(req)}::${username.trim().toLowerCase()}`;
+}
+
+export function checkLoginRateLimit(
+  req: NextRequest,
+  username: string
+): { allowed: boolean; retryAfterSec: number } {
+  const store = getLoginRateLimitMap();
+  const now = Date.now();
+  const key = buildLoginRateKey(req, username);
+  const record = store.get(key);
+  if (!record) return { allowed: true, retryAfterSec: 0 };
+
+  if (record.lockedUntil > now) {
+    return {
+      allowed: false,
+      retryAfterSec: Math.max(1, Math.ceil((record.lockedUntil - now) / 1000)),
+    };
+  }
+
+  record.failures = record.failures.filter((ts) => now - ts < LOGIN_RATE_LIMIT_WINDOW_MS);
+  if (record.failures.length === 0) {
+    store.delete(key);
+  }
+  return { allowed: true, retryAfterSec: 0 };
+}
+
+export function recordLoginFailure(req: NextRequest, username: string): void {
+  const store = getLoginRateLimitMap();
+  const now = Date.now();
+  // 防止内存无限增长，超 2000 条时清理过期记录
+  if (store.size > 2000) {
+    for (const [k, v] of Array.from(store.entries())) {
+      const active = v.failures.filter((ts) => now - ts < LOGIN_RATE_LIMIT_WINDOW_MS);
+      if (active.length === 0 && v.lockedUntil <= now) {
+        store.delete(k);
+      }
+    }
+  }
+  const key = buildLoginRateKey(req, username);
+  const record = store.get(key) || { failures: [], lockedUntil: 0 };
+  record.failures = record.failures.filter((ts) => now - ts < LOGIN_RATE_LIMIT_WINDOW_MS);
+  record.failures.push(now);
+  if (record.failures.length >= LOGIN_RATE_LIMIT_MAX_FAILURES) {
+    record.lockedUntil = now + LOGIN_RATE_LIMIT_WINDOW_MS;
+  }
+  store.set(key, record);
+}
+
+export function clearLoginFailures(req: NextRequest, username: string): void {
+  const store = getLoginRateLimitMap();
+  store.delete(buildLoginRateKey(req, username));
+}
 
 export function isProductionRuntime(): boolean {
   return process.env.NODE_ENV === "production";
@@ -45,10 +144,10 @@ export function getServerSigningSecret(): Buffer {
     return createHash("sha256").update(envSecret, "utf8").digest();
   }
 
-  if (!globalForSecret.__smartCommerceDevOnlySessionSecret) {
-    globalForSecret.__smartCommerceDevOnlySessionSecret = randomBytes(32);
+  if (!globalForAuth.__smartCommerceDevOnlySessionSecret) {
+    globalForAuth.__smartCommerceDevOnlySessionSecret = randomBytes(32);
   }
-  return globalForSecret.__smartCommerceDevOnlySessionSecret;
+  return globalForAuth.__smartCommerceDevOnlySessionSecret;
 }
 
 export function isSessionSecretReady(): boolean {
@@ -70,7 +169,9 @@ export function hashPasswordScrypt(password: string, saltHex?: string): string {
   return `scrypt$${salt}$${derived}`;
 }
 
-export function parseScryptHash(encoded: string | null | undefined): { salt: string; hashBuf: Buffer } | null {
+export function parseScryptHash(
+  encoded: string | null | undefined
+): { salt: string; hashBuf: Buffer } | null {
   if (typeof encoded !== "string") return null;
   const parts = encoded.trim().split("$");
   if (parts.length !== 3 || parts[0] !== "scrypt") return null;
@@ -172,11 +273,6 @@ export interface AuthRuntimeStatus {
   configError?: string;
 }
 
-/**
- * 获取当前服务端认证状态（生产环境严格 fail-closed）：
- * - 生产环境永远禁用演示免密登录（demoLoginEnabled 恒为 false）
- * - 数据库已有至少一个带合法 passwordHash 的用户，或配置了 ERP_AUTH_CREDENTIALS_JSON，即进入 per-account-scrypt 模式
- */
 export async function getAuthRuntimeStatus(): Promise<AuthRuntimeStatus> {
   const isProd = isProductionRuntime();
   const secretReady = isSessionSecretReady();
@@ -293,24 +389,29 @@ export function createSessionToken(userId: string): string {
   return signPayloadToken(payload as unknown as Record<string, unknown>, "session");
 }
 
-export function attachSessionCookie(res: NextResponse, token: string, req: NextRequest): void {
-  const host = req.headers.get("host") || "";
-  const isLocal = host.startsWith("localhost") || host.startsWith("127.0.0.1");
+/**
+ * 生产环境默认强制 Secure=true，绝不依据客户端可伪造的 Host Header 放宽。
+ * 仅在本地隔离 HTTP 自动化测试显式设置 ALLOW_INSECURE_LOCAL_COOKIE=true 时允许非 HTTPS。
+ */
+export function attachSessionCookie(res: NextResponse, token: string): void {
+  const allowInsecureLocalTest = process.env.ALLOW_INSECURE_LOCAL_COOKIE === "true";
   res.cookies.set(SESSION_COOKIE_NAME, token, {
     httpOnly: true,
     sameSite: "lax",
     path: "/",
     maxAge: SESSION_TTL_SECONDS,
-    secure: isProductionRuntime() && !isLocal,
+    secure: isProductionRuntime() && !allowInsecureLocalTest,
   });
 }
 
 export function clearSessionCookie(res: NextResponse): void {
+  const allowInsecureLocalTest = process.env.ALLOW_INSECURE_LOCAL_COOKIE === "true";
   res.cookies.set(SESSION_COOKIE_NAME, "", {
     httpOnly: true,
     sameSite: "lax",
     path: "/",
     maxAge: 0,
+    secure: isProductionRuntime() && !allowInsecureLocalTest,
   });
 }
 
@@ -342,10 +443,10 @@ export function hasAnyRequiredPermission(granted: string[], required: string[]):
 }
 
 /**
- * 服务端严格身份与 RBAC 权限校验（全站统一契约）：
+ * 服务端严格身份与实时数据库 RBAC 权限校验（全站统一契约）：
  * - 绝不信任 x-username / x-role / x-user-id 等任何客户端可伪造 Header
  * - 仅信任服务端 HMAC-SHA256 签名的 HttpOnly sc_session Cookie
- * - 每次请求实时回查 Prisma User 与 Role，停用或权限收回立即生效
+ * - 每次请求实时回查 Prisma User 与 Role，账号停用或角色撤权立即生效
  * - 生产环境 SESSION_SECRET 缺失或过短 -> 503 AUTH_NOT_CONFIGURED
  */
 export async function requireAuthAndPermission(

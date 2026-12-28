@@ -14,11 +14,32 @@ interface SessionStatusResponse {
   error?: string;
 }
 
+/**
+ * 使用 URL 同源规范化校验 redirect 参数，严格拦截：
+ * - 跨域 URL（https://attacker.example）
+ * - 混合斜杠 / 反斜杠开放重定向（/\attacker.example、//attacker.example）
+ * - 控制字符与回环 /login
+ */
 function getSafeRedirectPath(raw: string | null): string {
-  if (!raw || !raw.startsWith("/") || raw.startsWith("//") || raw.startsWith("/login")) {
+  if (!raw || typeof raw !== "string") return "/admin";
+  const trimmed = raw.trim();
+  if (!trimmed.startsWith("/") || trimmed.includes("\\") || /[\u0000-\u001f\u007f]/.test(trimmed)) {
     return "/admin";
   }
-  return raw;
+  const baseOrigin =
+    typeof window !== "undefined" && window.location?.origin
+      ? window.location.origin
+      : "https://smart-commerce-erp.local";
+  try {
+    const parsed = new URL(trimmed, baseOrigin);
+    if (parsed.origin !== baseOrigin) return "/admin";
+    if (!parsed.pathname.startsWith("/") || parsed.pathname.startsWith("/login")) {
+      return "/admin";
+    }
+    return `${parsed.pathname}${parsed.search}${parsed.hash}`;
+  } catch {
+    return "/admin";
+  }
 }
 
 function LoginFormContent() {

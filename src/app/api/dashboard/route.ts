@@ -1,7 +1,13 @@
-import { NextResponse } from "next/server";
+import { NextRequest, NextResponse } from "next/server";
 import { prisma } from "@/lib/prisma";
+import { requireAuthAndPermission } from "@/lib/auth";
 
-export async function GET() {
+export const dynamic = "force-dynamic";
+
+export async function GET(req: NextRequest) {
+  const authCheck = await requireAuthAndPermission(req, ["dashboard:read", "dashboard:*"]);
+  if (!authCheck.ok) return authCheck.response;
+
   const [orders, products, afterSales, purchaseOrders, activities, campaigns] = await Promise.all([
     prisma.order.findMany({ orderBy: { createdAt: "desc" } }),
     prisma.product.findMany({ orderBy: { totalSales: "desc" } }),
@@ -22,7 +28,9 @@ export async function GET() {
 
   const orderStatusCounts = {
     COMPLETED: orders.filter((o) => o.status === "COMPLETED").length,
-    IN_PROGRESS: orders.filter((o) => ["PENDING_AUDIT", "PENDING_CONFIRM", "PARTIAL_SHIPPED"].includes(o.status)).length,
+    IN_PROGRESS: orders.filter((o) =>
+      ["PENDING_AUDIT", "PENDING_CONFIRM", "PARTIAL_SHIPPED"].includes(o.status)
+    ).length,
     PENDING_SHIP: orders.filter((o) => o.status === "PENDING_SHIP").length,
     CLOSED: orders.filter((o) => o.status === "CLOSED").length,
   };

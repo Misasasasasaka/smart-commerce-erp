@@ -1,7 +1,13 @@
 import { NextRequest, NextResponse } from "next/server";
 import { buildLocalAiReply, collectBusinessSnapshot } from "@/lib/ai-tools";
+import { requireAuthAndPermission } from "@/lib/auth";
+
+export const dynamic = "force-dynamic";
 
 export async function POST(req: NextRequest) {
+  const authCheck = await requireAuthAndPermission(req, ["ai:chat", "ai:*", "dashboard:read"]);
+  if (!authCheck.ok) return authCheck.response;
+
   const body = await req.json();
   const message: string = (body.message || "").trim();
   const pageContext: string = body.pageContext || "首页总览";
@@ -15,7 +21,6 @@ export async function POST(req: NextRequest) {
   const baseUrl = (process.env.AI_API_BASE_URL || "https://api.openai.com/v1").replace(/\/$/, "");
   const model = process.env.AI_MODEL || "gpt-4o-mini";
 
-  // 若用户配置了 OpenAI 兼容 API Key，则调用真实大模型并注入数据库实时快照
   if (apiKey) {
     try {
       const response = await fetch(`${baseUrl}/chat/completions`, {
