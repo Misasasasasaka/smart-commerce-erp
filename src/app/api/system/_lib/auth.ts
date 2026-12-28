@@ -1,28 +1,234 @@
-import { createHash, createHmac, randomBytes, timingSafeEqual } from "crypto";
+import { createHash, createHmac, randomBytes, scryptSync, timingSafeEqual } from "crypto";
 import { NextRequest, NextResponse } from "next/server";
 import { prisma } from "@/lib/prisma";
 
 export const SESSION_COOKIE_NAME = "sc_session";
 const SESSION_TTL_SECONDS = 8 * 60 * 60; // 8 hours
+const MIN_PRODUCTION_SESSION_SECRET_LEN = 32;
+const MIN_DEV_SESSION_SECRET_LEN = 16;
+
+export class AuthConfigError extends Error {
+  readonly code = "AUTH_NOT_CONFIGURED";
+  constructor(message: string) {
+    super(message);
+    this.name = "AuthConfigError";
+  }
+}
 
 const globalForSecret = globalThis as unknown as {
-  __smartCommerceEphemeralSessionSecret?: Buffer;
+  __smartCommerceDevOnlySessionSecret?: Buffer;
 };
 
+export function isProductionRuntime(): boolean {
+  return process.env.NODE_ENV === "production";
+}
+
 /**
- * 获取服务端签名密钥：
- * - 优先读取环境变量 SESSION_SECRET（长度至少 16 位）
- * - 未配置时在进程启动时生成 32 字节加密随机内存密钥（绝不使用硬编码密钥）
+ * 服务端签名密钥获取（生产环境严格 fail-closed）：
+ * - 生产环境（NODE_ENV === "production"）必须配置至少 32 位高熵 SESSION_SECRET，
+ *   缺失或过短时直接抛出 AuthConfigError，绝不降级到内存随机密钥或硬编码密钥。
+ * - 非生产环境若未配置 SESSION_SECRET，仅生成进程内临时随机密钥供本地调试使用。
  */
 export function getServerSigningSecret(): Buffer {
   const envSecret = (process.env.SESSION_SECRET || "").trim();
-  if (envSecret.length >= 16) {
+  if (isProductionRuntime()) {
+    if (envSecret.length < MIN_PRODUCTION_SESSION_SECRET_LEN) {
+      throw new AuthConfigError(
+        `生产环境未配置合法的 SESSION_SECRET（需至少 ${MIN_PRODUCTION_SESSION_SECRET_LEN} 位高熵随机字符串），服务端认证已按安全失败策略拒绝服务`
+      );
+    }
     return createHash("sha256").update(envSecret, "utf8").digest();
   }
-  if (!globalForSecret.__smartCommerceEphemeralSessionSecret) {
-    globalForSecret.__smartCommerceEphemeralSessionSecret = randomBytes(32);
+
+  if (envSecret.length >= MIN_DEV_SESSION_SECRET_LEN) {
+    return createHash("sha256").update(envSecret, "utf8").digest();
   }
-  return globalForSecret.__smartCommerceEphemeralSessionSecret;
+
+  if (!globalForSecret.__smartCommerceDevOnlySessionSecret) {
+    globalForSecret.__smartCommerceDevOnlySessionSecret = randomBytes(32);
+  }
+  return globalForSecret.__smartCommerceDevOnlySessionSecret;
+}
+
+export function isSessionSecretReady(): boolean {
+  try {
+    getServerSigningSecret();
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * 生成按账号绑定的 scrypt 哈希凭据字符串：
+ * 格式：scrypt$<saltHex(>=16 hex)>$<derivedKeyHex(128 hex / 64 bytes)>
+ */
+export function hashPasswordScrypt(password: string, saltHex?: string): string {
+  const salt = saltHex || randomBytes(16).toString("hex");
+  const derived = scryptSync(password, salt, 64).toString("hex");
+  return `scrypt$${salt}$${derived}`;
+}
+
+function parseScryptHash(encoded: string): { salt: string; hashBuf: Buffer } | null {
+  if (typeof encoded !== "string") return null;
+  const parts = encoded.trim().split("$");
+  if (parts.length !== 3 || parts[0] !== "scrypt") return null;
+  const [, salt, hashHex] = parts;
+  if (!/^[a-fA-F0-9]{16,128}$/.test(salt)) return null;
+  if (!/^[a-fA-F0-9]{128}$/.test(hashHex)) return null;
+  return { salt, hashBuf: Buffer.from(hashHex, "hex") };
+}
+
+/**
+ * 解析按用户名绑定的服务端凭据配置（ERP_AUTH_CREDENTIALS_JSON）：
+ * - 仅接受 JSON 对象：{ "<username>": "scrypt$<saltHex>$<hashHex>" }
+ * - 拒绝明文密码与共享口令，无任何默认或硬编码凭据
+ */
+export function loadPerAccountCredentials(): {
+  configured: boolean;
+  validEntries: Map<string, { salt: string; hashBuf: Buffer }>;
+  error?: string;
+} {
+  const raw = (process.env.ERP_AUTH_CREDENTIALS_JSON || "").trim();
+  const validEntries = new Map<string, { salt: string; hashBuf: Buffer }>();
+  if (!raw) {
+    return { configured: false, validEntries };
+  }
+
+  try {
+    const parsed = JSON.parse(raw);
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+      return {
+        configured: false,
+        validEntries,
+        error: "ERP_AUTH_CREDENTIALS_JSON 格式错误，必须为按用户名映射的 JSON 对象",
+      };
+    }
+
+    for (const [username, encoded] of Object.entries(parsed as Record<string, unknown>)) {
+      const cleanUser = username.trim();
+      if (!cleanUser || typeof encoded !== "string") continue;
+      const parsedHash = parseScryptHash(encoded);
+      if (parsedHash) {
+        validEntries.set(cleanUser, parsedHash);
+      }
+    }
+
+    if (validEntries.size === 0) {
+      return {
+        configured: false,
+        validEntries,
+        error: "ERP_AUTH_CREDENTIALS_JSON 中未包含合法的 scrypt$<salt>$<hash> 账号凭据",
+      };
+    }
+
+    return { configured: true, validEntries };
+  } catch {
+    return {
+      configured: false,
+      validEntries,
+      error: "ERP_AUTH_CREDENTIALS_JSON 解析失败，请检查 JSON 语法",
+    };
+  }
+}
+
+/**
+ * 演示登录门禁（严格 fail-closed）：
+ * - 生产环境（NODE_ENV === "production"，含 next start）永远禁止无凭据演示登录
+ * - 非生产环境仅在未配置按账号凭据且显式设置 ALLOW_DEMO_LOGIN="true" 时才允许
+ */
+export function isDemoLoginEnabled(): boolean {
+  if (isProductionRuntime()) return false;
+  const creds = loadPerAccountCredentials();
+  if (creds.configured) return false;
+  return process.env.ALLOW_DEMO_LOGIN === "true";
+}
+
+export interface AuthRuntimeStatus {
+  isProduction: boolean;
+  sessionSecretReady: boolean;
+  credentialsConfigured: boolean;
+  demoLoginEnabled: boolean;
+  authReady: boolean;
+  authMode: "per-account-scrypt" | "dev-demo-explicit" | "unconfigured-fail-closed";
+  configError?: string;
+}
+
+export function getAuthRuntimeStatus(): AuthRuntimeStatus {
+  const isProd = isProductionRuntime();
+  const secretReady = isSessionSecretReady();
+  const creds = loadPerAccountCredentials();
+  const demoEnabled = !isProd && !creds.configured && process.env.ALLOW_DEMO_LOGIN === "true";
+
+  if (!secretReady) {
+    return {
+      isProduction: isProd,
+      sessionSecretReady: false,
+      credentialsConfigured: creds.configured,
+      demoLoginEnabled: false,
+      authReady: false,
+      authMode: "unconfigured-fail-closed",
+      configError: `生产环境未配置合法的 SESSION_SECRET（至少 ${MIN_PRODUCTION_SESSION_SECRET_LEN} 位），认证服务已安全拒绝`,
+    };
+  }
+
+  if (creds.configured) {
+    return {
+      isProduction: isProd,
+      sessionSecretReady: true,
+      credentialsConfigured: true,
+      demoLoginEnabled: false,
+      authReady: true,
+      authMode: "per-account-scrypt",
+    };
+  }
+
+  if (demoEnabled) {
+    return {
+      isProduction: false,
+      sessionSecretReady: true,
+      credentialsConfigured: false,
+      demoLoginEnabled: true,
+      authReady: true,
+      authMode: "dev-demo-explicit",
+    };
+  }
+
+  return {
+    isProduction: isProd,
+    sessionSecretReady: true,
+    credentialsConfigured: false,
+    demoLoginEnabled: false,
+    authReady: false,
+    authMode: "unconfigured-fail-closed",
+    configError:
+      creds.error ||
+      (isProd
+        ? "生产环境未配置按账号绑定的服务端凭据（ERP_AUTH_CREDENTIALS_JSON），已按安全失败策略拒绝无凭据登录"
+        : "未配置按账号绑定的服务端凭据（ERP_AUTH_CREDENTIALS_JSON），且开发演示模式默认关闭"),
+  };
+}
+
+const DUMMY_SCRYPT_SALT = "00112233445566778899aabbccddeeff";
+const DUMMY_SCRYPT_HASH = Buffer.alloc(64, 0);
+
+/**
+ * 校验单账号独立凭据（抗时序攻击、防跨账号冒充）：
+ * - 仅匹配该 username 绑定的独立 scrypt 哈希，不允许共享口令切换任意角色
+ */
+export function verifyPerAccountPassword(username: string, password: string): boolean {
+  const creds = loadPerAccountCredentials();
+  if (!creds.configured) return false;
+  const entry = creds.validEntries.get(username);
+  if (!entry) {
+    // 恒定时间假校验，避免通过耗时枚举存在哪些凭据账号
+    const dummy = scryptSync(password || "", DUMMY_SCRYPT_SALT, 64);
+    timingSafeEqual(dummy, DUMMY_SCRYPT_HASH);
+    return false;
+  }
+  const derived = scryptSync(password, entry.salt, 64);
+  if (derived.length !== entry.hashBuf.length) return false;
+  return timingSafeEqual(derived, entry.hashBuf);
 }
 
 export function signPayloadToken(payloadObj: Record<string, unknown>, purpose: string): string {
@@ -83,7 +289,7 @@ export function attachSessionCookie(res: NextResponse, token: string, req: NextR
     sameSite: "lax",
     path: "/",
     maxAge: SESSION_TTL_SECONDS,
-    secure: process.env.NODE_ENV === "production" && !isLocal,
+    secure: isProductionRuntime() && !isLocal,
   });
 }
 
@@ -125,7 +331,8 @@ export function hasAnyRequiredPermission(
 }
 
 /**
- * 服务端严格身份与 RBAC 权限校验：
+ * 服务端严格身份与 RBAC 权限校验（Fail-Closed）：
+ * - 生产环境 SESSION_SECRET 缺失或长度不足 -> 503 AUTH_NOT_CONFIGURED
  * - 仅信任服务端 HMAC 签名 HttpOnly Cookie（绝不信任客户端自定义 Header 或前端传参角色）
  * - 每次请求实时回查 Prisma User 与 Role 表，停用或权限变更立即生效
  * - 未登录/签名无效/会话过期 -> 401
@@ -138,6 +345,19 @@ export async function requireAuthAndPermission(
   | { ok: true; auth: AuthenticatedContext }
   | { ok: false; response: NextResponse }
 > {
+  if (!isSessionSecretReady()) {
+    return {
+      ok: false,
+      response: NextResponse.json(
+        {
+          error: `生产环境未配置合法的 SESSION_SECRET（至少 ${MIN_PRODUCTION_SESSION_SECRET_LEN} 位），服务已按安全失败策略拒绝访问`,
+          code: "AUTH_NOT_CONFIGURED",
+        },
+        { status: 503 }
+      ),
+    };
+  }
+
   const rawToken = req.cookies.get(SESSION_COOKIE_NAME)?.value || "";
   if (!rawToken) {
     return {
@@ -149,7 +369,22 @@ export async function requireAuthAndPermission(
     };
   }
 
-  const payload = verifyPayloadToken<SessionPayload>(rawToken, "session");
+  let payload: SessionPayload | null = null;
+  try {
+    payload = verifyPayloadToken<SessionPayload>(rawToken, "session");
+  } catch (err) {
+    if (err instanceof AuthConfigError) {
+      return {
+        ok: false,
+        response: NextResponse.json(
+          { error: err.message, code: err.code },
+          { status: 503 }
+        ),
+      };
+    }
+    payload = null;
+  }
+
   const now = Math.floor(Date.now() / 1000);
   if (!payload || !payload.uid || typeof payload.exp !== "number" || payload.exp <= now) {
     return {
@@ -225,17 +460,4 @@ export async function requireAuthAndPermission(
       permissions,
     },
   };
-}
-
-export function verifyOptionalEnvPasscode(inputPasscode: string): {
-  required: boolean;
-  valid: boolean;
-} {
-  const configured = (process.env.ERP_LOGIN_PASSCODE || "").trim();
-  if (!configured) {
-    return { required: false, valid: true };
-  }
-  const a = createHash("sha256").update(configured, "utf8").digest();
-  const b = createHash("sha256").update(inputPasscode || "", "utf8").digest();
-  return { required: true, valid: timingSafeEqual(a, b) };
 }

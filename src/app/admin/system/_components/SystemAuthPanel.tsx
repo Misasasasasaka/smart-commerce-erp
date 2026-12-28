@@ -23,11 +23,11 @@ export function SystemAuthPanel({
   status,
   errorMessage,
   currentUser,
-  passcodeRequired = false,
+  passcodeRequired = true,
   onAuthChanged,
 }: SystemAuthPanelProps) {
-  const [username, setUsername] = useState("suixinxi");
-  const [passcode, setPasscode] = useState("");
+  const [username, setUsername] = useState("");
+  const [password, setPassword] = useState("");
   const [loading, setLoading] = useState(false);
   const [submitError, setSubmitError] = useState("");
 
@@ -42,7 +42,7 @@ export function SystemAuthPanel({
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
           username: username.trim(),
-          passcode: passcode || undefined,
+          password: password || undefined,
         }),
       });
       const data = await res.json();
@@ -50,7 +50,7 @@ export function SystemAuthPanel({
         setSubmitError(data.error || "登录认证失败");
         return;
       }
-      setPasscode("");
+      setPassword("");
       onAuthChanged();
     } catch {
       setSubmitError("网络异常，无法完成登录认证");
@@ -121,7 +121,7 @@ export function SystemAuthPanel({
           </h3>
           <p className="text-xs leading-relaxed" style={{ color: "var(--el-text-color-secondary)" }}>
             {errorMessage ||
-              "系统管理与 AI 确认式业务写入接口已启用服务端签名 HttpOnly Cookie + RBAC 权限校验。请先登录具备相应权限的账号。"}
+              "系统管理、内部 AI 经营助手与采购写入接口已启用服务端按账号独立凭据校验与 RBAC 权限门禁。请使用具备相应权限的账号登录。"}
           </p>
         </div>
       </div>
@@ -157,13 +157,14 @@ export function SystemAuthPanel({
 
         <div>
           <label className="block text-xs mb-1" style={{ color: "var(--el-text-color-secondary)" }}>
-            登录用户名（由服务端核验数据库账号与角色权限）
+            登录用户名
           </label>
           <input
             required
+            autoComplete="username"
             value={username}
             onChange={(e) => setUsername(e.target.value)}
-            placeholder="例如：suixinxi（ADMIN）"
+            placeholder="请输入后端已配置凭据的账号名"
             className="w-full px-3 py-2 border rounded-lg text-sm focus:outline-none focus:border-[#409eff]"
             style={{
               backgroundColor: "var(--el-fill-color-light)",
@@ -176,14 +177,15 @@ export function SystemAuthPanel({
         {passcodeRequired && (
           <div>
             <label className="block text-xs mb-1" style={{ color: "var(--el-text-color-secondary)" }}>
-              服务端访问口令（ERP_LOGIN_PASSCODE）
+              账号独立密码（服务端按账号 scrypt 哈希校验）
             </label>
             <input
               type="password"
               required
-              value={passcode}
-              onChange={(e) => setPasscode(e.target.value)}
-              placeholder="请输入服务端配置的访问口令"
+              autoComplete="current-password"
+              value={password}
+              onChange={(e) => setPassword(e.target.value)}
+              placeholder="请输入该账号的独立密码"
               className="w-full px-3 py-2 border rounded-lg text-sm focus:outline-none focus:border-[#409eff]"
               style={{
                 backgroundColor: "var(--el-fill-color-light)",
@@ -202,12 +204,12 @@ export function SystemAuthPanel({
           {loading ? (
             <>
               <Loader2 className="w-4 h-4 animate-spin" />
-              正在验证并签发会话...
+              正在验证账号凭据...
             </>
           ) : (
             <>
               <LogIn className="w-4 h-4" />
-              建立服务端签名会话
+              验证凭据并登录
             </>
           )}
         </button>

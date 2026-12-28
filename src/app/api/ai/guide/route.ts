@@ -4,12 +4,34 @@ import { formatCurrency } from "@/lib/format";
 
 export const dynamic = "force-dynamic";
 
+const PUBLIC_PRODUCT_SELECT = {
+  id: true,
+  skuCode: true,
+  name: true,
+  category: true,
+  brand: true,
+  spec: true,
+  price: true,
+  originalPrice: true,
+  stock: true,
+  totalSales: true,
+  imageEmoji: true,
+  description: true,
+} as const;
+
+/**
+ * C 端公开商品导购接口：
+ * - 严格仅查询 status = "ON_SALE" 且 stock > 0 的公开在售商品
+ * - 显式使用 PUBLIC_PRODUCT_SELECT，绝不查询或返回成本价、安全库存、仓库、采购或财务等内部字段
+ */
 export async function POST(req: NextRequest) {
   try {
     const body = await req.json();
-    const query: string = typeof body?.query === "string" ? body.query.trim() : "";
+    const query: string =
+      typeof body?.query === "string" ? body.query.trim().slice(0, 200) : "";
     const maxBudget = body?.budget !== undefined ? Number(body.budget) : undefined;
-    const category: string = typeof body?.category === "string" ? body.category.trim() : "";
+    const category: string =
+      typeof body?.category === "string" ? body.category.trim().slice(0, 50) : "";
 
     const products = await prisma.product.findMany({
       where: {
@@ -20,6 +42,7 @@ export async function POST(req: NextRequest) {
           ? { price: { lte: maxBudget as number } }
           : {}),
       },
+      select: PUBLIC_PRODUCT_SELECT,
       orderBy: { totalSales: "desc" },
     });
 
@@ -31,7 +54,10 @@ export async function POST(req: NextRequest) {
     const scored = products
       .map((p) => {
         const haystack = `${p.name} ${p.category} ${p.brand} ${p.spec} ${p.description}`.toLowerCase();
-        const matchScore = keywords.reduce((acc: number, kw: string) => (haystack.includes(kw) ? acc + 2 : acc), 0);
+        const matchScore = keywords.reduce(
+          (acc: number, kw: string) => (haystack.includes(kw) ? acc + 2 : acc),
+          0
+        );
         return { product: p, score: matchScore };
       })
       .sort((a, b) => b.score - a.score || b.product.totalSales - a.product.totalSales)

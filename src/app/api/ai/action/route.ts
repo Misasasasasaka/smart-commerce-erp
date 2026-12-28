@@ -3,7 +3,11 @@ import { NextRequest, NextResponse } from "next/server";
 import { prisma } from "@/lib/prisma";
 import { formatCurrency } from "@/lib/format";
 import { SignedPurchaseDraftPayload } from "@/lib/ai-tools";
-import { requireAuthAndPermission, verifyPayloadToken } from "@/app/api/system/_lib/auth";
+import {
+  AuthConfigError,
+  requireAuthAndPermission,
+  verifyPayloadToken,
+} from "@/app/api/system/_lib/auth";
 
 export const dynamic = "force-dynamic";
 
@@ -68,7 +72,7 @@ function isStrictPositiveInteger(value: unknown, min: number, max: number): valu
 }
 
 export async function POST(req: NextRequest) {
-  // 1. 服务端严格身份与 RBAC 权限门禁（未登录 401，无权 403）
+  // 1. 服务端严格身份与 RBAC 权限门禁（未登录 401，无权 403，生产未配密钥 503）
   const authCheck = await requireAuthAndPermission(req, ["ai:action", "procurement:order"]);
   if (!authCheck.ok) {
     return authCheck.response;
@@ -94,12 +98,26 @@ export async function POST(req: NextRequest) {
       return NextResponse.json({ error: "缺少合法的操作幂等标识 actionId" }, { status: 400 });
     }
 
-    // 2. 强制校验服务端签发草稿令牌与有效期，禁止客户端伪造任意草稿/金额
+    // 2. 强制校验服务端签发草稿令牌、发起用户归属与有效期，禁止伪造草稿或跨账号重放
     const signedDraft = verifyPayloadToken<SignedPurchaseDraftPayload>(draftToken, "ai-po-draft");
     if (!signedDraft || signedDraft.type !== "CREATE_PURCHASE_ORDERS" || signedDraft.actionId !== actionId) {
       return NextResponse.json(
         { error: "草稿签名无效或与操作标识不匹配，请通过 AI 助手重新生成采购补货草稿" },
         { status: 400 }
+      );
+    }
+
+    if (
+      typeof signedDraft.issuedByUserId !== "string" ||
+      !signedDraft.issuedByUserId ||
+      signedDraft.issuedByUserId !== authCheck.auth.user.id
+    ) {
+      return NextResponse.json(
+        {
+          error: "草稿归属校验失败：该采购草稿由其他账号发起，禁止跨账号确认或重放",
+          code: "DRAFT_OWNER_MISMATCH",
+        },
+        { status: 403 }
       );
     }
 
@@ -326,7 +344,10 @@ export async function POST(req: NextRequest) {
       },
       { status: 201 }
     );
-  } catch {
+  } catch (err) {
+    if (err instanceof AuthConfigError) {
+      return NextResponse.json({ error: err.message, code: err.code }, { status: 503 });
+    }
     return NextResponse.json({ error: "确认创建采购单失败，请检查参数后重试" }, { status: 500 });
   } finally {
     if (acquiredLock && acquiredActionId) {
