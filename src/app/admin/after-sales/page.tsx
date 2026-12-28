@@ -62,6 +62,7 @@ export default function AdminAfterSalesPage() {
   const [q, setQ] = useState("");
 
   const [loading, setLoading] = useState(true);
+  const [loadError, setLoadError] = useState<string | null>(null);
   const [submitting, setSubmitting] = useState(false);
   const [feedback, setFeedback] = useState<{ type: "success" | "error"; text: string } | null>(null);
 
@@ -89,6 +90,7 @@ export default function AdminAfterSalesPage() {
 
   const load = useCallback(async () => {
     setLoading(true);
+    setLoadError(null);
     try {
       const params = new URLSearchParams();
       if (status !== "ALL") params.set("status", status);
@@ -97,13 +99,16 @@ export default function AdminAfterSalesPage() {
       const res = await fetch(`/api/after-sales${params.toString() ? `?${params.toString()}` : ""}`);
       const data = await res.json();
       if (!res.ok) {
-        showToast("error", data.error || "加载售后列表失败");
+        const msg = data.error || "加载售后列表失败";
+        setLoadError(msg);
+        showToast("error", msg);
         return;
       }
       setItems(data.items || []);
       setSummary(data.summary || { totalCount: 0, totalAmount: 0, refundedAmount: 0 });
       setCounts(data.counts || {});
     } catch {
+      setLoadError("网络异常，无法加载售后数据");
       showToast("error", "网络异常，无法加载售后数据");
     } finally {
       setLoading(false);
@@ -360,6 +365,19 @@ export default function AdminAfterSalesPage() {
                     正在加载售后数据...
                   </td>
                 </tr>
+              ) : loadError && items.length === 0 ? (
+                <tr>
+                  <td colSpan={8} className="p-8 text-center space-y-2">
+                    <div className="text-rose-600 [html.dark_&]:text-rose-400">{loadError}</div>
+                    <button
+                      type="button"
+                      onClick={load}
+                      className="px-3 py-1 rounded-lg border border-[var(--el-border-color-light)] text-xs text-[var(--el-text-color-regular)] hover:border-[#409eff] hover:text-[#409eff]"
+                    >
+                      重新加载
+                    </button>
+                  </td>
+                </tr>
               ) : items.length === 0 ? (
                 <tr>
                   <td colSpan={8} className="p-8 text-center text-[var(--el-text-color-secondary)]">
@@ -497,8 +515,8 @@ export default function AdminAfterSalesPage() {
               </div>
 
               <div className="p-3.5 rounded-xl border border-[var(--el-border-color-light)] space-y-2">
-                <div className="flex items-center justify-between">
-                  <span className="font-semibold">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <span className="font-semibold break-words">
                     {activeItem.productName}（{activeItem.spec}）× {activeItem.quantity}
                   </span>
                   <span className="px-2 py-0.5 rounded bg-[var(--el-color-primary-light-9)] text-[#409eff]">

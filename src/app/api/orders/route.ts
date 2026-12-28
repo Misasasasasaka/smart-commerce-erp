@@ -34,6 +34,14 @@ function isValidStatus(s: unknown): s is OrderStatus {
   return typeof s === "string" && (VALID_ORDER_STATUSES as readonly string[]).includes(s);
 }
 
+function toCents(amount: number): number {
+  return Math.round(Number(amount || 0) * 100);
+}
+
+function fromCents(cents: number): number {
+  return Number((cents / 100).toFixed(2));
+}
+
 function makeLedgerNo(prefix: string, seq = 0): string {
   const datePart = new Date().toISOString().slice(0, 10).replace(/-/g, "");
   const rand = Math.floor(10000 + Math.random() * 89999);
@@ -207,11 +215,11 @@ export async function POST(req: NextRequest) {
     }
 
     const orderNo = `XL-${new Date().toISOString().slice(0, 10).replace(/-/g, "")}-${Math.floor(10000 + Math.random() * 89999)}`;
-    const totalAmount = Number(
-      mergedLines
-        .reduce((sum, l) => sum + (prodMap.get(l.productId)?.price || 0) * l.quantity, 0)
-        .toFixed(2)
+    const totalAmountCents = mergedLines.reduce(
+      (sum, l) => sum + toCents(prodMap.get(l.productId)?.price || 0) * l.quantity,
+      0
     );
+    const totalAmount = fromCents(totalAmountCents);
 
     const order = await prisma.$transaction(async (tx) => {
       const ledgerPayloads: Array<{
@@ -372,11 +380,12 @@ export async function PATCH(req: NextRequest) {
       for (const order of orders) {
         const current = order.status as OrderStatus;
 
-        // 计算已完成的累计退款额（用于防全额退款后再次发货）
-        const completedRefundAmt = order.afterSales
+        // 统一使用整数分计算已完成累计退款额（杜绝 9.99/10.00 元精度误判）
+        const orderTotalCents = toCents(order.totalAmount);
+        const completedRefundCents = order.afterSales
           .filter((a) => a.status === "COMPLETED")
-          .reduce((s, a) => s + a.refundAmount, 0);
-        const isFullyRefunded = completedRefundAmt >= Number((order.totalAmount - 0.01).toFixed(2));
+          .reduce((sum, a) => sum + toCents(a.refundAmount), 0);
+        const isFullyRefunded = completedRefundCents >= orderTotalCents;
 
         // 场景 A：已完成订单且无运单号，仅允许补录物流单号（不改状态、不重复扣库存）
         const wantsTrackingBackfill =

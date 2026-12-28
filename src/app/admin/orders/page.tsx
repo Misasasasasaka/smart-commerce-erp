@@ -154,6 +154,7 @@ export default function AdminOrdersPage() {
   const [q, setQ] = useState("");
 
   const [loading, setLoading] = useState(true);
+  const [loadError, setLoadError] = useState<string | null>(null);
   const [submitting, setSubmitting] = useState(false);
   const [selectedIds, setSelectedIds] = useState<string[]>([]);
   const [feedback, setFeedback] = useState<{ type: "success" | "error"; text: string } | null>(null);
@@ -195,12 +196,15 @@ export default function AdminOrdersPage() {
 
   const load = useCallback(async () => {
     setLoading(true);
+    setLoadError(null);
     try {
       const qs = buildQueryString();
       const res = await fetch(`/api/orders${qs ? `?${qs}` : ""}`);
       const data = await res.json();
       if (!res.ok) {
-        showToast("error", data.error || "加载订单失败");
+        const msg = data.error || "加载订单失败";
+        setLoadError(msg);
+        showToast("error", msg);
         return;
       }
       setOrders(data.orders || []);
@@ -213,6 +217,7 @@ export default function AdminOrdersPage() {
       setPaymentMethods(data.filters?.paymentMethods || []);
       setSelectedIds([]);
     } catch {
+      setLoadError("网络异常，无法加载订单数据");
       showToast("error", "网络异常，无法加载订单数据");
     } finally {
       setLoading(false);
@@ -280,7 +285,7 @@ export default function AdminOrdersPage() {
       const label = ORDER_STATUS_LABEL[next]?.label || next;
       showToast("success", `订单状态已更新为「${label}」`);
       await load();
-      if (detailOpen && detail?.order.id === id) {
+      if (detailOpen && activeOrderIdRef.current === id) {
         await openDetail(id);
       }
     } catch {
@@ -605,6 +610,19 @@ export default function AdminOrdersPage() {
                       正在加载订单数据...
                     </td>
                   </tr>
+                ) : loadError && orders.length === 0 ? (
+                  <tr>
+                    <td colSpan={8} className="p-8 text-center space-y-2">
+                      <div className="text-rose-600 [html.dark_&]:text-rose-400">{loadError}</div>
+                      <button
+                        type="button"
+                        onClick={load}
+                        className="px-3 py-1 rounded-lg border border-[var(--el-border-color-light)] text-xs text-[var(--el-text-color-regular)] hover:border-[#409eff] hover:text-[#409eff]"
+                      >
+                        重新加载
+                      </button>
+                    </td>
+                  </tr>
                 ) : orders.length === 0 ? (
                   <tr>
                     <td colSpan={8} className="p-8 text-center text-[var(--el-text-color-secondary)]">
@@ -908,8 +926,8 @@ export default function AdminOrdersPage() {
                       <Package className="w-3.5 h-3.5 text-[#409eff]" />
                       商品明细（{detail.order.items.length} 项）
                     </div>
-                    <div className="rounded-xl border border-[var(--el-border-color-light)] overflow-hidden">
-                      <table className="w-full text-left">
+                    <div className="rounded-xl border border-[var(--el-border-color-light)] overflow-x-auto">
+                      <table className="w-full min-w-[440px] text-left">
                         <thead className="bg-[var(--el-fill-color-light)] text-[var(--el-text-color-secondary)]">
                           <tr>
                             <th className="p-2.5">商品</th>

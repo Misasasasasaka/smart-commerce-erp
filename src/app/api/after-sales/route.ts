@@ -9,6 +9,14 @@ const AFTER_SALE_STATUS_ZH: Record<string, string> = {
 
 const UNSHIPPED_STATUSES = ["PENDING_AUDIT", "PENDING_CONFIRM", "PENDING_SHIP"];
 
+function toCents(amount: number): number {
+  return Math.round(Number(amount || 0) * 100);
+}
+
+function fromCents(cents: number): number {
+  return Number((cents / 100).toFixed(2));
+}
+
 function makeRestockLedgerNo(prefix: string, seq = 0): string {
   const datePart = new Date().toISOString().slice(0, 10).replace(/-/g, "");
   const rand = Math.floor(10000 + Math.random() * 89999);
@@ -132,18 +140,17 @@ export async function POST(req: NextRequest) {
       const activeAfterSales = order.afterSales.filter(
         (a) => a.status === "PENDING" || a.status === "COMPLETED"
       );
-      const activeTotalAmount = Number(
-        activeAfterSales.reduce((s, a) => s + a.refundAmount, 0).toFixed(2)
+      const orderTotalCents = toCents(order.totalAmount);
+      const activeTotalCents = activeAfterSales.reduce(
+        (sum, a) => sum + toCents(a.refundAmount),
+        0
       );
-      const remainingRefundable = Math.max(
-        0,
-        Number((order.totalAmount - activeTotalAmount).toFixed(2))
-      );
+      const remainingRefundableCents = Math.max(0, orderTotalCents - activeTotalCents);
 
       let productName: string;
       let spec: string;
       let refundQty: number;
-      let refundAmount: number;
+      let refundAmountCents: number;
 
       if (itemId) {
         const targetItem = order.items.find((it) => it.id === itemId);
@@ -165,16 +172,16 @@ export async function POST(req: NextRequest) {
           );
         }
 
-        // 若订单已有整单售后则禁止重复申请
-        if (activeTotalAmount >= Number((order.totalAmount - 0.01).toFixed(2))) {
+        // 统一整数分校验：若订单已全额申请/完成售后则禁止重复申请
+        if (remainingRefundableCents <= 0) {
           throw new Error("CONFLICT:该订单已全额申请或完成售后退款，请勿重复提交");
         }
 
         productName = targetItem.productName;
         spec = targetItem.spec;
         refundQty = reqQty;
-        const itemSubtotal = Number((targetItem.unitPrice * reqQty).toFixed(2));
-        refundAmount = Math.min(remainingRefundable, itemSubtotal);
+        const itemSubtotalCents = toCents(targetItem.unitPrice) * reqQty;
+        refundAmountCents = Math.min(remainingRefundableCents, itemSubtotalCents);
       } else {
         // 整单申请：若已有任何进行中或已完成售后，防重复提交
         const existingActive = activeAfterSales[0];
@@ -195,12 +202,13 @@ export async function POST(req: NextRequest) {
             ? `整单共 ${order.items.length} 项`
             : firstItem?.spec || "默认规格";
         refundQty = totalQty;
-        refundAmount = order.totalAmount;
+        refundAmountCents = orderTotalCents;
       }
 
-      if (refundAmount <= 0) {
+      if (refundAmountCents <= 0) {
         throw new Error("BAD_REQUEST:可退金额不足，无法提交售后申请");
       }
+      const refundAmount = fromCents(refundAmountCents);
 
       const refundNo = `RF-${new Date().toISOString().slice(0, 10).replace(/-/g, "")}-${Math.floor(1000 + Math.random() * 8999)}`;
 
@@ -291,15 +299,16 @@ export async function PATCH(req: NextRequest) {
         );
       }
 
+      const orderTotalCents = toCents(current.order.totalAmount);
       const otherCompleted = current.order.afterSales.filter(
         (a) => a.id !== current.id && a.status === "COMPLETED"
       );
-      const otherCompletedAmt = Number(
-        otherCompleted.reduce((s, a) => s + a.refundAmount, 0).toFixed(2)
+      const otherCompletedCents = otherCompleted.reduce(
+        (sum, a) => sum + toCents(a.refundAmount),
+        0
       );
-      const totalCompletedAfterThis = Number(
-        (otherCompletedAmt + current.refundAmount).toFixed(2)
-      );
+      const currentRefundCents = toCents(current.refundAmount);
+      const totalCompletedAfterThisCents = otherCompletedCents + currentRefundCents;
 
       if (status === "COMPLETED") {
         if (current.order.status === "CLOSED") {
@@ -308,13 +317,13 @@ export async function PATCH(req: NextRequest) {
           );
         }
 
-        if (otherCompletedAmt >= Number((current.order.totalAmount - 0.01).toFixed(2))) {
+        if (otherCompletedCents >= orderTotalCents) {
           throw new Error(
             `CONFLICT:订单 ${current.order.orderNo} 已完成全额退款，禁止重复退款`
           );
         }
 
-        if (totalCompletedAfterThis > Number((current.order.totalAmount + 0.01).toFixed(2))) {
+        if (totalCompletedAfterThisCents > orderTotalCents) {
           throw new Error(
             `CONFLICT:本次退款后订单 ${current.order.orderNo} 累计退款额将超过实付总额，禁止超额退款`
           );
@@ -343,8 +352,7 @@ export async function PATCH(req: NextRequest) {
       if (status === "COMPLETED") {
         const isUnshippedOrder =
           UNSHIPPED_STATUSES.includes(current.order.status) && !current.order.trackingNo;
-        const isFullOrderRefund =
-          totalCompletedAfterThis >= Number((current.order.totalAmount - 0.01).toFixed(2));
+        const isFullOrderRefund = totalCompletedAfterThisCents >= orderTotalCents;
 
         // 回补策略：
         // 1. RETURN_REFUND（退货退款）：实物退回，需要回补库存（INBOUND）
@@ -387,8 +395,7 @@ export async function PATCH(req: NextRequest) {
             const isMultiItemFullRefund =
               current.order.items.length > 1 &&
               isFullOrderRefund &&
-              (nameMatches.length === 0 ||
-                current.refundAmount >= Number((current.order.totalAmount - 0.01).toFixed(2)));
+              (nameMatches.length === 0 || currentRefundCents >= orderTotalCents);
 
             // 防错品回补：在共享 schema 尚未落盘 orderItemId/productId 前，若订单内存在同名同规格的不同 SKU，拒绝按名称猜测自动回补，交人工核对
             if (!isMultiItemFullRefund && distinctProductIds.size > 1) {
