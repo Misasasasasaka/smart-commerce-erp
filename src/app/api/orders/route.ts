@@ -54,8 +54,11 @@ interface RemainingShipItem {
 }
 
 /**
- * 按稳定 orderItemId 计算订单各商品明细的未退款剩余件数。
- * 若存在缺失 orderItemId/productId 且无法唯一归属的历史已完成售后记录，按 fail-closed 抛出 CONFLICT。
+ * 按原生稳定绑定（orderItemId / productId / skuCode）计算订单各商品明细的未退款剩余件数，与仓储发货严格一致：
+ * - 优先精确匹配 orderItemId（若同时提供 productId/skuCode 则必须一致）；
+ * - 其次仅当提供了稳定 productId 或 skuCode 且唯一命中 1 条 OrderItem 时归属；
+ * - 绝不凭商品名/规格或单行订单猜测缺失原生绑定的历史售后记录；
+ * - 绝不将超量退款（rawRefunded > orderedQuantity）clamp 成合法值，一律 fail-closed 抛出 CONFLICT。
  */
 function resolveRemainingShippableItems(order: {
   orderNo: string;
@@ -66,6 +69,7 @@ function resolveRemainingShippableItems(order: {
     productName: string;
     spec: string;
     quantity: number;
+    product?: { id: string; skuCode: string; name: string; warehouse: string } | null;
   }>;
   afterSales: Array<{
     id: string;
@@ -73,6 +77,7 @@ function resolveRemainingShippableItems(order: {
     status: string;
     orderItemId?: string | null;
     productId?: string | null;
+    skuCode?: string | null;
     productName: string;
     spec: string;
     quantity: number;
@@ -83,60 +88,58 @@ function resolveRemainingShippableItems(order: {
   const refundedByItemId = new Map<string, number>();
 
   for (const a of completed) {
-    if (a.orderItemId) {
-      const target = order.items.find((it) => it.id === a.orderItemId);
-      if (!target) {
-        throw new Error(
-          `CONFLICT:订单 ${order.orderNo} 售后单 ${a.refundNo} 绑定的 orderItemId 不存在于订单明细中，无法确认剩余可发货/可回补商品，请人工核对`
-        );
-      }
-      refundedByItemId.set(target.id, (refundedByItemId.get(target.id) || 0) + a.quantity);
-      continue;
-    }
-
-    if (a.productId) {
-      const matched = order.items.filter((it) => it.productId === a.productId);
-      if (matched.length !== 1) {
-        throw new Error(
-          `CONFLICT:订单 ${order.orderNo} 历史售后单 ${a.refundNo} 缺少 orderItemId 且无法唯一匹配商品明细，已按 fail-closed 拦截，请人工核对`
-        );
-      }
-      refundedByItemId.set(matched[0].id, (refundedByItemId.get(matched[0].id) || 0) + a.quantity);
-      continue;
-    }
-
-    if (order.items.length === 1) {
-      const only = order.items[0];
-      refundedByItemId.set(only.id, (refundedByItemId.get(only.id) || 0) + a.quantity);
-      continue;
-    }
-
-    const exactMatches = order.items.filter(
-      (it) => it.productName === a.productName && it.spec === a.spec
-    );
-    if (exactMatches.length === 1) {
-      refundedByItemId.set(
-        exactMatches[0].id,
-        (refundedByItemId.get(exactMatches[0].id) || 0) + a.quantity
+    if (!Number.isInteger(a.quantity) || a.quantity <= 0) {
+      throw new Error(
+        `CONFLICT:订单 ${order.orderNo} 售后单 ${a.refundNo} 退款数量非法（${a.quantity}），已按 fail-closed 拦截，请人工核对`
       );
-      continue;
     }
 
-    throw new Error(
-      `CONFLICT:订单 ${order.orderNo} 存在无法唯一归属明细的历史售后单 ${a.refundNo}（缺少 orderItemId），已按 fail-closed 拦截，请人工核对`
-    );
+    let matchedItem: (typeof order.items)[number] | null = null;
+
+    if (a.orderItemId) {
+      const byId = order.items.find((it) => it.id === a.orderItemId) || null;
+      if (byId) {
+        const productOk = !a.productId || byId.productId === a.productId;
+        const skuOk = !a.skuCode || byId.product?.skuCode === a.skuCode;
+        if (productOk && skuOk) {
+          matchedItem = byId;
+        }
+      }
+    } else if (a.productId || a.skuCode) {
+      const matches = order.items.filter((it) => {
+        const productOk = !a.productId || it.productId === a.productId;
+        const skuOk = !a.skuCode || it.product?.skuCode === a.skuCode;
+        return productOk && skuOk;
+      });
+      if (matches.length === 1) {
+        matchedItem = matches[0];
+      }
+    }
+
+    if (!matchedItem) {
+      throw new Error(
+        `CONFLICT:订单 ${order.orderNo} 售后单 ${a.refundNo} 缺少有效稳定明细绑定（orderItemId/productId/skuCode）或存在多行歧义，已按 fail-closed 拦截，请人工核对`
+      );
+    }
+
+    refundedByItemId.set(matchedItem.id, (refundedByItemId.get(matchedItem.id) || 0) + a.quantity);
   }
 
   return order.items.map((it) => {
-    const refundedQty = Math.min(it.quantity, refundedByItemId.get(it.id) || 0);
+    const rawRefunded = refundedByItemId.get(it.id) || 0;
+    if (rawRefunded > it.quantity) {
+      throw new Error(
+        `CONFLICT:订单 ${order.orderNo} 明细 ${it.id} 累计已完成退款数量（${rawRefunded}）超过下单数量（${it.quantity}），已按 fail-closed 拦截，请人工核对`
+      );
+    }
     return {
       orderItemId: it.id,
       productId: it.productId,
       productName: it.productName,
       spec: it.spec,
       orderedQuantity: it.quantity,
-      refundedQuantity: refundedQty,
-      remainingQuantity: Math.max(0, it.quantity - refundedQty),
+      refundedQuantity: rawRefunded,
+      remainingQuantity: it.quantity - rawRefunded,
     };
   });
 }
@@ -477,7 +480,14 @@ export async function PATCH(req: NextRequest) {
     const result = await prisma.$transaction(async (tx) => {
       const orders = await tx.order.findMany({
         where: { id: { in: targetIds } },
-        include: { items: true, afterSales: true },
+        include: {
+          items: {
+            include: {
+              product: { select: { id: true, skuCode: true, name: true, warehouse: true } },
+            },
+          },
+          afterSales: true,
+        },
       });
 
       if (orders.length === 0) {
@@ -658,35 +668,76 @@ export async function PATCH(req: NextRequest) {
           continue;
         }
 
-        // 取消/关闭未发货订单时按「稳定 orderItemId 未退剩余件数」与「未回补库存流水差额」双封顶回补库存，彻底杜绝与售后退款重复回补
+        // 取消/关闭未发货订单时按 SKU 一次性汇总下单量、未退剩余总量、净负向预扣证据与正向回补证据，
+        // 彻底消除同 SKU 多条 OrderItem 遍历顺序依赖及重复扣除已退件数问题：
+        // toRestore(sku) = min(unrefundedRemainingTotal(sku), max(0, deductedBaseline(sku) - restockedTotal(sku)))
         let restoredTotalUnits = 0;
         if (resolvedStatus === "CLOSED") {
           const refNos = [order.orderNo, ...order.afterSales.map((a) => a.refundNo)];
-          const existingRestocks = await tx.stockLedger.findMany({
-            where: { refNo: { in: refNos }, delta: { gt: 0 } },
+          const relatedLedgers = await tx.stockLedger.findMany({
+            where: { refNo: { in: refNos } },
           });
+          const deductedBySku = new Map<string, number>();
           const restockedBySku = new Map<string, number>();
-          for (const sl of existingRestocks) {
-            restockedBySku.set(sl.skuCode, (restockedBySku.get(sl.skuCode) || 0) + sl.delta);
+          for (const sl of relatedLedgers) {
+            if (sl.delta < 0) {
+              deductedBySku.set(sl.skuCode, (deductedBySku.get(sl.skuCode) || 0) + Math.abs(sl.delta));
+            } else if (sl.delta > 0) {
+              restockedBySku.set(sl.skuCode, (restockedBySku.get(sl.skuCode) || 0) + sl.delta);
+            }
+          }
+
+          const skuAgg = new Map<
+            string,
+            {
+              productId: string;
+              skuCode: string;
+              productName: string;
+              warehouse: string;
+              orderedQty: number;
+              unrefundedRemainingQty: number;
+            }
+          >();
+
+          for (const item of order.items) {
+            const prod =
+              item.product ||
+              (await tx.product.findUnique({
+                where: { id: item.productId },
+                select: { id: true, skuCode: true, name: true, warehouse: true },
+              }));
+            if (!prod) continue;
+            const itemRemaining = remainingQtyByItemId.has(item.id)
+              ? remainingQtyByItemId.get(item.id)!
+              : item.quantity;
+            const existing = skuAgg.get(prod.skuCode);
+            if (existing) {
+              existing.orderedQty += item.quantity;
+              existing.unrefundedRemainingQty += itemRemaining;
+            } else {
+              skuAgg.set(prod.skuCode, {
+                productId: prod.id,
+                skuCode: prod.skuCode,
+                productName: prod.name,
+                warehouse: prod.warehouse,
+                orderedQty: item.quantity,
+                unrefundedRemainingQty: itemRemaining,
+              });
+            }
           }
 
           let seq = 0;
-          for (const item of order.items) {
-            const prod = await tx.product.findUnique({ where: { id: item.productId } });
-            if (!prod) continue;
-            const alreadyRestocked = restockedBySku.get(prod.skuCode) || 0;
-            const unrefundedCap = remainingQtyByItemId.has(item.id)
-              ? remainingQtyByItemId.get(item.id)!
-              : item.quantity;
-            const remainingToRestore = Math.min(
-              unrefundedCap,
-              Math.max(0, item.quantity - alreadyRestocked)
-            );
-            // 先扣减本次已消耗的已回补额度，防止同一订单同 SKU 多行重复计算
-            restockedBySku.set(prod.skuCode, Math.max(0, alreadyRestocked - item.quantity));
+          for (const agg of Array.from(skuAgg.values())) {
+            const deductedQty = deductedBySku.get(agg.skuCode) || 0;
+            const alreadyRestocked = restockedBySku.get(agg.skuCode) || 0;
+            // 若存在明确的负向扣减台账（如 ORDER_DEDUCT），以实际已扣减量为回补上限；无负向台账的兼容订单回退至下单总量
+            const deductedBaseline = deductedQty > 0 ? deductedQty : agg.orderedQty;
+            const unrestockedCap = Math.max(0, deductedBaseline - alreadyRestocked);
+            const remainingToRestore = Math.min(agg.unrefundedRemainingQty, unrestockedCap);
             if (remainingToRestore <= 0) continue;
+
             const updatedProd = await tx.product.update({
-              where: { id: prod.id },
+              where: { id: agg.productId },
               data: { stock: { increment: remainingToRestore } },
             });
             seq += 1;
@@ -694,9 +745,9 @@ export async function PATCH(req: NextRequest) {
             await tx.stockLedger.create({
               data: {
                 ledgerNo: makeLedgerNo("CL", seq),
-                skuCode: prod.skuCode,
-                productName: prod.name,
-                warehouse: prod.warehouse,
+                skuCode: agg.skuCode,
+                productName: agg.productName,
+                warehouse: agg.warehouse,
                 changeType: "ADJUST",
                 delta: remainingToRestore,
                 balanceAfter: updatedProd.stock,

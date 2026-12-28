@@ -1211,8 +1211,234 @@ async function main() {
     await prisma.role.delete({ where: { id: mktRole.id } });
   });
 
-  // 15. Auth rate limiter: concurrent burst slot cap, valid login unaffected before global cap, global spray fail-closed & locked account never evicted
-  await runCase("15. Auth rate-limit concurrent burst cap, global spray fail-closed 429 & active lock preserved", async () => {
+  // 15. Same-SKU multi-row cancel conservation (A×3 + B×2, forward/reverse item order, B-first & A-first) + strict fail-closed legacy/over-refund
+  await runCase("15. Same-SKU multi-row cancel conservation (A×3/B×2 both orders) & strict fail-closed", async () => {
+    async function verifySameSkuScenario({ label, reverseOrder, refundFirst }) {
+      const initialStock = 50;
+      const prod = await prisma.product.create({
+        data: {
+          skuCode: `E2E-SAMESKU-${label}-${Date.now()}`,
+          name: `同SKU多行测试品-${label}`,
+          category: "服饰",
+          brand: "测试",
+          spec: "均码",
+          price: 100,
+          originalPrice: 120,
+          costPrice: 50,
+          stock: initialStock - 5, // Simulate 5 units pre-deducted at checkout
+          safetyStock: 2,
+          status: "ON_SALE",
+          warehouse: "华东仓",
+        },
+      });
+
+      const itemsInput = reverseOrder
+        ? [
+            { productId: prod.id, productName: prod.name, spec: "B规格", quantity: 2, unitPrice: 100 },
+            { productId: prod.id, productName: prod.name, spec: "A规格", quantity: 3, unitPrice: 100 },
+          ]
+        : [
+            { productId: prod.id, productName: prod.name, spec: "A规格", quantity: 3, unitPrice: 100 },
+            { productId: prod.id, productName: prod.name, spec: "B规格", quantity: 2, unitPrice: 100 },
+          ];
+
+      const ord = await prisma.order.create({
+        data: {
+          orderNo: `ORD-SAMESKU-${label}-${Date.now()}`,
+          userId: buyer.data.user.id,
+          customerName: buyer.data.user.nickname,
+          channel: "自营商城",
+          paymentMethod: "微信支付",
+          region: "华东区",
+          totalAmount: 500,
+          status: "PENDING_SHIP",
+          items: { create: itemsInput },
+        },
+        include: { items: true },
+      });
+
+      // Record explicit -5 ORDER_DEDUCT ledger evidence
+      await prisma.stockLedger.create({
+        data: {
+          ledgerNo: `SL-DED-${label}-${Date.now()}`,
+          skuCode: prod.skuCode,
+          productName: prod.name,
+          warehouse: prod.warehouse,
+          changeType: "ORDER_DEDUCT",
+          delta: -5,
+          balanceAfter: initialStock - 5,
+          refNo: ord.orderNo,
+          operator: "system",
+        },
+      });
+
+      const itemA = ord.items.find((it) => it.spec === "A规格");
+      const itemB = ord.items.find((it) => it.spec === "B规格");
+      const targetItem = refundFirst === "B" ? itemB : itemA;
+      const expectedRefundQty = refundFirst === "B" ? 2 : 3;
+      const expectedCancelRestock = 5 - expectedRefundQty;
+
+      // Refund targetItem in full (unshipped REFUND_ONLY -> restocks expectedRefundQty)
+      const createRef = await api("/api/after-sales", {
+        method: "POST",
+        cookie: buyer.cookie,
+        body: {
+          orderId: ord.id,
+          orderItemId: targetItem.id,
+          quantity: expectedRefundQty,
+          refundType: "REFUND_ONLY",
+          reason: `同SKU先退${refundFirst}`,
+        },
+      });
+      assert.equal(createRef.status, 201, `[${label}] create after-sale failed: ${createRef.status} ${createRef.text}`);
+      const approveRef = await api("/api/after-sales", {
+        method: "PATCH",
+        cookie: service.cookie,
+        body: { id: createRef.json.afterSale.id, status: "COMPLETED" },
+      });
+      assert.equal(approveRef.status, 200, `[${label}] approve after-sale failed: ${approveRef.status} ${approveRef.text}`);
+
+      const stockAfterRefund = (await prisma.product.findUnique({ where: { id: prod.id } })).stock;
+      assert.equal(
+        stockAfterRefund,
+        initialStock - 5 + expectedRefundQty,
+        `[${label}] Expected stock after refund = ${initialStock - 5 + expectedRefundQty}, got ${stockAfterRefund}`
+      );
+
+      // Cancel/close order -> MUST restock exact remaining unrefunded qty (3 when B×2 refunded, 2 when A×3 refunded)
+      const closeRes = await api("/api/orders", {
+        method: "PATCH",
+        cookie: operator.cookie,
+        body: { id: ord.id, status: "CLOSED", note: `同SKU取消守恒-${label}` },
+      });
+      assert.equal(closeRes.status, 200, `[${label}] close order failed: ${closeRes.status} ${closeRes.text}`);
+
+      const finalStock = (await prisma.product.findUnique({ where: { id: prod.id } })).stock;
+      assert.equal(
+        finalStock,
+        initialStock,
+        `[${label}] Stock conservation violated! Expected ${initialStock} (cancel restock +${expectedCancelRestock}), got ${finalStock}`
+      );
+
+      // Verify actual StockLedger conservation: sum(deltas across order + after-sale) === 0
+      const refNos = [ord.orderNo, createRef.json.afterSale.refundNo];
+      const ledgers = await prisma.stockLedger.findMany({ where: { refNo: { in: refNos }, skuCode: prod.skuCode } });
+      const netDelta = ledgers.reduce((s, l) => s + l.delta, 0);
+      const closeDelta = ledgers
+        .filter((l) => l.refNo === ord.orderNo && l.delta > 0)
+        .reduce((s, l) => s + l.delta, 0);
+      assert.equal(closeDelta, expectedCancelRestock, `[${label}] Expected cancel ledger +${expectedCancelRestock}, got +${closeDelta}`);
+      assert.equal(netDelta, 0, `[${label}] Ledger net delta must be 0, got ${netDelta}`);
+    }
+
+    await verifySameSkuScenario({ label: "AB-refB", reverseOrder: false, refundFirst: "B" });
+    await verifySameSkuScenario({ label: "BA-refB", reverseOrder: true, refundFirst: "B" });
+    await verifySameSkuScenario({ label: "AB-refA", reverseOrder: false, refundFirst: "A" });
+    await verifySameSkuScenario({ label: "BA-refA", reverseOrder: true, refundFirst: "A" });
+
+    // Strict fail-closed 1: legacy COMPLETED after-sale missing orderItemId/productId/skuCode MUST NOT guess by productName+spec
+    const legacyProd = await prisma.product.create({
+      data: {
+        skuCode: `E2E-LEGACY-FC-${Date.now()}`,
+        name: "历史无绑定拦截品",
+        category: "服饰",
+        brand: "测试",
+        spec: "M",
+        price: 100,
+        originalPrice: 120,
+        costPrice: 50,
+        stock: 20,
+        safetyStock: 2,
+        status: "ON_SALE",
+        warehouse: "华东仓",
+      },
+    });
+    const legacyOrd = await prisma.order.create({
+      data: {
+        orderNo: `ORD-LEGACY-FC-${Date.now()}`,
+        userId: buyer.data.user.id,
+        customerName: buyer.data.user.nickname,
+        channel: "自营商城",
+        paymentMethod: "微信支付",
+        region: "华东区",
+        totalAmount: 200,
+        status: "PENDING_SHIP",
+        items: {
+          create: [{ productId: legacyProd.id, productName: legacyProd.name, spec: "M", quantity: 2, unitPrice: 100 }],
+        },
+      },
+      include: { items: true },
+    });
+    await prisma.afterSale.create({
+      data: {
+        refundNo: `RF-LEGACY-FC-${Date.now()}`,
+        orderId: legacyOrd.id,
+        userId: buyer.data.user.id,
+        orderItemId: null,
+        productId: null,
+        skuCode: null,
+        productName: legacyProd.name,
+        spec: "M",
+        quantity: 1,
+        refundAmount: 100,
+        refundType: "REFUND_ONLY",
+        refundChannel: "微信支付原路退回",
+        reason: "无原生绑定历史单",
+        status: "COMPLETED",
+      },
+    });
+    const legacyClose = await api("/api/orders", {
+      method: "PATCH",
+      cookie: operator.cookie,
+      body: { id: legacyOrd.id, status: "CLOSED" },
+    });
+    assert.equal(legacyClose.status, 409, `Legacy unbound refund must fail-closed 409, got ${legacyClose.status}`);
+
+    // Strict fail-closed 2: over-refund (refundedQty > orderedQty) MUST fail-closed 409 (never clamped)
+    const overOrd = await prisma.order.create({
+      data: {
+        orderNo: `ORD-OVER-FC-${Date.now()}`,
+        userId: buyer.data.user.id,
+        customerName: buyer.data.user.nickname,
+        channel: "自营商城",
+        paymentMethod: "微信支付",
+        region: "华东区",
+        totalAmount: 200,
+        status: "PENDING_SHIP",
+        items: {
+          create: [{ productId: legacyProd.id, productName: legacyProd.name, spec: "M", quantity: 2, unitPrice: 100 }],
+        },
+      },
+      include: { items: true },
+    });
+    await prisma.afterSale.create({
+      data: {
+        refundNo: `RF-OVER-FC-${Date.now()}`,
+        orderId: overOrd.id,
+        userId: buyer.data.user.id,
+        orderItemId: overOrd.items[0].id,
+        productId: legacyProd.id,
+        skuCode: legacyProd.skuCode,
+        productName: legacyProd.name,
+        spec: "M",
+        quantity: 3, // Exceeds ordered quantity 2!
+        refundAmount: 100,
+        refundType: "REFUND_ONLY",
+        refundChannel: "微信支付原路退回",
+        reason: "超量异常数据",
+        status: "COMPLETED",
+      },
+    });
+    const overShip = await api("/api/orders", {
+      method: "PATCH",
+      cookie: operator.cookie,
+      body: { id: overOrd.id, status: "COMPLETED", carrier: "顺丰速运" },
+    });
+    assert.equal(overShip.status, 409, `Over-refunded item must fail-closed 409 (not clamped), got ${overShip.status}`);
+  });
+
+  // 16. Auth rate limiter: concurrent burst slot cap, valid login unaffected before global cap, global spray fail-closed & locked account never evicted
+  await runCase("16. Auth rate-limit concurrent burst cap, global spray fail-closed 429 & active lock preserved", async () => {
     // 15a. Concurrent burst of 8 wrong-password requests on same account -> atomic in-flight reservation MUST reject >=3 with 429
     const burstUser = `e2e_burst_${Date.now()}`;
     const burstResults = await Promise.all(
