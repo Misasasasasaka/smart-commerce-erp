@@ -40,17 +40,26 @@ export function ComboBarLineChart({
 
   const safeData = data.length > 0 ? data : [{ label: "暂无", bar: 0, line: 0 }];
   const maxBar = Math.max(...safeData.map((d) => Math.max(0, d.bar)), 1);
-  const maxLine = Math.max(...safeData.map((d) => Math.max(0, d.line)), 1);
+
+  // 折线纵轴完整保留负值（如负毛利率），不向 0 截断
+  const rawMinLine = Math.min(...safeData.map((d) => d.line), 0);
+  const rawMaxLine = Math.max(...safeData.map((d) => d.line), 1);
+  const lineSpan = Math.max(rawMaxLine - rawMinLine, 1);
+  const hasNegativeLine = rawMinLine < 0;
 
   const width = 460;
   const height = 196;
   const padLeft = 48;
-  const padRight = 24;
+  const padRight = 38;
   const padTop = 18;
   const padBottom = 26;
   const plotW = width - padLeft - padRight;
   const plotH = height - padTop - padBottom;
   const step = plotW / Math.max(safeData.length, 1);
+
+  const mapLineY = (lineVal: number) =>
+    padTop + plotH - ((lineVal - rawMinLine) / lineSpan) * plotH;
+  const lineZeroY = mapLineY(0);
 
   const formatBarVal = (v: number) =>
     barFormatter ? barFormatter(v) : `${defaultCompactNumber(v)}${barUnit}`;
@@ -60,7 +69,7 @@ export function ComboBarLineChart({
   const points = safeData
     .map((d, i) => {
       const x = padLeft + step * i + step / 2;
-      const y = padTop + plotH - (Math.max(0, d.line) / maxLine) * plotH * 0.85;
+      const y = mapLineY(d.line);
       return `${x},${y}`;
     })
     .join(" ");
@@ -132,10 +141,17 @@ export function ComboBarLineChart({
             {showLine && (
               <div className="flex items-center justify-between gap-3">
                 <span className="flex items-center gap-1 text-[var(--el-text-color-secondary)]">
-                  <span className="w-2 h-2 rounded-full" style={{ backgroundColor: lineColor }} />
+                  <span
+                    className="w-2 h-2 rounded-full"
+                    style={{ backgroundColor: activeItem.line < 0 ? "#ef4444" : lineColor }}
+                  />
                   {lineLabel}
                 </span>
-                <span className="font-medium">{formatLineVal(activeItem.line)}</span>
+                <span
+                  className={`font-medium ${activeItem.line < 0 ? "text-rose-500" : ""}`}
+                >
+                  {formatLineVal(activeItem.line)}
+                </span>
               </div>
             )}
           </div>
@@ -147,10 +163,11 @@ export function ComboBarLineChart({
           role="img"
           aria-label={`${barLabel}与${lineLabel}趋势图`}
         >
-          {/* 水平网格线与左侧刻度 */}
+          {/* 水平网格线 + 左轴（柱）与右轴（折线，支持负值）刻度 */}
           {[0, 0.25, 0.5, 0.75, 1].map((r, i) => {
             const y = padTop + plotH * r;
-            const tickVal = maxBar * (1 - r);
+            const barTickVal = maxBar * (1 - r);
+            const lineTickVal = rawMaxLine - lineSpan * r;
             return (
               <g key={i}>
                 <line
@@ -162,19 +179,46 @@ export function ComboBarLineChart({
                   strokeDasharray="3 3"
                 />
                 {i % 2 === 0 && (
-                  <text
-                    x={padLeft - 6}
-                    y={y + 3}
-                    textAnchor="end"
-                    fill="var(--el-text-color-secondary)"
-                    fontSize="9"
-                  >
-                    {defaultCompactNumber(tickVal)}
-                  </text>
+                  <>
+                    <text
+                      x={padLeft - 6}
+                      y={y + 3}
+                      textAnchor="end"
+                      fill="var(--el-text-color-secondary)"
+                      fontSize="9"
+                    >
+                      {defaultCompactNumber(barTickVal)}
+                    </text>
+                    {showLine && (
+                      <text
+                        x={width - padRight + 5}
+                        y={y + 3}
+                        textAnchor="start"
+                        fill={lineTickVal < 0 ? "#ef4444" : "var(--el-text-color-secondary)"}
+                        fontSize="9"
+                      >
+                        {`${lineTickVal.toFixed(0)}${lineUnit}`}
+                      </text>
+                    )}
+                  </>
                 )}
               </g>
             );
           })}
+
+          {/* 存在负毛利率时绘制 0% 参考基线 */}
+          {showLine && hasNegativeLine && (
+            <line
+              x1={padLeft}
+              x2={width - padRight}
+              y1={lineZeroY}
+              y2={lineZeroY}
+              stroke="#ef4444"
+              strokeOpacity="0.55"
+              strokeDasharray="4 2"
+              strokeWidth="1"
+            />
+          )}
 
           {/* 悬停高亮背景列 */}
           {hoveredIdx !== null && (
@@ -224,7 +268,7 @@ export function ComboBarLineChart({
             );
           })}
 
-          {/* 折线系列 */}
+          {/* 折线系列（保留负值点坐标） */}
           {showLine && safeData.length > 1 && (
             <polyline
               fill="none"
@@ -238,15 +282,16 @@ export function ComboBarLineChart({
           {showLine &&
             safeData.map((d, i) => {
               const x = padLeft + step * i + step / 2;
-              const y = padTop + plotH - (Math.max(0, d.line) / maxLine) * plotH * 0.85;
+              const y = mapLineY(d.line);
               const isHovered = hoveredIdx === i;
+              const dotColor = d.line < 0 ? "#ef4444" : lineColor;
               return (
                 <circle
                   key={`pt-${i}`}
                   cx={x}
                   cy={y}
                   r={isHovered ? 5 : 3.5}
-                  fill={lineColor}
+                  fill={dotColor}
                   stroke="var(--el-bg-color)"
                   strokeWidth="2"
                 />
@@ -279,11 +324,13 @@ export function DonutChart({
   centerLabel,
   centerValue,
   valueFormatter,
+  emptyText = "暂无分布数据",
 }: {
   segments: Array<{ label: string; value: number; color: string }>;
   centerLabel: string;
   centerValue: string;
   valueFormatter?: (v: number) => string;
+  emptyText?: string;
 }) {
   const [hoveredLabel, setHoveredLabel] = useState<string | null>(null);
   const [hiddenLabels, setHiddenLabels] = useState<Record<string, boolean>>({});
@@ -294,10 +341,9 @@ export function DonutChart({
   );
 
   const activeSegments = visibleSegments.length > 0 ? visibleSegments : segments;
-  const total = Math.max(
-    activeSegments.reduce((s, item) => s + Math.max(0, item.value), 0),
-    1
-  );
+  const rawTotal = activeSegments.reduce((s, item) => s + Math.max(0, item.value), 0);
+  const hasData = segments.length > 0 && rawTotal > 0;
+  const total = Math.max(rawTotal, 1);
 
   const r = 46;
   const c = 2 * Math.PI * r;
@@ -317,82 +363,89 @@ export function DonutChart({
   };
 
   return (
-    <div className="flex flex-col sm:flex-row items-center gap-5">
-      <div className="relative w-32 h-32 shrink-0">
-        <svg viewBox="0 0 120 120" className="w-32 h-32 -rotate-90">
+    <div className="flex flex-col items-center gap-3.5">
+      <div className="relative w-28 h-28 shrink-0">
+        <svg viewBox="0 0 120 120" className="w-28 h-28 -rotate-90">
           <circle
             cx="60"
             cy="60"
             r={r}
             fill="none"
             stroke="var(--el-fill-color-light)"
-            strokeWidth="16"
+            strokeWidth="15"
           />
-          {activeSegments.map((seg) => {
-            const safeVal = Math.max(0, seg.value);
-            const len = (safeVal / total) * c;
-            const isHovered = hoveredLabel === seg.label;
-            const el = (
-              <circle
-                key={seg.label}
-                cx="60"
-                cy="60"
-                r={r}
-                fill="none"
-                stroke={seg.color}
-                strokeWidth={isHovered ? 19 : 16}
-                strokeOpacity={hoveredLabel && !isHovered ? 0.35 : 1}
-                strokeDasharray={`${len} ${Math.max(c - len, 0)}`}
-                strokeDashoffset={-offset}
-                className="cursor-pointer transition-all duration-150"
-                onMouseEnter={() => setHoveredLabel(seg.label)}
-                onMouseLeave={() => setHoveredLabel(null)}
-              />
-            );
-            offset += len;
-            return el;
-          })}
+          {hasData &&
+            activeSegments.map((seg) => {
+              const safeVal = Math.max(0, seg.value);
+              const len = (safeVal / total) * c;
+              const isHovered = hoveredLabel === seg.label;
+              const el = (
+                <circle
+                  key={seg.label}
+                  cx="60"
+                  cy="60"
+                  r={r}
+                  fill="none"
+                  stroke={seg.color}
+                  strokeWidth={isHovered ? 18 : 15}
+                  strokeOpacity={hoveredLabel && !isHovered ? 0.35 : 1}
+                  strokeDasharray={`${len} ${Math.max(c - len, 0)}`}
+                  strokeDashoffset={-offset}
+                  className="cursor-pointer transition-all duration-150"
+                  onMouseEnter={() => setHoveredLabel(seg.label)}
+                  onMouseLeave={() => setHoveredLabel(null)}
+                />
+              );
+              offset += len;
+              return el;
+            })}
         </svg>
         <div className="pointer-events-none absolute inset-0 flex flex-col items-center justify-center text-center px-2">
-          <span className="text-[11px] text-[var(--el-text-color-secondary)] truncate max-w-[84px]">
+          <span className="text-[10px] text-[var(--el-text-color-secondary)] truncate max-w-[74px]">
             {hoveredSeg ? hoveredSeg.label : centerLabel}
           </span>
-          <span className="text-sm font-bold text-[var(--el-text-color-primary)] truncate max-w-[88px]">
-            {hoveredSeg
+          <span className="text-xs font-bold text-[var(--el-text-color-primary)] truncate max-w-[78px]">
+            {hoveredSeg && hasData
               ? `${((Math.max(0, hoveredSeg.value) / total) * 100).toFixed(1)}%`
               : centerValue}
           </span>
         </div>
       </div>
 
-      <div className="flex-1 w-full space-y-1.5 text-xs">
-        {segments.map((seg) => {
-          const isHidden = Boolean(hiddenLabels[seg.label]);
-          const isHovered = hoveredLabel === seg.label;
-          const pct = isHidden ? "0.0" : ((Math.max(0, seg.value) / total) * 100).toFixed(1);
-          const displayVal = valueFormatter ? valueFormatter(seg.value) : String(seg.value);
-          return (
-            <button
-              key={seg.label}
-              type="button"
-              onClick={() => toggleSegment(seg.label)}
-              onMouseEnter={() => !isHidden && setHoveredLabel(seg.label)}
-              onMouseLeave={() => setHoveredLabel(null)}
-              className={`w-full flex items-center justify-between gap-2 px-2 py-1 rounded-md text-left transition ${
-                isHovered ? "bg-[var(--el-fill-color-light)]" : "hover:bg-[var(--el-fill-color-light)]/70"
-              } ${isHidden ? "opacity-45 line-through" : ""}`}
-            >
-              <div className="flex items-center gap-2 min-w-0">
-                <span className="w-2.5 h-2.5 rounded-sm shrink-0" style={{ background: seg.color }} />
-                <span className="text-[var(--el-text-color-regular)] truncate">{seg.label}</span>
-              </div>
-              <span className="font-medium text-[var(--el-text-color-primary)] shrink-0">
-                {displayVal} ({pct}%)
-              </span>
-            </button>
-          );
-        })}
-      </div>
+      {!hasData ? (
+        <div className="w-full py-2 text-center text-xs text-[var(--el-text-color-secondary)]">
+          {emptyText}
+        </div>
+      ) : (
+        <div className="w-full space-y-1 text-xs">
+          {segments.map((seg) => {
+            const isHidden = Boolean(hiddenLabels[seg.label]);
+            const isHovered = hoveredLabel === seg.label;
+            const pct = isHidden ? "0.0" : ((Math.max(0, seg.value) / total) * 100).toFixed(1);
+            const displayVal = valueFormatter ? valueFormatter(seg.value) : String(seg.value);
+            return (
+              <button
+                key={seg.label}
+                type="button"
+                onClick={() => toggleSegment(seg.label)}
+                onMouseEnter={() => !isHidden && setHoveredLabel(seg.label)}
+                onMouseLeave={() => setHoveredLabel(null)}
+                className={`w-full flex items-center justify-between gap-2 px-2 py-1 rounded-md text-left transition ${
+                  isHovered ? "bg-[var(--el-fill-color-light)]" : "hover:bg-[var(--el-fill-color-light)]/70"
+                } ${isHidden ? "opacity-45 line-through" : ""}`}
+              >
+                <div className="flex items-center gap-2 min-w-0">
+                  <span className="w-2.5 h-2.5 rounded-sm shrink-0" style={{ background: seg.color }} />
+                  <span className="text-[var(--el-text-color-regular)] truncate">{seg.label}</span>
+                </div>
+                <span className="font-medium text-[var(--el-text-color-primary)] shrink-0 whitespace-nowrap">
+                  {displayVal} ({pct}%)
+                </span>
+              </button>
+            );
+          })}
+        </div>
+      )}
     </div>
   );
 }
@@ -653,9 +706,9 @@ export function WarehouseHeatmap({
   const getBg = (u: number) => {
     if (u >= 80) return "bg-[#1d4ed8] text-white";
     if (u >= 60) return "bg-[#3b82f6] text-white";
-    if (u >= 40) return "bg-[#93c5fd] text-slate-900 dark:bg-[#2563eb]/70 dark:text-slate-100";
-    if (u >= 20) return "bg-[#bfdbfe] text-slate-800 dark:bg-[#1e3a8a]/70 dark:text-slate-200";
-    return "bg-[#e0f2fe] text-slate-700 dark:bg-[#172554]/80 dark:text-slate-300";
+    if (u >= 40) return "bg-blue-500/45 text-[var(--el-text-color-primary)]";
+    if (u >= 20) return "bg-blue-500/25 text-[var(--el-text-color-primary)]";
+    return "bg-blue-500/10 text-[var(--el-text-color-secondary)]";
   };
 
   return (

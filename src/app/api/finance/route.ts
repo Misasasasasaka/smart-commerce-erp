@@ -125,9 +125,12 @@ export async function GET(req: NextRequest) {
     const scopedOrders = orders.filter((o) => o.createdAt >= rangeStart);
     const validScopedOrders = scopedOrders.filter((o) => o.status !== "CLOSED");
     const scopedAfterSales = afterSales.filter((a) => a.createdAt >= rangeStart);
+    // 严格区分：仅 COMPLETED 退款计入实际现金流出与财务流水；PENDING 仅作为待审核退款负债/待办
+    const completedScopedAfterSales = scopedAfterSales.filter((a) => a.status === "COMPLETED");
+    const pendingScopedAfterSales = scopedAfterSales.filter((a) => a.status === "PENDING");
     const scopedPOs = purchaseOrders.filter((p) => p.createdAt >= rangeStart && p.status !== "CLOSED");
 
-    // 1. 交易流水聚合（真实 Order 收款 + AfterSale 退款 + PurchaseOrder 采购支出）
+    // 1. 交易流水聚合（与净现金流严格一致：Order 有效收款 + COMPLETED 售后退款 + 有效采购支出）
     const allLedger: LedgerEntry[] = [
       ...validScopedOrders.map((o) => ({
         id: `ord-${o.id}`,
@@ -144,23 +147,21 @@ export async function GET(req: NextRequest) {
         refNo: o.orderNo,
         createdAt: o.createdAt.toISOString(),
       })),
-      ...scopedAfterSales
-        .filter((a) => a.status !== "REJECTED")
-        .map((a) => ({
-          id: `ref-${a.id}`,
-          txNo: a.refundNo,
-          direction: "OUT" as const,
-          txType: "REFUND" as const,
-          txTypeLabel: "售后退款",
-          counterparty: a.order.customerName,
-          channel: a.order.channel,
-          paymentMethod: a.refundChannel,
-          amount: round2(a.refundAmount),
-          status: a.status,
-          statusLabel: AFTER_SALE_STATUS_LABELS[a.status] || a.status,
-          refNo: a.order.orderNo,
-          createdAt: a.createdAt.toISOString(),
-        })),
+      ...completedScopedAfterSales.map((a) => ({
+        id: `ref-${a.id}`,
+        txNo: a.refundNo,
+        direction: "OUT" as const,
+        txType: "REFUND" as const,
+        txTypeLabel: "售后退款",
+        counterparty: a.order.customerName,
+        channel: a.order.channel,
+        paymentMethod: a.refundChannel,
+        amount: round2(a.refundAmount),
+        status: a.status,
+        statusLabel: AFTER_SALE_STATUS_LABELS[a.status] || a.status,
+        refNo: a.order.orderNo,
+        createdAt: a.createdAt.toISOString(),
+      })),
       ...scopedPOs.map((po) => ({
         id: `po-${po.id}`,
         txNo: `FK-${po.poNo}`,
@@ -210,16 +211,14 @@ export async function GET(req: NextRequest) {
     const grossProfit = round2(totalRevenue - totalCost);
     const grossMargin = totalRevenue > 0 ? safePercent(grossProfit, totalRevenue) : 0;
 
-    const totalRefund = sumAmounts(
-      scopedAfterSales.filter((a) => a.status !== "REJECTED").map((a) => a.refundAmount)
-    );
-    const completedRefund = sumAmounts(
-      scopedAfterSales.filter((a) => a.status === "COMPLETED").map((a) => a.refundAmount)
-    );
+    // 仅 COMPLETED 退款计入实际退款支出与净现金流；PENDING 单独作为待审核负债/待办
+    const completedRefund = sumAmounts(completedScopedAfterSales.map((a) => a.refundAmount));
+    const pendingRefundAmount = sumAmounts(pendingScopedAfterSales.map((a) => a.refundAmount));
+    const pendingRefundCount = pendingScopedAfterSales.length;
     const purchaseOutflow = sumAmounts(scopedPOs.map((p) => p.amount));
-    const netCashFlow = round2(totalRevenue - totalRefund - purchaseOutflow);
+    const netCashFlow = round2(totalRevenue - completedRefund - purchaseOutflow);
 
-    // 3. 营收与毛利率趋势（按时间桶真实聚合）
+    // 3. 营收与毛利率趋势（按时间桶真实聚合，完整保留负毛利率）
     const revenueCostTrend = buckets.map((bucket) => {
       const bucketOrders = validScopedOrders.filter(
         (o) => o.createdAt >= bucket.start && o.createdAt <= bucket.end
@@ -316,7 +315,7 @@ export async function GET(req: NextRequest) {
       };
     });
 
-    // 6. 现金流趋势图（流入 / 流出 / 净现金流，按时间桶真实聚合）
+    // 6. 现金流趋势图（与净现金流/流水口径严格统一：仅 COMPLETED 退款计入实际流出）
     const cashFlowTrend = buckets.map((bucket) => {
       const inflow = sumAmounts(
         validScopedOrders
@@ -324,13 +323,8 @@ export async function GET(req: NextRequest) {
           .map((o) => o.totalAmount)
       );
       const refundOut = sumAmounts(
-        scopedAfterSales
-          .filter(
-            (a) =>
-              a.status !== "REJECTED" &&
-              a.createdAt >= bucket.start &&
-              a.createdAt <= bucket.end
-          )
+        completedScopedAfterSales
+          .filter((a) => a.createdAt >= bucket.start && a.createdAt <= bucket.end)
           .map((a) => a.refundAmount)
       );
       const poOut = sumAmounts(
@@ -387,6 +381,7 @@ export async function GET(req: NextRequest) {
     );
 
     const expenseAndInvoice = {
+      activePeriod,
       expenseBudgetWan: expenseBudgetTotal,
       expenseActualWan: expenseActualTotal,
       expenseExecutionRate: safePercent(expenseActualTotal, expenseBudgetTotal),
@@ -401,7 +396,6 @@ export async function GET(req: NextRequest) {
     // 9. 动态 AI 经营洞察（基于真实 SQLite 聚合结果实时生成）
     const topCategory = revenueByCategory[0];
     const overBudgetExpenses = expenseSubjects.filter((e) => e.actualAmt > e.budgetAmt);
-    const pendingRefundCount = scopedAfterSales.filter((a) => a.status === "PENDING").length;
     const overdueAr = arAging
       .filter((a) => a.range === "61-90天" || a.range === "90天以上")
       .reduce((sum, a) => round2(sum + a.amountYuan), 0);
@@ -415,10 +409,10 @@ export async function GET(req: NextRequest) {
           ? `，其中 61 天以上高风险账龄 ¥${overdueAr.toLocaleString("zh-CN", { minimumFractionDigits: 2 })}，建议优先催收。`
           : "，账龄均在 60 天内，整体回款结构健康。"
       }`,
-      `本期退款申请涉及 ¥${totalRefund.toLocaleString("zh-CN", { minimumFractionDigits: 2 })}（已完结 ¥${completedRefund.toLocaleString("zh-CN", { minimumFractionDigits: 2 })}，待审核 ${pendingRefundCount} 笔），采购支出 ¥${purchaseOutflow.toLocaleString("zh-CN", { minimumFractionDigits: 2 })}。`,
+      `本期实际已完成退款流出 ¥${completedRefund.toLocaleString("zh-CN", { minimumFractionDigits: 2 })}；另有待审核退款负债 ${pendingRefundCount} 笔（¥${pendingRefundAmount.toLocaleString("zh-CN", { minimumFractionDigits: 2 })}），尚未计入实际现金流出。`,
       overBudgetExpenses.length > 0
-        ? `费用预算预警：${overBudgetExpenses.map((e) => e.subject).join("、")}已超出当期预算，建议复核费用审批单。`
-        : `三项期间费用实际执行 ${expenseActualTotal.toFixed(2)} 万元 / 预算 ${expenseBudgetTotal.toFixed(2)} 万元（执行率 ${safePercent(expenseActualTotal, expenseBudgetTotal).toFixed(1)}%），费用控制良好。`,
+        ? `费用预算预警：${overBudgetExpenses.map((e) => e.subject).join("、")}已超出 ${activePeriod} 预算，建议复核费用审批单。`
+        : `${activePeriod} 账期三项期间费用实际执行 ${expenseActualTotal.toFixed(2)} 万元 / 预算 ${expenseBudgetTotal.toFixed(2)} 万元（执行率 ${safePercent(expenseActualTotal, expenseBudgetTotal).toFixed(1)}%），费用控制良好。`,
     ];
 
     return NextResponse.json({
@@ -429,7 +423,10 @@ export async function GET(req: NextRequest) {
         totalCost,
         grossProfit,
         grossMargin,
-        totalRefund,
+        totalRefund: completedRefund,
+        completedRefund,
+        pendingRefundAmount,
+        pendingRefundCount,
         receivableTotal,
         purchaseOutflow,
         netCashFlow,
@@ -492,9 +489,10 @@ export async function PATCH(req: NextRequest) {
     }
 
     const normalizedBudget = round2(parsedBudget);
-    const normalizedKey = typeof idempotencyKey === "string" && idempotencyKey.trim()
-      ? idempotencyKey.trim().slice(0, 64)
-      : null;
+    const normalizedKey =
+      typeof idempotencyKey === "string" && idempotencyKey.trim()
+        ? idempotencyKey.trim().slice(0, 80)
+        : null;
 
     const result = await prisma.$transaction(async (tx) => {
       const existing = await tx.budgetItem.findUnique({ where: { id: id.trim() } });
@@ -502,7 +500,7 @@ export async function PATCH(req: NextRequest) {
         return { notFound: true as const };
       }
 
-      // 幂等防重：若携带相同 idempotencyKey 且已在业务动态中记录，直接返回当前记录
+      // 幂等防重：仅在同一逻辑操作重试（携带相同 idempotencyKey）时命中去重；不同操作携带独立键不会误去重
       if (normalizedKey) {
         const dupLog = await tx.activityLog.findFirst({
           where: {

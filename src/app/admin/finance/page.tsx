@@ -1,6 +1,6 @@
 "use client";
 
-import React, { useCallback, useEffect, useState } from "react";
+import React, { useCallback, useEffect, useRef, useState } from "react";
 import {
   Check,
   Download,
@@ -71,6 +71,9 @@ interface FinancePayload {
     grossProfit: number;
     grossMargin: number;
     totalRefund: number;
+    completedRefund: number;
+    pendingRefundAmount: number;
+    pendingRefundCount: number;
     receivableTotal: number;
     purchaseOutflow: number;
     netCashFlow: number;
@@ -93,6 +96,7 @@ interface FinancePayload {
   budgets: BudgetRow[];
   arAging: AgingRow[];
   expenseAndInvoice: {
+    activePeriod: string;
     expenseBudgetWan: number;
     expenseActualWan: number;
     expenseExecutionRate: number;
@@ -126,12 +130,47 @@ const LEDGER_TABS: Array<{ value: LedgerType; label: string }> = [
   { value: "PURCHASE", label: "采购支出" },
 ];
 
-function escapeCsvCell(value: string | number): string {
-  const str = String(value);
-  if (/[",\n\r]/.test(str)) {
-    return `"${str.replace(/"/g, '""')}"`;
+function getCurrentLocalPeriod(): string {
+  const now = new Date();
+  return `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, "0")}`;
+}
+
+function generateOperationKey(prefix: string): string {
+  if (typeof crypto !== "undefined" && typeof crypto.randomUUID === "function") {
+    return `${prefix}-${crypto.randomUUID()}`;
   }
-  return str;
+  return `${prefix}-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
+}
+
+/**
+ * 严格校验非空非负数字：清空输入必须拒绝，仅明确输入 "0" 等合法数字才允许
+ */
+function parseRequiredNonNegative(raw: string): number | null {
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+  const num = Number(trimmed);
+  if (!Number.isFinite(num) || num < 0 || num > 1_000_000_000) return null;
+  return num;
+}
+
+/**
+ * 对来自用户/业务文本的 CSV 单元格防御公式注入（含前导空白 + =/+/-/@/\t/\r）
+ */
+function escapeCsvTextCell(value: string): string {
+  const str = String(value);
+  const neutralized = /^[\s\u00A0]*[=+\-@\t\r]/.test(str) ? `'${str}` : str;
+  if (/[",\n\r]/.test(neutralized)) {
+    return `"${neutralized.replace(/"/g, '""')}"`;
+  }
+  return neutralized;
+}
+
+/**
+ * 数值列保持纯数字格式（正数不带前导 +，负数直接输出 -123.45），兼顾表格求和与安全
+ */
+function formatCsvNumericCell(direction: "IN" | "OUT", amount: number): string {
+  const signed = direction === "IN" ? Math.abs(amount) : -Math.abs(amount);
+  return signed.toFixed(2);
 }
 
 export default function AdminFinancePage() {
@@ -147,14 +186,20 @@ export default function AdminFinancePage() {
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [toast, setToast] = useState<{ type: "success" | "error"; text: string } | null>(null);
 
-  // 预算行内编辑状态
+  // 防止快速切换时间范围/筛选Tab/搜索词时旧请求覆盖新结果
+  const requestIdRef = useRef(0);
+  const abortControllerRef = useRef<AbortController | null>(null);
+
+  // 预算行内编辑状态 + 每次逻辑操作独立的幂等键（仅同一失败重试时复用）
   const [editingId, setEditingId] = useState<string | null>(null);
   const [editBudgetVal, setEditBudgetVal] = useState("");
   const [editActualVal, setEditActualVal] = useState("");
   const [savingBudget, setSavingBudget] = useState(false);
+  const editOpKeyRef = useRef<string | null>(null);
 
-  // 新增预算科目表单状态
+  // 新增预算科目表单状态（明确当前/用户选择的账期，不取数据库第一条）
   const [showAddBudget, setShowAddBudget] = useState(false);
+  const [newPeriod, setNewPeriod] = useState<string>(() => getCurrentLocalPeriod());
   const [newSubject, setNewSubject] = useState("");
   const [newBudgetAmt, setNewBudgetAmt] = useState("");
   const [newActualAmt, setNewActualAmt] = useState("0");
@@ -174,6 +219,11 @@ export default function AdminFinancePage() {
       keyword: string,
       isManual = false
     ) => {
+      abortControllerRef.current?.abort();
+      const controller = new AbortController();
+      abortControllerRef.current = controller;
+      const reqId = ++requestIdRef.current;
+
       if (isManual) setRefreshing(true);
       else setLoading(true);
       setErrorMsg(null);
@@ -185,17 +235,24 @@ export default function AdminFinancePage() {
         if (keyword.trim()) {
           params.set("search", keyword.trim());
         }
-        const res = await fetch(`/api/finance?${params.toString()}`, { cache: "no-store" });
+        const res = await fetch(`/api/finance?${params.toString()}`, {
+          cache: "no-store",
+          signal: controller.signal,
+        });
         const json = await res.json();
+        if (reqId !== requestIdRef.current) return;
         if (!res.ok) {
           throw new Error(json?.error || "财务数据加载失败");
         }
         setData(json);
       } catch (err) {
+        if (controller.signal.aborted || reqId !== requestIdRef.current) return;
         setErrorMsg(err instanceof Error ? err.message : "网络异常，请重试");
       } finally {
-        setLoading(false);
-        setRefreshing(false);
+        if (reqId === requestIdRef.current) {
+          setLoading(false);
+          setRefreshing(false);
+        }
       }
     },
     []
@@ -203,35 +260,57 @@ export default function AdminFinancePage() {
 
   useEffect(() => {
     loadFinance(range, ledgerType, appliedSearch, false);
+    return () => {
+      abortControllerRef.current?.abort();
+    };
   }, [range, ledgerType, appliedSearch, loadFinance]);
 
   const startEditBudget = (row: BudgetRow) => {
     setEditingId(row.id);
     setEditBudgetVal(row.budgetAmt.toFixed(2));
     setEditActualVal(row.actualAmt.toFixed(2));
+    // 每次进入新的编辑操作时生成全新的幂等键
+    editOpKeyRef.current = generateOperationKey("bgt");
   };
 
   const cancelEditBudget = () => {
     setEditingId(null);
     setEditBudgetVal("");
     setEditActualVal("");
+    editOpKeyRef.current = null;
+  };
+
+  const handleEditBudgetInputChange = (val: string) => {
+    setEditBudgetVal(val);
+    // 用户修改了目标数值，视为新的逻辑编辑操作，轮换幂等键
+    editOpKeyRef.current = generateOperationKey("bgt");
+  };
+
+  const handleEditActualInputChange = (val: string) => {
+    setEditActualVal(val);
+    editOpKeyRef.current = generateOperationKey("bgt");
   };
 
   const saveBudgetRow = async (row: BudgetRow) => {
-    const parsedBudget = Number(editBudgetVal);
-    const parsedActual = Number(editActualVal);
-    if (!Number.isFinite(parsedBudget) || parsedBudget < 0) {
-      showToast("error", "请输入有效的非负预算金额");
+    const parsedBudget = parseRequiredNonNegative(editBudgetVal);
+    if (parsedBudget === null) {
+      showToast("error", "预算金额不能为空，且须为 0 至 10 亿之间的有效数字（如需清零请明确输入 0）");
       return;
     }
-    if (!Number.isFinite(parsedActual) || parsedActual < 0) {
-      showToast("error", "请输入有效的非负实际金额");
+    const parsedActual = parseRequiredNonNegative(editActualVal);
+    if (parsedActual === null) {
+      showToast("error", "实际金额不能为空，且须为 0 至 10 亿之间的有效数字（如需清零请明确输入 0）");
       return;
     }
 
+    // 同一逻辑操作重试时复用现有 editOpKeyRef，成功后立即清空
+    if (!editOpKeyRef.current) {
+      editOpKeyRef.current = generateOperationKey("bgt");
+    }
+    const opKey = editOpKeyRef.current;
+
     setSavingBudget(true);
     try {
-      const idempotencyKey = `budget-${row.id}-${row.budgetAmt.toFixed(2)}-${parsedBudget.toFixed(2)}-${row.actualAmt.toFixed(2)}-${parsedActual.toFixed(2)}`;
       const res = await fetch("/api/finance", {
         method: "PATCH",
         headers: { "Content-Type": "application/json" },
@@ -239,7 +318,7 @@ export default function AdminFinancePage() {
           id: row.id,
           budgetAmt: parsedBudget,
           actualAmt: parsedActual,
-          idempotencyKey,
+          idempotencyKey: opKey,
         }),
       });
       const json = await res.json();
@@ -255,7 +334,8 @@ export default function AdminFinancePage() {
       );
       await loadFinance(range, ledgerType, appliedSearch, true);
     } catch (err) {
-      showToast("error", err instanceof Error ? err.message : "保存预算失败");
+      // 请求失败时保留 editOpKeyRef，用户点击“保存”重试将复用同一幂等键
+      showToast("error", err instanceof Error ? err.message : "保存预算失败，可点击保存重试");
     } finally {
       setSavingBudget(false);
     }
@@ -263,15 +343,24 @@ export default function AdminFinancePage() {
 
   const handleAddBudget = async (e: React.FormEvent) => {
     e.preventDefault();
+    const periodTrimmed = newPeriod.trim();
+    if (!/^\d{4}-(0[1-9]|1[0-2])$/.test(periodTrimmed)) {
+      showToast("error", "请选择或输入有效的账期（格式 YYYY-MM，如 2026-12）");
+      return;
+    }
     const subject = newSubject.trim();
-    const budgetAmt = Number(newBudgetAmt);
-    const actualAmt = Number(newActualAmt || "0");
     if (!subject) {
       showToast("error", "请输入预算科目名称");
       return;
     }
-    if (!Number.isFinite(budgetAmt) || budgetAmt < 0) {
-      showToast("error", "请输入有效的预算金额");
+    const budgetAmt = parseRequiredNonNegative(newBudgetAmt);
+    if (budgetAmt === null) {
+      showToast("error", "本月预算不能为空，且须为非负数字（如需为 0 请明确输入 0）");
+      return;
+    }
+    const actualAmt = parseRequiredNonNegative(newActualAmt);
+    if (actualAmt === null) {
+      showToast("error", "本月实际不能为空，且须为非负数字（如需为 0 请明确输入 0）");
       return;
     }
 
@@ -281,10 +370,10 @@ export default function AdminFinancePage() {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
-          period: data?.budgets[0]?.period || `${new Date().getFullYear()}-${String(new Date().getMonth() + 1).padStart(2, "0")}`,
+          period: periodTrimmed,
           subject,
           budgetAmt,
-          actualAmt: Number.isFinite(actualAmt) && actualAmt >= 0 ? actualAmt : 0,
+          actualAmt,
         }),
       });
       const json = await res.json();
@@ -294,8 +383,9 @@ export default function AdminFinancePage() {
       setNewSubject("");
       setNewBudgetAmt("");
       setNewActualAmt("0");
+      setNewPeriod(getCurrentLocalPeriod());
       setShowAddBudget(false);
-      showToast("success", `已新增预算科目「${subject}」`);
+      showToast("success", `已新增 ${periodTrimmed} 预算科目「${subject}」`);
       await loadFinance(range, ledgerType, appliedSearch, true);
     } catch (err) {
       showToast("error", err instanceof Error ? err.message : "新增预算科目失败");
@@ -323,22 +413,20 @@ export default function AdminFinancePage() {
       "时间",
     ];
     const csvLines = [
-      headers.map(escapeCsvCell).join(","),
+      headers.map(escapeCsvTextCell).join(","),
       ...rows.map((r) =>
         [
-          r.txNo,
-          r.direction === "IN" ? "收入" : "支出",
-          r.txTypeLabel,
-          r.counterparty,
-          r.channel,
-          r.paymentMethod,
-          `${r.direction === "IN" ? "+" : "-"}${r.amount.toFixed(2)}`,
-          r.statusLabel,
-          r.refNo,
-          formatDateTime(r.createdAt),
-        ]
-          .map(escapeCsvCell)
-          .join(",")
+          escapeCsvTextCell(r.txNo),
+          escapeCsvTextCell(r.direction === "IN" ? "收入" : "支出"),
+          escapeCsvTextCell(r.txTypeLabel),
+          escapeCsvTextCell(r.counterparty),
+          escapeCsvTextCell(r.channel),
+          escapeCsvTextCell(r.paymentMethod),
+          formatCsvNumericCell(r.direction, r.amount),
+          escapeCsvTextCell(r.statusLabel),
+          escapeCsvTextCell(r.refNo),
+          escapeCsvTextCell(formatDateTime(r.createdAt)),
+        ].join(",")
       ),
     ];
 
@@ -369,7 +457,7 @@ export default function AdminFinancePage() {
         <div>
           <h2 className="text-xl font-bold text-[var(--el-text-color-primary)]">财务中心与经营分析</h2>
           <p className="text-xs text-[var(--el-text-color-secondary)] mt-1">
-            实时聚合销售收款、售后退款、采购支出与预算执行数据
+            实时聚合销售收款、已完成退款流出、采购支出与预算执行数据
             {data?.updatedAt ? ` · 更新于 ${formatDateTime(data.updatedAt)}` : ""}
           </p>
         </div>
@@ -387,7 +475,7 @@ export default function AdminFinancePage() {
                 key={opt.value}
                 type="button"
                 onClick={() => setRange(opt.value)}
-                className={`px-3 py-1.5 text-xs rounded-md font-medium transition ${
+                className={`px-3 py-1.5 text-xs rounded-md font-medium whitespace-nowrap transition ${
                   range === opt.value
                     ? "bg-[#1677ff] text-white shadow-sm"
                     : "text-[var(--el-text-color-regular)] hover:text-[var(--el-text-color-primary)]"
@@ -402,7 +490,7 @@ export default function AdminFinancePage() {
             type="button"
             onClick={() => loadFinance(range, ledgerType, appliedSearch, true)}
             disabled={refreshing}
-            className="inline-flex items-center gap-1.5 text-xs px-3 py-2 rounded-lg border font-medium transition hover:border-[#1677ff] hover:text-[#1677ff] disabled:opacity-60"
+            className="inline-flex items-center gap-1.5 text-xs px-3 py-2 rounded-lg border font-medium whitespace-nowrap transition hover:border-[#1677ff] hover:text-[#1677ff] disabled:opacity-60"
             style={{
               backgroundColor: "var(--el-bg-color)",
               borderColor: "var(--el-border-color-light)",
@@ -416,7 +504,7 @@ export default function AdminFinancePage() {
           <button
             type="button"
             onClick={exportLedgerCsv}
-            className="inline-flex items-center gap-1.5 text-xs px-3 py-2 rounded-lg bg-[#1677ff] hover:bg-blue-600 text-white font-medium transition shadow-sm"
+            className="inline-flex items-center gap-1.5 text-xs px-3 py-2 rounded-lg bg-[#1677ff] hover:bg-blue-600 text-white font-medium whitespace-nowrap transition shadow-sm"
           >
             <Download className="w-3.5 h-3.5" />
             导出流水 CSV
@@ -429,8 +517,8 @@ export default function AdminFinancePage() {
         <div
           className={`saas-card px-4 py-2.5 text-xs font-medium flex items-center justify-between ${
             toast.type === "success"
-              ? "border-emerald-300 dark:border-emerald-700 text-emerald-700 dark:text-emerald-300"
-              : "border-rose-300 dark:border-rose-700 text-rose-700 dark:text-rose-300"
+              ? "border-emerald-500/40 text-emerald-500"
+              : "border-rose-500/40 text-rose-500"
           }`}
         >
           <span>{toast.text}</span>
@@ -441,7 +529,7 @@ export default function AdminFinancePage() {
       )}
 
       {errorMsg && (
-        <div className="saas-card p-3 border-rose-300 dark:border-rose-800 flex items-center justify-between text-xs text-rose-600 dark:text-rose-400">
+        <div className="saas-card p-3 border-rose-500/40 flex items-center justify-between text-xs text-rose-500">
           <span>{errorMsg}</span>
           <button
             type="button"
@@ -460,14 +548,24 @@ export default function AdminFinancePage() {
           <div className="text-xl font-bold text-[var(--el-text-color-primary)] mt-1">
             {data ? formatCurrency(data.summary.totalRevenue) : "—"}
           </div>
-          <div className="text-xs text-emerald-600 dark:text-emerald-400 mt-1">
+          <div
+            className={`text-xs mt-1 ${
+              (data?.summary.grossProfit ?? 0) < 0 ? "text-rose-500" : "text-emerald-500"
+            }`}
+          >
             毛利 {data ? formatCurrency(data.summary.grossProfit) : "—"}
           </div>
         </div>
 
         <div className="saas-card p-4">
           <div className="text-xs text-[var(--el-text-color-secondary)]">综合毛利率</div>
-          <div className="text-xl font-bold text-emerald-600 dark:text-emerald-400 mt-1">
+          <div
+            className={`text-xl font-bold mt-1 ${
+              (data?.summary.grossMargin ?? 0) < 0
+                ? "text-rose-500"
+                : "text-emerald-500"
+            }`}
+          >
             {data ? `${data.summary.grossMargin.toFixed(2)}%` : "—"}
           </div>
           <div className="text-xs text-[var(--el-text-color-secondary)] mt-1">
@@ -477,11 +575,11 @@ export default function AdminFinancePage() {
 
         <div className="saas-card p-4">
           <div className="text-xs text-[var(--el-text-color-secondary)]">待核销应收账款</div>
-          <div className="text-xl font-bold text-amber-600 dark:text-amber-400 mt-1">
+          <div className="text-xl font-bold text-amber-500 mt-1">
             {data ? formatCurrency(data.summary.receivableTotal) : "—"}
           </div>
-          <div className="text-xs text-rose-500 dark:text-rose-400 mt-1">
-            售后退款 {data ? formatCurrency(data.summary.totalRefund) : "—"}
+          <div className="text-xs text-amber-500 mt-1">
+            待审退款负债 {data ? `${formatCurrency(data.summary.pendingRefundAmount, false)} (${data.summary.pendingRefundCount}笔)` : "—"}
           </div>
         </div>
 
@@ -491,13 +589,14 @@ export default function AdminFinancePage() {
             className={`text-xl font-bold mt-1 ${
               (data?.summary.netCashFlow ?? 0) >= 0
                 ? "text-[#1677ff]"
-                : "text-rose-600 dark:text-rose-400"
+                : "text-rose-500"
             }`}
           >
             {data ? formatCurrency(data.summary.netCashFlow) : "—"}
           </div>
           <div className="text-xs text-[var(--el-text-color-secondary)] mt-1">
-            采购支出 {data ? formatCurrency(data.summary.purchaseOutflow) : "—"}
+            已退 {data ? formatCurrency(data.summary.completedRefund, false) : "—"} · 采购{" "}
+            {data ? formatCurrency(data.summary.purchaseOutflow, false) : "—"}
           </div>
         </div>
       </div>
@@ -530,7 +629,7 @@ export default function AdminFinancePage() {
               <button
                 type="button"
                 onClick={() => setStructureMode("category")}
-                className={`px-2 py-0.5 rounded transition ${
+                className={`px-2 py-0.5 rounded whitespace-nowrap transition ${
                   structureMode === "category"
                     ? "bg-[#1677ff] text-white"
                     : "text-[var(--el-text-color-regular)]"
@@ -541,7 +640,7 @@ export default function AdminFinancePage() {
               <button
                 type="button"
                 onClick={() => setStructureMode("channel")}
-                className={`px-2 py-0.5 rounded transition ${
+                className={`px-2 py-0.5 rounded whitespace-nowrap transition ${
                   structureMode === "channel"
                     ? "bg-[#1677ff] text-white"
                     : "text-[var(--el-text-color-regular)]"
@@ -552,14 +651,11 @@ export default function AdminFinancePage() {
             </div>
           </div>
           <DonutChart
-            segments={
-              structureSegments.length
-                ? structureSegments
-                : [{ label: "暂无营收", value: 1, color: "#94a3b8" }]
-            }
+            segments={structureSegments}
             centerLabel={structureMode === "category" ? "品类数" : "渠道数"}
             centerValue={`${structureSegments.length} 项`}
             valueFormatter={(v) => formatCurrency(v, false)}
+            emptyText="当前时间范围内暂无营收分布数据"
           />
         </div>
 
@@ -637,7 +733,9 @@ export default function AdminFinancePage() {
           <div className="space-y-3 text-xs">
             <div className="p-3 rounded-lg bg-[var(--el-fill-color-light)] space-y-1.5">
               <div className="flex items-center justify-between">
-                <span className="text-[var(--el-text-color-secondary)]">期间费用执行率</span>
+                <span className="text-[var(--el-text-color-secondary)]">
+                  期间费用执行率 ({data?.expenseAndInvoice.activePeriod || getCurrentLocalPeriod()})
+                </span>
                 <span className="font-bold text-[#1677ff]">
                   {data ? `${data.expenseAndInvoice.expenseExecutionRate.toFixed(1)}%` : "—"}
                 </span>
@@ -658,14 +756,14 @@ export default function AdminFinancePage() {
 
             <div className="flex items-center justify-between py-1 border-b border-[var(--el-border-color-light)]">
               <span className="text-[var(--el-text-color-regular)]">销项已开票 ({data?.expenseAndInvoice.outputInvoiceCount ?? 0}单)</span>
-              <span className="font-semibold text-emerald-600 dark:text-emerald-400">
+              <span className="font-semibold text-emerald-500">
                 {data ? formatCurrency(data.expenseAndInvoice.outputInvoiceAmount, false) : "—"}
               </span>
             </div>
 
             <div className="flex items-center justify-between py-1 border-b border-[var(--el-border-color-light)]">
               <span className="text-[var(--el-text-color-regular)]">待开票订单 ({data?.expenseAndInvoice.pendingInvoiceCount ?? 0}单)</span>
-              <span className="font-semibold text-amber-600 dark:text-amber-400">
+              <span className="font-semibold text-amber-500">
                 {data ? formatCurrency(data.expenseAndInvoice.pendingInvoiceAmount, false) : "—"}
               </span>
             </div>
@@ -693,8 +791,13 @@ export default function AdminFinancePage() {
           </div>
           <button
             type="button"
-            onClick={() => setShowAddBudget((v) => !v)}
-            className="inline-flex items-center gap-1 text-xs px-3 py-1.5 rounded-lg border font-medium transition hover:border-[#1677ff] hover:text-[#1677ff]"
+            onClick={() => {
+              setShowAddBudget((v) => {
+                if (!v) setNewPeriod(getCurrentLocalPeriod());
+                return !v;
+              });
+            }}
+            className="inline-flex items-center gap-1 text-xs px-3 py-1.5 rounded-lg border font-medium whitespace-nowrap transition hover:border-[#1677ff] hover:text-[#1677ff]"
             style={{
               backgroundColor: "var(--el-bg-color)",
               borderColor: "var(--el-border-color-light)",
@@ -709,16 +812,32 @@ export default function AdminFinancePage() {
         {showAddBudget && (
           <form
             onSubmit={handleAddBudget}
-            className="p-3.5 rounded-lg border grid grid-cols-1 sm:grid-cols-4 gap-3 items-end text-xs"
+            className="p-3.5 rounded-lg border grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-3 items-end text-xs"
             style={{
               backgroundColor: "var(--el-fill-color-light)",
               borderColor: "var(--el-border-color-light)",
             }}
           >
             <label className="space-y-1">
+              <span className="text-[var(--el-text-color-secondary)]">账期 (YYYY-MM)</span>
+              <input
+                type="month"
+                required
+                value={newPeriod}
+                onChange={(e) => setNewPeriod(e.target.value)}
+                className="w-full px-2.5 py-1.5 rounded-md border text-xs outline-none focus:border-[#1677ff]"
+                style={{
+                  backgroundColor: "var(--el-bg-color)",
+                  borderColor: "var(--el-border-color-light)",
+                  color: "var(--el-text-color-primary)",
+                }}
+              />
+            </label>
+            <label className="space-y-1">
               <span className="text-[var(--el-text-color-secondary)]">科目名称</span>
               <input
                 type="text"
+                required
                 value={newSubject}
                 onChange={(e) => setNewSubject(e.target.value)}
                 placeholder="例如：研发费用"
@@ -736,6 +855,7 @@ export default function AdminFinancePage() {
                 type="number"
                 step="0.01"
                 min="0"
+                required
                 value={newBudgetAmt}
                 onChange={(e) => setNewBudgetAmt(e.target.value)}
                 placeholder="100.00"
@@ -753,6 +873,7 @@ export default function AdminFinancePage() {
                 type="number"
                 step="0.01"
                 min="0"
+                required
                 value={newActualAmt}
                 onChange={(e) => setNewActualAmt(e.target.value)}
                 placeholder="0.00"
@@ -804,7 +925,7 @@ export default function AdminFinancePage() {
                           min="0"
                           aria-label={`${b.subject}预算金额`}
                           value={editBudgetVal}
-                          onChange={(e) => setEditBudgetVal(e.target.value)}
+                          onChange={(e) => handleEditBudgetInputChange(e.target.value)}
                           className="w-24 px-2 py-1 rounded border text-xs outline-none focus:border-[#1677ff]"
                           style={{
                             backgroundColor: "var(--el-bg-color)",
@@ -824,7 +945,7 @@ export default function AdminFinancePage() {
                           min="0"
                           aria-label={`${b.subject}实际金额`}
                           value={editActualVal}
-                          onChange={(e) => setEditActualVal(e.target.value)}
+                          onChange={(e) => handleEditActualInputChange(e.target.value)}
                           className="w-24 px-2 py-1 rounded border text-xs outline-none focus:border-[#1677ff]"
                           style={{
                             backgroundColor: "var(--el-bg-color)",
@@ -840,7 +961,7 @@ export default function AdminFinancePage() {
                     </td>
                     <td
                       className={`p-3 font-medium ${
-                        b.diff >= 0 ? "text-emerald-600 dark:text-emerald-400" : "text-rose-500 dark:text-rose-400"
+                        b.diff >= 0 ? "text-emerald-500" : "text-rose-500"
                       }`}
                     >
                       {b.diff >= 0 ? "+" : ""}
@@ -896,16 +1017,16 @@ export default function AdminFinancePage() {
           <div className="flex items-center gap-2">
             <FileSpreadsheet className="w-4 h-4 text-[#1677ff]" />
             <h3 className="text-sm font-semibold text-[var(--el-text-color-primary)]">
-              交易流水明细（实时聚合 Order 收款 / AfterSale 退款 / 采购支出）
+              交易流水明细（实收 Order / 已完成退款 / 采购支出）
             </h3>
           </div>
 
           <div className="flex flex-wrap items-center gap-2 text-xs">
-            <span className="px-2.5 py-1 rounded-md bg-emerald-50 text-emerald-700 dark:bg-emerald-950/50 dark:text-emerald-300 font-medium">
+            <span className="px-2.5 py-1 rounded-md bg-emerald-500/15 text-emerald-500 font-medium">
               收入：{data ? formatCurrency(data.ledgerSummary.totalIn) : "—"}
             </span>
-            <span className="px-2.5 py-1 rounded-md bg-rose-50 text-rose-700 dark:bg-rose-950/50 dark:text-rose-300 font-medium">
-              支出：{data ? formatCurrency(data.ledgerSummary.totalOut) : "—"}
+            <span className="px-2.5 py-1 rounded-md bg-rose-500/15 text-rose-500 font-medium">
+              实付支出：{data ? formatCurrency(data.ledgerSummary.totalOut) : "—"}
             </span>
             <span className="px-2.5 py-1 rounded-md bg-[var(--el-fill-color-light)] text-[var(--el-text-color-primary)] font-semibold">
               净额：{data ? formatCurrency(data.ledgerSummary.netAmount) : "—"}
@@ -921,7 +1042,7 @@ export default function AdminFinancePage() {
                 key={tab.value}
                 type="button"
                 onClick={() => setLedgerType(tab.value)}
-                className={`px-3 py-1.5 rounded-lg text-xs font-medium transition ${
+                className={`px-3 py-1.5 rounded-lg text-xs font-medium whitespace-nowrap transition ${
                   ledgerType === tab.value
                     ? "bg-[#1677ff] text-white"
                     : "bg-[var(--el-fill-color-light)] text-[var(--el-text-color-regular)] hover:text-[var(--el-text-color-primary)]"
@@ -1010,10 +1131,10 @@ export default function AdminFinancePage() {
                       <span
                         className={`px-2 py-0.5 rounded text-[11px] font-medium ${
                           row.txType === "INCOME"
-                            ? "bg-emerald-50 text-emerald-700 dark:bg-emerald-950/50 dark:text-emerald-300"
+                            ? "bg-emerald-500/15 text-emerald-500"
                             : row.txType === "REFUND"
-                            ? "bg-rose-50 text-rose-700 dark:bg-rose-950/50 dark:text-rose-300"
-                            : "bg-amber-50 text-amber-700 dark:bg-amber-950/50 dark:text-amber-300"
+                            ? "bg-rose-500/15 text-rose-500"
+                            : "bg-amber-500/15 text-amber-500"
                         }`}
                       >
                         {row.txTypeLabel}
@@ -1025,8 +1146,8 @@ export default function AdminFinancePage() {
                     <td
                       className={`p-3 font-semibold whitespace-nowrap ${
                         row.direction === "IN"
-                          ? "text-emerald-600 dark:text-emerald-400"
-                          : "text-rose-500 dark:text-rose-400"
+                          ? "text-emerald-500"
+                          : "text-rose-500"
                       }`}
                     >
                       {row.direction === "IN" ? "+" : "-"}

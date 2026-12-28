@@ -1,6 +1,6 @@
 "use client";
 
-import React, { useCallback, useEffect, useMemo, useState } from "react";
+import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import Link from "next/link";
 import {
   AlertTriangle,
@@ -48,6 +48,7 @@ interface DashboardData {
     receivable: number;
     totalOrders: number;
     totalRefund: number;
+    pendingRefundAmount: number;
     grossMargin: number;
     netSales: number;
   };
@@ -107,29 +108,29 @@ const PENDING_TABS: Array<{ key: PendingTab; label: string }> = [
 ];
 
 const QUICK_LINKS = [
-  { label: "新增销售订单", href: "/admin/orders", icon: ClipboardList, bg: "bg-blue-50 text-blue-600 dark:bg-blue-950/60 dark:text-blue-400" },
-  { label: "新增采购订单", href: "/admin/procurement", icon: ShoppingCart, bg: "bg-emerald-50 text-emerald-600 dark:bg-emerald-950/60 dark:text-emerald-400" },
-  { label: "商品资料", href: "/admin/products", icon: Package, bg: "bg-amber-50 text-amber-600 dark:bg-amber-950/60 dark:text-amber-400" },
-  { label: "售后审核", href: "/admin/after-sales", icon: FileText, bg: "bg-rose-50 text-rose-600 dark:bg-rose-950/60 dark:text-rose-400" },
-  { label: "库存查询", href: "/admin/inventory", icon: Box, bg: "bg-teal-50 text-teal-600 dark:bg-teal-950/60 dark:text-teal-400" },
-  { label: "应收应付", href: "/admin/finance", icon: CreditCard, bg: "bg-indigo-50 text-indigo-600 dark:bg-indigo-950/60 dark:text-indigo-400" },
-  { label: "营销评价", href: "/admin/marketing", icon: Users, bg: "bg-purple-50 text-purple-600 dark:bg-purple-950/60 dark:text-purple-400" },
-  { label: "AI 配置", href: "/admin/settings", icon: Wallet, bg: "bg-sky-50 text-sky-600 dark:bg-sky-950/60 dark:text-sky-400" },
+  { label: "新增销售订单", href: "/admin/orders", icon: ClipboardList, bg: "bg-blue-500/15 text-blue-500" },
+  { label: "新增采购订单", href: "/admin/procurement", icon: ShoppingCart, bg: "bg-emerald-500/15 text-emerald-500" },
+  { label: "商品资料", href: "/admin/products", icon: Package, bg: "bg-amber-500/15 text-amber-500" },
+  { label: "售后审核", href: "/admin/after-sales", icon: FileText, bg: "bg-rose-500/15 text-rose-500" },
+  { label: "库存查询", href: "/admin/inventory", icon: Box, bg: "bg-teal-500/15 text-teal-500" },
+  { label: "应收应付", href: "/admin/finance", icon: CreditCard, bg: "bg-indigo-500/15 text-indigo-500" },
+  { label: "营销评价", href: "/admin/marketing", icon: Users, bg: "bg-purple-500/15 text-purple-500" },
+  { label: "AI 配置", href: "/admin/settings", icon: Wallet, bg: "bg-sky-500/15 text-sky-500" },
 ];
 
 const BADGE_STYLES: Record<PendingBusinessItem["badgeTone"], string> = {
-  amber: "bg-amber-50 text-amber-700 border-amber-200 dark:bg-amber-950/50 dark:text-amber-300 dark:border-amber-800/60",
-  blue: "bg-blue-50 text-blue-700 border-blue-200 dark:bg-blue-950/50 dark:text-blue-300 dark:border-blue-800/60",
-  rose: "bg-rose-50 text-rose-700 border-rose-200 dark:bg-rose-950/50 dark:text-rose-300 dark:border-rose-800/60",
-  indigo: "bg-indigo-50 text-indigo-700 border-indigo-200 dark:bg-indigo-950/50 dark:text-indigo-300 dark:border-indigo-800/60",
-  emerald: "bg-emerald-50 text-emerald-700 border-emerald-200 dark:bg-emerald-950/50 dark:text-emerald-300 dark:border-emerald-800/60",
+  amber: "bg-amber-500/15 text-amber-500 border-amber-500/30",
+  blue: "bg-blue-500/15 text-blue-500 border-blue-500/30",
+  rose: "bg-rose-500/15 text-rose-500 border-rose-500/30",
+  indigo: "bg-indigo-500/15 text-indigo-500 border-indigo-500/30",
+  emerald: "bg-emerald-500/15 text-emerald-500 border-emerald-500/30",
 };
 
 const CATEGORY_PILL: Record<PendingBusinessItem["category"], string> = {
-  procurement: "bg-emerald-500/15 text-emerald-600 dark:text-emerald-400",
-  sales: "bg-blue-500/15 text-blue-600 dark:text-blue-400",
-  afterSale: "bg-rose-500/15 text-rose-600 dark:text-rose-400",
-  inventory: "bg-amber-500/15 text-amber-600 dark:text-amber-400",
+  procurement: "bg-emerald-500/15 text-emerald-500",
+  sales: "bg-blue-500/15 text-blue-500",
+  afterSale: "bg-rose-500/15 text-rose-500",
+  inventory: "bg-amber-500/15 text-amber-500",
 };
 
 export default function AdminDashboardPage() {
@@ -140,7 +141,16 @@ export default function AdminDashboardPage() {
   const [refreshing, setRefreshing] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
 
+  // 防止快速切换时间范围时旧请求晚于新请求返回并覆盖状态
+  const requestIdRef = useRef(0);
+  const abortControllerRef = useRef<AbortController | null>(null);
+
   const loadDashboard = useCallback(async (selectedRange: TimeRange, isManualRefresh = false) => {
+    abortControllerRef.current?.abort();
+    const controller = new AbortController();
+    abortControllerRef.current = controller;
+    const reqId = ++requestIdRef.current;
+
     if (isManualRefresh) {
       setRefreshing(true);
     } else {
@@ -148,22 +158,32 @@ export default function AdminDashboardPage() {
     }
     setErrorMsg(null);
     try {
-      const res = await fetch(`/api/dashboard?range=${selectedRange}`, { cache: "no-store" });
+      const res = await fetch(`/api/dashboard?range=${selectedRange}`, {
+        cache: "no-store",
+        signal: controller.signal,
+      });
       const json = await res.json();
+      if (reqId !== requestIdRef.current) return;
       if (!res.ok) {
         throw new Error(json?.error || "工作台数据加载失败");
       }
       setData(json);
     } catch (err) {
+      if (controller.signal.aborted || reqId !== requestIdRef.current) return;
       setErrorMsg(err instanceof Error ? err.message : "网络异常，请重试");
     } finally {
-      setLoading(false);
-      setRefreshing(false);
+      if (reqId === requestIdRef.current) {
+        setLoading(false);
+        setRefreshing(false);
+      }
     }
   }, []);
 
   useEffect(() => {
     loadDashboard(range, false);
+    return () => {
+      abortControllerRef.current?.abort();
+    };
   }, [range, loadDashboard]);
 
   const openAi = () => window.dispatchEvent(new CustomEvent("open-ai-assistant"));
@@ -175,7 +195,10 @@ export default function AdminDashboardPage() {
       title: `销售金额 (${rangeLabel})`,
       value: data ? formatCurrency(data.kpis.totalSales) : "—",
       subtext: data ? `综合毛利率 ${data.kpis.grossMargin.toFixed(1)}% · 共 ${data.kpis.totalOrders} 笔` : "加载中...",
-      subTone: "text-emerald-600 dark:text-emerald-400",
+      subTone:
+        data && data.kpis.grossMargin < 0
+          ? "text-rose-500"
+          : "text-emerald-500",
       iconBg: "bg-[#1677ff]",
       icon: ShoppingCart,
     },
@@ -195,16 +218,18 @@ export default function AdminDashboardPage() {
         : "加载中...",
       subTone:
         data && data.stockAlerts.outOfStockCount > 0
-          ? "text-rose-500 dark:text-rose-400"
-          : "text-amber-600 dark:text-amber-400",
+          ? "text-rose-500"
+          : "text-amber-500",
       iconBg: "bg-amber-500",
       icon: Box,
     },
     {
       title: "待核销应收账款",
       value: data ? formatCurrency(data.kpis.receivable) : "—",
-      subtext: data ? `本期退款 ${formatCurrency(data.kpis.totalRefund)}` : "加载中...",
-      subTone: "text-blue-600 dark:text-blue-400",
+      subtext: data
+        ? `已退 ${formatCurrency(data.kpis.totalRefund, false)} · 待审退款 ${formatCurrency(data.kpis.pendingRefundAmount, false)}`
+        : "加载中...",
+      subTone: "text-blue-500",
       iconBg: "bg-blue-500",
       icon: Wallet,
     },
@@ -253,7 +278,7 @@ export default function AdminDashboardPage() {
                     key={opt.value}
                     type="button"
                     onClick={() => setRange(opt.value)}
-                    className={`px-3 py-1.5 text-xs rounded-md font-medium transition ${
+                    className={`px-3 py-1.5 text-xs rounded-md font-medium whitespace-nowrap transition ${
                       active
                         ? "bg-[#1677ff] text-white shadow-sm"
                         : "text-[var(--el-text-color-regular)] hover:text-[var(--el-text-color-primary)]"
@@ -270,7 +295,7 @@ export default function AdminDashboardPage() {
               type="button"
               onClick={() => loadDashboard(range, true)}
               disabled={refreshing}
-              className="inline-flex items-center gap-1.5 text-xs px-3 py-2 rounded-lg border font-medium transition hover:border-[#1677ff] hover:text-[#1677ff] disabled:opacity-60"
+              className="inline-flex items-center gap-1.5 text-xs px-3 py-2 rounded-lg border font-medium whitespace-nowrap transition hover:border-[#1677ff] hover:text-[#1677ff] disabled:opacity-60"
               style={{
                 backgroundColor: "var(--el-bg-color)",
                 borderColor: "var(--el-border-color-light)",
@@ -283,7 +308,7 @@ export default function AdminDashboardPage() {
 
             <Link
               href="/store"
-              className="inline-flex items-center gap-1.5 text-xs px-3 py-2 rounded-lg border font-medium transition hover:border-[#1677ff] hover:text-[#1677ff]"
+              className="inline-flex items-center gap-1.5 text-xs px-3 py-2 rounded-lg border font-medium whitespace-nowrap transition hover:border-[#1677ff] hover:text-[#1677ff]"
               style={{
                 backgroundColor: "var(--el-bg-color)",
                 borderColor: "var(--el-border-color-light)",
@@ -298,7 +323,7 @@ export default function AdminDashboardPage() {
 
         {/* 错误提示条 */}
         {errorMsg && (
-          <div className="saas-card p-3 border-rose-300 dark:border-rose-800 flex items-center justify-between gap-3 text-xs text-rose-600 dark:text-rose-400">
+          <div className="saas-card p-3 border-rose-500/40 flex items-center justify-between gap-3 text-xs text-rose-500">
             <span>{errorMsg}</span>
             <button
               type="button"
@@ -393,13 +418,13 @@ export default function AdminDashboardPage() {
                   <AlertTriangle className="w-3.5 h-3.5 text-rose-500" />
                   缺货商品
                 </span>
-                <span className="font-bold text-rose-600 dark:text-rose-400">
+                <span className="font-bold text-rose-500">
                   {data?.stockAlerts.outOfStockCount ?? 0} 个
                 </span>
               </Link>
               <Link href="/admin/inventory" className="flex items-center justify-between hover:opacity-80">
                 <span className="text-[var(--el-text-color-regular)]">临期/滞销关注</span>
-                <span className="font-bold text-blue-600 dark:text-blue-400">
+                <span className="font-bold text-blue-500">
                   {data?.stockAlerts.expiringCount ?? 0} 个
                 </span>
               </Link>
@@ -421,7 +446,7 @@ export default function AdminDashboardPage() {
                       key={tab.key}
                       type="button"
                       onClick={() => setActiveTab(tab.key)}
-                      className={`px-2.5 py-1 rounded-md text-xs font-medium transition inline-flex items-center gap-1 ${
+                      className={`px-2.5 py-1 rounded-md text-xs font-medium whitespace-nowrap transition inline-flex items-center gap-1 ${
                         active
                           ? "bg-[#1677ff] text-white"
                           : "bg-[var(--el-fill-color-light)] text-[var(--el-text-color-regular)] hover:text-[var(--el-text-color-primary)]"
@@ -588,25 +613,25 @@ export default function AdminDashboardPage() {
           <div className="space-y-2.5 text-xs">
             <Link href="/admin/orders" className="flex items-center justify-between py-1 hover:text-[#1677ff]">
               <span className="text-[var(--el-text-color-regular)]">销售订单待发货</span>
-              <span className="px-2 py-0.5 rounded-full bg-rose-50 text-rose-600 dark:bg-rose-950/60 dark:text-rose-300 font-semibold">
+              <span className="px-2 py-0.5 rounded-full bg-rose-500/15 text-rose-500 font-semibold">
                 {data?.pendingTasks.ordersToShip ?? 0}
               </span>
             </Link>
             <Link href="/admin/after-sales" className="flex items-center justify-between py-1 hover:text-[#1677ff]">
               <span className="text-[var(--el-text-color-regular)]">售后退款待审核</span>
-              <span className="px-2 py-0.5 rounded-full bg-amber-50 text-amber-600 dark:bg-amber-950/60 dark:text-amber-300 font-semibold">
+              <span className="px-2 py-0.5 rounded-full bg-amber-500/15 text-amber-500 font-semibold">
                 {data?.pendingTasks.afterSalesPending ?? 0}
               </span>
             </Link>
             <Link href="/admin/procurement" className="flex items-center justify-between py-1 hover:text-[#1677ff]">
               <span className="text-[var(--el-text-color-regular)]">采购订单待到货</span>
-              <span className="px-2 py-0.5 rounded-full bg-blue-50 text-blue-600 dark:bg-blue-950/60 dark:text-blue-300 font-semibold">
+              <span className="px-2 py-0.5 rounded-full bg-blue-500/15 text-blue-500 font-semibold">
                 {data?.pendingTasks.poToArrive ?? 0}
               </span>
             </Link>
             <Link href="/admin/orders" className="flex items-center justify-between py-1 hover:text-[#1677ff]">
               <span className="text-[var(--el-text-color-regular)]">销售大单待审核</span>
-              <span className="px-2 py-0.5 rounded-full bg-purple-50 text-purple-600 dark:bg-purple-950/60 dark:text-purple-300 font-semibold">
+              <span className="px-2 py-0.5 rounded-full bg-purple-500/15 text-purple-500 font-semibold">
                 {data?.pendingTasks.ordersToAudit ?? 0}
               </span>
             </Link>

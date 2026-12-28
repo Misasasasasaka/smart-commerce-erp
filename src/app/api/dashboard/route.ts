@@ -97,8 +97,12 @@ export async function GET(req: NextRequest) {
     const totalPurchase = sumAmounts(
       scopedPOs.filter((p) => p.status !== "CLOSED").map((p) => p.amount)
     );
+    // 统一退款口径：仅 COMPLETED 计入已发生退款支出；PENDING 单独作为待审核负债/待办
     const totalRefund = sumAmounts(
-      scopedAfterSales.filter((a) => a.status !== "REJECTED").map((a) => a.refundAmount)
+      scopedAfterSales.filter((a) => a.status === "COMPLETED").map((a) => a.refundAmount)
+    );
+    const pendingRefundAmount = sumAmounts(
+      scopedAfterSales.filter((a) => a.status === "PENDING").map((a) => a.refundAmount)
     );
 
     // 实时库存资产估值（整数分累加）
@@ -116,7 +120,7 @@ export async function GET(req: NextRequest) {
         .map((o) => o.totalAmount)
     );
 
-    // 计算时间范围内的真实毛利率
+    // 计算时间范围内的真实毛利率（保留负值）
     let scopedCostCents = 0;
     for (const order of validScopedOrders) {
       for (const item of order.items) {
@@ -130,7 +134,7 @@ export async function GET(req: NextRequest) {
     const scopedCost = fromCents(scopedCostCents);
     const grossMargin = totalSales > 0 ? safePercent(totalSales - scopedCost, totalSales) : 0;
 
-    // 真实分桶销售趋势（柱：销售额元，线：毛利率%）
+    // 真实分桶销售趋势（柱：销售额元，线：毛利率%，完整保留负毛利率）
     const salesTrend = buckets.map((bucket) => {
       const bucketOrders = validScopedOrders.filter(
         (o) => o.createdAt >= bucket.start && o.createdAt <= bucket.end
@@ -262,6 +266,7 @@ export async function GET(req: NextRequest) {
         receivable,
         totalOrders: scopedOrders.length,
         totalRefund,
+        pendingRefundAmount,
         grossMargin,
         netSales: round2(totalSales - totalRefund),
       },
