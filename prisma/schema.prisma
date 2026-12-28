@@ -1,0 +1,201 @@
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "sqlite"
+  url      = env("DATABASE_URL")
+}
+
+// 用户（买家 + 运营/管理员）
+model User {
+  id        String   @id @default(cuid())
+  username  String   @unique
+  nickname  String
+  email     String   @unique
+  role      String   @default("BUYER") // BUYER | OPERATOR | ADMIN
+  region    String   @default("华东区")
+  avatar    String?
+  createdAt DateTime @default(now())
+
+  orders     Order[]
+  afterSales AfterSale[]
+  reviews    Review[]
+}
+
+// 商品（C 端展示 + B 端商品管理 + 库存关联）
+model Product {
+  id            String   @id @default(cuid())
+  skuCode       String   @unique
+  name          String
+  category      String
+  spec          String   // 例：白色/40码、米白/L码
+  warehouse     String   @default("主仓库")
+  price         Float
+  originalPrice Float
+  costPrice     Float    @default(0)
+  stock         Int      @default(0)
+  safetyStock   Int      @default(100)
+  unit          String   @default("件")
+  totalSales    Int      @default(0)
+  status        String   @default("ON_SALE") // ON_SALE | OFF_SALE | VIOLATION | PENDING_AUDIT | AUDIT_FAILED | AUDIT_PASSED
+  imageEmoji    String   @default("🛍️")
+  description   String   @default("")
+  createdAt     DateTime @default(now())
+  updatedAt     DateTime @updatedAt
+
+  orderItems OrderItem[]
+  reviews    Review[]
+}
+
+// 销售订单（C 端下单 -> B 端履约）
+model Order {
+  id             String   @id @default(cuid())
+  orderNo        String   @unique
+  userId         String
+  user           User     @relation(fields: [userId], references: [id])
+  customerName   String
+  region         String   @default("华东区")
+  channel        String   @default("线上商城") // 线上商城 | 移动端 | 线下门店 | 合作渠道
+  paymentMethod  String   @default("微信支付") // 微信支付 | 支付宝 | 银行卡
+  totalAmount    Float
+  status         String   @default("PENDING_SHIP") // PENDING_AUDIT | PENDING_CONFIRM | PENDING_SHIP | PARTIAL_SHIPPED | COMPLETED | CLOSED
+  salesRep       String   @default("线上自营")
+  shippingAddr   String   @default("上海市浦东新区张江高科技园区")
+  trackingNo     String?
+  createdAt      DateTime @default(now())
+  updatedAt      DateTime @updatedAt
+
+  items      OrderItem[]
+  afterSales AfterSale[]
+}
+
+model OrderItem {
+  id          String  @id @default(cuid())
+  orderId     String
+  order       Order   @relation(fields: [orderId], references: [id], onDelete: Cascade)
+  productId   String
+  product     Product @relation(fields: [productId], references: [id])
+  productName String
+  spec        String
+  unitPrice   Float
+  quantity    Int
+}
+
+// 售后/退款管理
+model AfterSale {
+  id            String   @id @default(cuid())
+  refundNo      String   @unique
+  orderId       String
+  order         Order    @relation(fields: [orderId], references: [id])
+  userId        String
+  user          User     @relation(fields: [userId], references: [id])
+  productName   String
+  spec          String
+  quantity      Int      @default(1)
+  refundAmount  Float
+  refundType    String   @default("RETURN_REFUND") // REFUND_ONLY | RETURN_REFUND
+  refundChannel String   @default("原路退回")
+  reason        String   @default("尺码/规格不合适")
+  status        String   @default("PENDING") // PENDING | COMPLETED | REJECTED
+  createdAt     DateTime @default(now())
+  updatedAt     DateTime @updatedAt
+}
+
+// 供应商资料
+model Supplier {
+  id           String   @id @default(cuid())
+  name         String   @unique
+  category     String
+  rating       Float    @default(95.0)
+  onTimeRate   Float    @default(96.5)
+  contactName  String
+  contactPhone String
+  createdAt    DateTime @default(now())
+
+  purchaseOrders PurchaseOrder[]
+}
+
+// 采购订单
+model PurchaseOrder {
+  id           String   @id @default(cuid())
+  poNo         String   @unique
+  supplierId   String
+  supplier     Supplier @relation(fields: [supplierId], references: [id])
+  materialName String
+  category     String
+  quantity     Int
+  unit         String   @default("pcs")
+  amount       Float
+  expectedDate String
+  status       String   @default("PENDING_AUDIT") // PENDING_AUDIT | PENDING_ORDER | PURCHASING | ARRIVED | COMPLETED | CLOSED
+  createdAt    DateTime @default(now())
+}
+
+// 仓库库位（支撑 A-E 区 x 01-10 热力图）
+model WarehouseBin {
+  id          String @id @default(cuid())
+  warehouse   String @default("主仓库")
+  zone        String // A区 | B区 | C区 | D区 | E区
+  slot        Int    // 1..10
+  utilization Int    // 0..100 百分比
+  skuCount    Int    @default(0)
+
+  @@unique([warehouse, zone, slot])
+}
+
+// 仓储出入库与盘点任务
+model WarehouseTask {
+  id            String   @id @default(cuid())
+  taskNo        String   @unique
+  type          String   // OUTBOUND | INBOUND | STOCKTAKE
+  partnerName   String
+  priority      String   @default("中") // 高 | 中 | 低
+  status        String   @default("待分拣")
+  plannedTime   String
+  createdAt     DateTime @default(now())
+}
+
+// 财务预算执行科目
+model BudgetItem {
+  id         String @id @default(cuid())
+  period     String @default("2026-12")
+  subject    String
+  budgetAmt  Float  // 万元
+  actualAmt  Float  // 万元
+  yoyPercent Float
+  momPercent Float
+}
+
+// 营销活动与业务进展
+model Campaign {
+  id        String @id @default(cuid())
+  name      String
+  dateRange String
+  progress  Int    @default(0)
+  status    String @default("进行中") // 进行中 | 已完成
+  budget    Float  @default(0)
+}
+
+// 商品评价
+model Review {
+  id        String   @id @default(cuid())
+  productId String
+  product   Product  @relation(fields: [productId], references: [id])
+  userId    String
+  user      User     @relation(fields: [userId], references: [id])
+  rating    Int      @default(5)
+  content   String
+  reply     String?
+  createdAt DateTime @default(now())
+}
+
+// 平台公告与业务动态
+model ActivityLog {
+  id        String   @id @default(cuid())
+  type      String   // ORDER | PURCHASE | STOCK | FINANCE | SYSTEM
+  title     String
+  detail    String
+  timeLabel String
+  createdAt DateTime @default(now())
+}
