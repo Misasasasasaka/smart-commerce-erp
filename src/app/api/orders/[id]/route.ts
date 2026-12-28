@@ -88,12 +88,8 @@ export async function GET(
   try {
     const id = context.params.id;
     const { searchParams } = new URL(req.url);
-    const isBuyerHeader = req.headers.get("x-user-role") === "BUYER";
-    const headerUserId = req.headers.get("x-user-id")?.trim() || "";
-    if (isBuyerHeader && !headerUserId) {
-      return NextResponse.json({ error: "缺少买家身份标识" }, { status: 403 });
-    }
-    const requesterUserId = isBuyerHeader ? headerUserId : searchParams.get("userId")?.trim() || "";
+    // 不信任客户端可伪造的 x-user-role / x-user-id 请求头；真实 sc_session RBAC 鉴权待 PR #7 合入后由 requireAuthAndPermission 统一接管
+    const requesterUserId = searchParams.get("userId")?.trim() || "";
 
     const order = await prisma.order.findUnique({
       where: { id },

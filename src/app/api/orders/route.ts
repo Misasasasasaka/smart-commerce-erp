@@ -48,12 +48,8 @@ export async function GET(req: NextRequest) {
     const paymentMethod = searchParams.get("paymentMethod") || "ALL";
     const region = searchParams.get("region") || "ALL";
     const q = searchParams.get("q")?.trim() || "";
-    const isBuyerHeader = req.headers.get("x-user-role") === "BUYER";
-    const headerUserId = req.headers.get("x-user-id")?.trim() || "";
-    if (isBuyerHeader && !headerUserId) {
-      return NextResponse.json({ error: "缺少买家身份标识" }, { status: 403 });
-    }
-    const buyerScopeId = isBuyerHeader ? headerUserId : searchParams.get("userId")?.trim() || "";
+    // 不信任客户端可伪造的 x-user-role / x-user-id 请求头；真实 sc_session RBAC 鉴权待 PR #7 合入后由 requireAuthAndPermission 统一接管
+    const buyerScopeId = searchParams.get("userId")?.trim() || "";
 
     const where: Record<string, unknown> = {};
     if (buyerScopeId) where.userId = buyerScopeId;

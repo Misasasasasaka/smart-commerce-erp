@@ -21,12 +21,8 @@ export async function GET(req: NextRequest) {
     const status = searchParams.get("status") || "ALL";
     const refundType = searchParams.get("refundType") || "ALL";
     const q = searchParams.get("q")?.trim() || "";
-    const isBuyerHeader = req.headers.get("x-user-role") === "BUYER";
-    const headerUserId = req.headers.get("x-user-id")?.trim() || "";
-    if (isBuyerHeader && !headerUserId) {
-      return NextResponse.json({ error: "缺少买家身份标识" }, { status: 403 });
-    }
-    const buyerScopeId = isBuyerHeader ? headerUserId : searchParams.get("userId")?.trim() || "";
+    // 不信任客户端可伪造的 x-user-role / x-user-id 请求头；真实 sc_session RBAC 鉴权待 PR #7 合入后由 requireAuthAndPermission 统一接管
+    const buyerScopeId = searchParams.get("userId")?.trim() || "";
 
     const where: Record<string, unknown> = {};
     if (buyerScopeId) where.userId = buyerScopeId;
@@ -107,12 +103,8 @@ export async function POST(req: NextRequest) {
       reason?: string;
     };
 
-    const isBuyerHeader = req.headers.get("x-user-role") === "BUYER";
-    const headerUserId = req.headers.get("x-user-id")?.trim() || "";
-    if (isBuyerHeader && !headerUserId) {
-      return NextResponse.json({ error: "缺少买家身份标识" }, { status: 403 });
-    }
-    const requesterUserId = isBuyerHeader ? headerUserId : userId?.trim() || "";
+    // 不信任客户端可伪造的 x-user-role / x-user-id 请求头；真实 sc_session RBAC 鉴权待 PR #7 合入后由 requireAuthAndPermission 统一接管
+    const requesterUserId = userId?.trim() || "";
 
     if (!orderId) {
       return NextResponse.json({ error: "缺少订单 ID" }, { status: 400 });
@@ -383,17 +375,29 @@ export async function PATCH(req: NextRequest) {
             }
 
             // 识别是「单商品明细退款」还是「多商品整单全额退款」
-            const matchedOrderItem =
-              current.order.items.find(
-                (it) => it.productName === current.productName && it.spec === current.spec
-              ) ||
-              current.order.items.find((it) => it.productName === current.productName);
+            const exactMatches = current.order.items.filter(
+              (it) => it.productName === current.productName && it.spec === current.spec
+            );
+            const nameMatches =
+              exactMatches.length > 0
+                ? exactMatches
+                : current.order.items.filter((it) => it.productName === current.productName);
+            const distinctProductIds = new Set(nameMatches.map((it) => it.productId));
 
             const isMultiItemFullRefund =
               current.order.items.length > 1 &&
               isFullOrderRefund &&
-              (!matchedOrderItem ||
+              (nameMatches.length === 0 ||
                 current.refundAmount >= Number((current.order.totalAmount - 0.01).toFixed(2)));
+
+            // 防错品回补：在共享 schema 尚未落盘 orderItemId/productId 前，若订单内存在同名同规格的不同 SKU，拒绝按名称猜测自动回补，交人工核对
+            if (!isMultiItemFullRefund && distinctProductIds.size > 1) {
+              throw new Error(
+                "CONFLICT:订单包含同名同规格的不同 SKU，当前售后记录缺少稳定的 orderItemId/productId 绑定，已拒绝自动回补库存，请人工核对处理"
+              );
+            }
+
+            const matchedOrderItem = nameMatches[0];
 
             const itemsToRestore: Array<{ productId: string; maxOrderQty: number; restoreQty: number }> = [];
 
@@ -420,16 +424,10 @@ export async function PATCH(req: NextRequest) {
                 restoreQty: Math.min(current.quantity, onlyItem.quantity),
               });
             } else {
-              const fallbackProd = await tx.product.findFirst({
-                where: { name: current.productName },
-              });
-              if (fallbackProd) {
-                itemsToRestore.push({
-                  productId: fallbackProd.id,
-                  maxOrderQty: current.quantity,
-                  restoreQty: current.quantity,
-                });
-              }
+              // 严禁按商品名称回查全库猜测 SKU，交人工核对
+              throw new Error(
+                "CONFLICT:当前售后记录缺少稳定的 orderItemId/productId 且无法唯一匹配订单商品明细，已拒绝自动回补库存，请人工核对处理"
+              );
             }
 
             const changeType = current.refundType === "RETURN_REFUND" ? "INBOUND" : "ADJUST";

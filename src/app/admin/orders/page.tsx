@@ -1,6 +1,6 @@
 "use client";
 
-import React, { useCallback, useEffect, useState } from "react";
+import React, { useCallback, useEffect, useRef, useState } from "react";
 import {
   CheckCircle2,
   Download,
@@ -158,12 +158,24 @@ export default function AdminOrdersPage() {
   const [selectedIds, setSelectedIds] = useState<string[]>([]);
   const [feedback, setFeedback] = useState<{ type: "success" | "error"; text: string } | null>(null);
 
-  // 详情抽屉状态
+  // 详情抽屉状态（按 orderId + requestToken 绑定，切换时立即清空旧 detail 并禁用操作）
   const [detailOpen, setDetailOpen] = useState(false);
   const [detailLoading, setDetailLoading] = useState(false);
   const [detail, setDetail] = useState<OrderDetailPayload | null>(null);
+  const [activeOrderId, setActiveOrderId] = useState<string | null>(null);
   const [shipCarrier, setShipCarrier] = useState("顺丰速运");
   const [shipTrackingNo, setShipTrackingNo] = useState("");
+  const activeOrderIdRef = useRef<string | null>(null);
+  const detailRequestTokenRef = useRef<number>(0);
+
+  const closeDetail = useCallback(() => {
+    detailRequestTokenRef.current += 1;
+    activeOrderIdRef.current = null;
+    setActiveOrderId(null);
+    setDetailOpen(false);
+    setDetailLoading(false);
+    setDetail(null);
+  }, []);
 
   const showToast = useCallback((type: "success" | "error", text: string) => {
     setFeedback({ type, text });
@@ -213,27 +225,39 @@ export default function AdminOrdersPage() {
 
   const openDetail = useCallback(
     async (orderId: string) => {
+      const requestToken = ++detailRequestTokenRef.current;
+      activeOrderIdRef.current = orderId;
+      setActiveOrderId(orderId);
+      setDetail(null);
       setDetailOpen(true);
       setDetailLoading(true);
       try {
         const res = await fetch(`/api/orders/${orderId}`);
         const data = await res.json();
+        if (detailRequestTokenRef.current !== requestToken || activeOrderIdRef.current !== orderId) {
+          return;
+        }
         if (!res.ok) {
           showToast("error", data.error || "加载订单详情失败");
-          setDetailOpen(false);
+          closeDetail();
           return;
         }
         setDetail(data);
         setShipCarrier(data.order?.carrier || "顺丰速运");
         setShipTrackingNo(data.order?.trackingNo || "");
       } catch {
+        if (detailRequestTokenRef.current !== requestToken || activeOrderIdRef.current !== orderId) {
+          return;
+        }
         showToast("error", "加载订单详情失败");
-        setDetailOpen(false);
+        closeDetail();
       } finally {
-        setDetailLoading(false);
+        if (detailRequestTokenRef.current === requestToken) {
+          setDetailLoading(false);
+        }
       }
     },
-    [showToast]
+    [showToast, closeDetail]
   );
 
   async function updateSingleStatus(
@@ -702,7 +726,7 @@ export default function AdminOrdersPage() {
       {detailOpen && (
         <div
           className="fixed inset-0 z-50 flex justify-end bg-slate-900/45 backdrop-blur-[1px]"
-          onClick={() => setDetailOpen(false)}
+          onClick={closeDetail}
         >
           <div
             className="w-full max-w-2xl h-full bg-[var(--el-bg-color)] text-[var(--el-text-color-primary)] border-l border-[var(--el-border-color-light)] shadow-2xl flex flex-col"
@@ -731,7 +755,7 @@ export default function AdminOrdersPage() {
               </div>
               <button
                 type="button"
-                onClick={() => setDetailOpen(false)}
+                onClick={closeDetail}
                 className="p-1.5 rounded-lg text-[var(--el-text-color-secondary)] hover:bg-[var(--el-fill-color-light)]"
               >
                 <X className="w-5 h-5" />
@@ -1095,8 +1119,8 @@ export default function AdminOrdersPage() {
               )}
             </div>
 
-            {/* Drawer Footer */}
-            {detail?.order && (
+            {/* Drawer Footer（当前请求订单加载完成前严禁渲染/触发变更按钮） */}
+            {!detailLoading && detail?.order && detail.order.id === activeOrderId && (
               <div className="px-5 py-3.5 border-t border-[var(--el-border-color-light)] flex flex-wrap items-center justify-end gap-2">
                 {(detail.order.status === "PENDING_AUDIT" ||
                   detail.order.status === "PENDING_CONFIRM") && (
@@ -1125,7 +1149,7 @@ export default function AdminOrdersPage() {
                 )}
                 <button
                   type="button"
-                  onClick={() => setDetailOpen(false)}
+                  onClick={closeDetail}
                   className="px-3.5 py-1.5 rounded-lg border border-[var(--el-border-color-light)] text-xs text-[var(--el-text-color-regular)] hover:bg-[var(--el-fill-color-light)]"
                 >
                   关闭抽屉
