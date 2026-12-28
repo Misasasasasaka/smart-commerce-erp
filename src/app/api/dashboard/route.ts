@@ -1,7 +1,9 @@
 import { NextRequest, NextResponse } from "next/server";
 import { prisma } from "@/lib/prisma";
 import {
+  buildCompletedRefundCentsByOrder,
   buildTimeBuckets,
+  computeOrderReceivableCents,
   fromCents,
   getRangeStartDate,
   parseTimeRange,
@@ -114,12 +116,17 @@ export async function GET(req: NextRequest) {
     }
     const inventoryAsset = fromCents(inventoryAssetCents);
 
-    // 真实应收账款：未完成且未关闭的销售订单待核销金额
-    const receivable = sumAmounts(
-      orders
-        .filter((o) => ORDER_PENDING_STATUSES.includes(o.status))
-        .map((o) => o.totalAmount)
-    );
+    // 真实应收账款：未完成且未关闭的销售订单扣除已完成退款后的剩余应收（整数分计算；待审退款不扣减）
+    const completedRefundCentsByOrder = buildCompletedRefundCentsByOrder(afterSales);
+    let receivableCents = 0;
+    for (const o of orders) {
+      if (!ORDER_PENDING_STATUSES.includes(o.status)) continue;
+      receivableCents += computeOrderReceivableCents(
+        o.totalAmount,
+        completedRefundCentsByOrder.get(o.id) || 0
+      );
+    }
+    const receivable = fromCents(receivableCents);
 
     // 计算时间范围内的真实毛利率（保留负值）
     let scopedCostCents = 0;

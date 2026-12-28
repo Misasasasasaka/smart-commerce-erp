@@ -1,7 +1,9 @@
 import { NextRequest, NextResponse } from "next/server";
 import { prisma } from "@/lib/prisma";
 import {
+  buildCompletedRefundCentsByOrder,
   buildTimeBuckets,
+  computeOrderReceivableCents,
   formatNowTimeLabel,
   fromCents,
   getCurrentPeriod,
@@ -59,8 +61,8 @@ const PO_STATUS_LABELS: Record<string, string> = {
   CLOSED: "已关闭",
 };
 
-// 仅已下单/采购中/已到货/已完成的采购单计入实际采购现金流出；待审批/待下单/已关闭不计入实付支出
-const PAID_PO_STATUSES = new Set(["PURCHASING", "ARRIVED", "COMPLETED"]);
+// PurchaseOrder 暂无独立付款状态字段；PURCHASING / ARRIVED / COMPLETED 代表已下单采购额（用于估算现金流，非实付凭证）
+const ORDERED_PO_STATUSES = new Set(["PURCHASING", "ARRIVED", "COMPLETED"]);
 
 const CATEGORY_COLORS = ["#3b82f6", "#10b981", "#f59e0b", "#6366f1", "#ec4899", "#14b8a6"];
 
@@ -135,9 +137,9 @@ export async function GET(req: NextRequest) {
     const pendingScopedAfterSales = afterSales.filter(
       (a) => a.status === "PENDING" && a.createdAt >= rangeStart
     );
-    // 仅已下单/采购中/已到货/已完成的采购单计入实际采购现金流出（排除 PENDING_AUDIT / PENDING_ORDER / CLOSED）
+    // 仅已下单/采购中/已到货/已完成的采购单计入已下单采购额估算（排除 PENDING_AUDIT / PENDING_ORDER / CLOSED；非实付凭证）
     const scopedPOs = purchaseOrders.filter(
-      (p) => p.createdAt >= rangeStart && PAID_PO_STATUSES.has(p.status)
+      (p) => p.createdAt >= rangeStart && ORDERED_PO_STATUSES.has(p.status)
     );
 
     // 1. 交易流水聚合（与净现金流严格一致：Order 有效收款 + COMPLETED 售后退款 + 有效采购支出）
@@ -177,10 +179,10 @@ export async function GET(req: NextRequest) {
         txNo: `FK-${po.poNo}`,
         direction: "OUT" as const,
         txType: "PURCHASE" as const,
-        txTypeLabel: "采购支出",
+        txTypeLabel: "已下单采购额",
         counterparty: po.supplier.name,
         channel: po.category,
-        paymentMethod: "对公转账",
+        paymentMethod: "已下单估算（无付款字段）",
         amount: round2(po.amount),
         status: po.status,
         statusLabel: PO_STATUS_LABELS[po.status] || po.status,
@@ -314,10 +316,19 @@ export async function GET(req: NextRequest) {
         color: CATEGORY_COLORS[idx % CATEGORY_COLORS.length],
       }));
 
-    // 5. 应收账款账龄分析（按全量未完成订单的真实账龄天数分桶）
-    const unsettledOrders = orders.filter(
-      (o) => !["COMPLETED", "CLOSED"].includes(o.status)
-    );
+    // 5. 应收账款账龄分析（扣除已完成退款后的剩余应收，整数分计算；全额退款即使仍为 PENDING_SHIP 也计 0 且不入账龄/催收；待审退款不扣减）
+    const completedRefundCentsByOrder = buildCompletedRefundCentsByOrder(afterSales);
+    const receivableOrders = orders
+      .filter((o) => !["COMPLETED", "CLOSED"].includes(o.status))
+      .map((o) => ({
+        order: o,
+        remainingCents: computeOrderReceivableCents(
+          o.totalAmount,
+          completedRefundCentsByOrder.get(o.id) || 0
+        ),
+      }))
+      .filter((entry) => entry.remainingCents > 0);
+
     const agingBuckets = [
       { range: "0-30天", minDays: 0, maxDays: 30, color: "#10b981", cents: 0, count: 0 },
       { range: "31-60天", minDays: 31, maxDays: 60, color: "#3b82f6", cents: 0, count: 0 },
@@ -326,10 +337,10 @@ export async function GET(req: NextRequest) {
     ];
 
     const msPerDay = 24 * 60 * 60 * 1000;
-    for (const order of unsettledOrders) {
+    for (const { order, remainingCents } of receivableOrders) {
       const ageDays = Math.max(0, Math.floor((now.getTime() - order.createdAt.getTime()) / msPerDay));
       const target = agingBuckets.find((b) => ageDays >= b.minDays && ageDays <= b.maxDays) || agingBuckets[0];
-      target.cents += toCents(order.totalAmount);
+      target.cents += remainingCents;
       target.count += 1;
     }
 
@@ -435,12 +446,12 @@ export async function GET(req: NextRequest) {
       `所选周期内有效销售营收 ¥${totalRevenue.toLocaleString("zh-CN", { minimumFractionDigits: 2 })}，综合毛利率 ${grossMargin.toFixed(2)}%${
         topCategory ? `，核心贡献品类为「${topCategory.label}」（¥${topCategory.value.toLocaleString("zh-CN", { minimumFractionDigits: 2 })}）。` : "。"
       }`,
-      `当前待核销应收账款共 ${unsettledOrders.length} 笔、合计 ¥${receivableTotal.toLocaleString("zh-CN", { minimumFractionDigits: 2 })}${
+      `当前待核销应收账款（已扣减已完成退款）共 ${receivableOrders.length} 笔、合计 ¥${receivableTotal.toLocaleString("zh-CN", { minimumFractionDigits: 2 })}${
         overdueAr > 0
           ? `，其中 61 天以上高风险账龄 ¥${overdueAr.toLocaleString("zh-CN", { minimumFractionDigits: 2 })}，建议优先催收。`
           : "，账龄均在 60 天内，整体回款结构健康。"
       }`,
-      `本期实际已完成退款流出 ¥${completedRefund.toLocaleString("zh-CN", { minimumFractionDigits: 2 })}；另有待审核退款负债 ${pendingRefundCount} 笔（¥${pendingRefundAmount.toLocaleString("zh-CN", { minimumFractionDigits: 2 })}），尚未计入实际现金流出。`,
+      `本期已完成退款 ¥${completedRefund.toLocaleString("zh-CN", { minimumFractionDigits: 2 })}、已下单采购额 ¥${purchaseOutflow.toLocaleString("zh-CN", { minimumFractionDigits: 2 })}（采购单无付款状态字段，净现金流按已下单采购额估算）；另有待审核退款负债 ${pendingRefundCount} 笔（¥${pendingRefundAmount.toLocaleString("zh-CN", { minimumFractionDigits: 2 })}）。`,
       overBudgetExpenses.length > 0
         ? `费用预算预警：${overBudgetExpenses.map((e) => e.subject).join("、")}已超出 ${activePeriod} 预算，建议复核费用审批单。`
         : `${activePeriod} 账期三项期间费用实际执行 ${expenseActualTotal.toFixed(2)} 万元 / 预算 ${expenseBudgetTotal.toFixed(2)} 万元（执行率 ${safePercent(expenseActualTotal, expenseBudgetTotal).toFixed(1)}%），费用控制良好。`,
@@ -461,6 +472,7 @@ export async function GET(req: NextRequest) {
         receivableTotal,
         purchaseOutflow,
         netCashFlow,
+        cashFlowBasis: "已下单采购额估算（PurchaseOrder 暂未记录付款状态，净现金流非实付凭证）",
       },
       revenueCostTrend,
       revenueByCategory,
