@@ -282,7 +282,7 @@ export function detectRequiredChatPermissions(question: string): ChatPermissionR
   if (q.includes("库存") || q.includes("补货") || q.includes("缺货") || q.includes("预警") || q.includes("仓库")) {
     return {
       moduleLabel: "仓储与库存预警",
-      requiredPermissions: ["warehouse:stock", "warehouse:ledger", "warehouse:shipment", "procurement:order"],
+      requiredPermissions: ["warehouse:stock", "warehouse:ledger", "procurement:order", "ai:action"],
     };
   }
 
@@ -656,6 +656,11 @@ export function buildLocalAiReply(
 
   // 2. 库存与补货分析
   if (q.includes("库存") || q.includes("补货") || q.includes("缺货") || q.includes("预警")) {
+    if (!snapshot.authorizedModules.includes("warehouse")) {
+      return {
+        answer: "当前账号未获授权查看仓储库存数据，无法评估库存健康状态。",
+      };
+    }
     const lines = snapshot.lowStockProducts.map(
       (p, idx) =>
         `${idx + 1}. **${p.name}**（${p.warehouse}）：当前库存 ${p.stock}，安全线 ${p.safetyStock}，建议补货 **${p.suggestedRestock} ${p.unit}**`

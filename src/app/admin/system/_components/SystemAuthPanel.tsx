@@ -51,6 +51,7 @@ export function SystemAuthPanel({
         return;
       }
       setPassword("");
+      window.dispatchEvent(new CustomEvent("auth-session-changed"));
       onAuthChanged();
     } catch {
       setSubmitError("网络异常，无法完成登录认证");
@@ -63,6 +64,7 @@ export function SystemAuthPanel({
     setLoading(true);
     try {
       await fetch("/api/system/auth", { method: "DELETE" });
+      window.dispatchEvent(new CustomEvent("auth-session-changed"));
       onAuthChanged();
     } finally {
       setLoading(false);

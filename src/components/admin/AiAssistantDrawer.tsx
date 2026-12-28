@@ -1,6 +1,6 @@
 "use client";
 
-import React, { useEffect, useMemo, useRef, useState } from "react";
+import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import Link from "next/link";
 import {
   AlertCircle,
@@ -73,8 +73,46 @@ interface AiAssistantDrawerProps {
   pageContext: string;
 }
 
-const STORAGE_KEY = "smart-commerce-erp:ai-chat-history:v1";
-const ACTION_STATE_KEY = "smart-commerce-erp:ai-action-state:v1";
+const LEGACY_STORAGE_KEY = "smart-commerce-erp:ai-chat-history:v1";
+const LEGACY_ACTION_STATE_KEY = "smart-commerce-erp:ai-action-state:v1";
+const AUTH_SESSION_ENDPOINT = "/api/system/auth";
+
+interface DrawerAuthSession {
+  userId: string;
+  username: string;
+  role: string;
+  permissionsSignature: string;
+}
+
+interface ScopedStoredMessages {
+  userId: string;
+  permissionsSignature: string;
+  messages: ChatMessage[];
+}
+
+interface ScopedStoredActions {
+  userId: string;
+  permissionsSignature: string;
+  actions: Record<string, ActionExecutionRecord>;
+}
+
+function getMessagesStorageKey(userId: string): string {
+  return `smart-commerce-erp:ai-chat-history:v2:${userId}`;
+}
+
+function getActionsStorageKey(userId: string): string {
+  return `smart-commerce-erp:ai-action-state:v2:${userId}`;
+}
+
+function computePermissionsSignature(permissions: unknown): string {
+  if (!Array.isArray(permissions)) return "";
+  return permissions
+    .filter((p): p is string => typeof p === "string")
+    .map((p) => p.trim())
+    .filter(Boolean)
+    .sort()
+    .join(",");
+}
 
 function createWelcomeMessage(pageContext: string): ChatMessage {
   return {
@@ -302,49 +340,183 @@ function getCardToneColor(tone?: AiMetricCard["tone"]): string {
 export function AiAssistantDrawer({ open, onClose, pageContext }: AiAssistantDrawerProps) {
   const [input, setInput] = useState("");
   const [loading, setLoading] = useState(false);
-  const [hydrated, setHydrated] = useState(false);
+  const [activeSession, setActiveSession] = useState<DrawerAuthSession | null>(null);
+  const [sessionChecked, setSessionChecked] = useState(false);
   const [messages, setMessages] = useState<ChatMessage[]>(() => [createWelcomeMessage(pageContext)]);
   const [actionStates, setActionStates] = useState<Record<string, ActionExecutionRecord>>({});
   const [submittingActionId, setSubmittingActionId] = useState<string | null>(null);
+
   const scrollEndRef = useRef<HTMLDivElement>(null);
+  const activeSessionRef = useRef<DrawerAuthSession | null>(null);
+  const abortControllerRef = useRef<AbortController | null>(null);
+  const syncSeqRef = useRef(0);
 
   const quickPrompts = useMemo(() => getContextQuickPrompts(pageContext), [pageContext]);
 
-  useEffect(() => {
-    try {
-      const savedMessages = window.localStorage.getItem(STORAGE_KEY);
-      if (savedMessages) {
-        const parsed = JSON.parse(savedMessages);
-        if (Array.isArray(parsed) && parsed.length > 0) {
-          setMessages(parsed);
-        }
-      }
-      const savedActions = window.localStorage.getItem(ACTION_STATE_KEY);
-      if (savedActions) {
-        const parsedActions = JSON.parse(savedActions);
-        if (parsedActions && typeof parsedActions === "object") {
-          setActionStates(parsedActions);
-        }
-      }
-    } catch {
-      // 忽略损坏的本地缓存
-    } finally {
-      setHydrated(true);
+  const abortInFlightRequests = useCallback(() => {
+    if (abortControllerRef.current) {
+      abortControllerRef.current.abort();
+      abortControllerRef.current = null;
     }
   }, []);
 
-  useEffect(() => {
-    if (!hydrated) return;
+  const resetInMemoryState = useCallback(() => {
+    abortInFlightRequests();
+    setMessages([createWelcomeMessage(pageContext)]);
+    setActionStates({});
+    setInput("");
+    setLoading(false);
+    setSubmittingActionId(null);
+  }, [abortInFlightRequests, pageContext]);
+
+  const syncAuthSession = useCallback(async () => {
+    const seq = ++syncSeqRef.current;
     try {
-      window.localStorage.setItem(STORAGE_KEY, JSON.stringify(messages.slice(-40)));
+      // 清除旧版未隔离的全局 localStorage 键，杜绝跨账号残留
+      window.localStorage.removeItem(LEGACY_STORAGE_KEY);
+      window.localStorage.removeItem(LEGACY_ACTION_STATE_KEY);
     } catch {
       // 忽略
     }
-  }, [messages, hydrated]);
 
-  // 仅持久化已最终确认完成的 action 状态，避免将临时错误或处理中状态永久锁定
+    try {
+      const res = await fetch(AUTH_SESSION_ENDPOINT, { cache: "no-store" });
+      if (seq !== syncSeqRef.current) return;
+
+      if (!res.ok) {
+        activeSessionRef.current = null;
+        setActiveSession(null);
+        resetInMemoryState();
+        setSessionChecked(true);
+        return;
+      }
+
+      const data = await res.json();
+      if (seq !== syncSeqRef.current) return;
+
+      if (!data?.authenticated || !data?.user?.id) {
+        activeSessionRef.current = null;
+        setActiveSession(null);
+        resetInMemoryState();
+        setSessionChecked(true);
+        return;
+      }
+
+      const nextSession: DrawerAuthSession = {
+        userId: String(data.user.id),
+        username: String(data.user.username || ""),
+        role: String(data.user.role || ""),
+        permissionsSignature: computePermissionsSignature(data.permissions),
+      };
+
+      const prev = activeSessionRef.current;
+      const userChanged = !prev || prev.userId !== nextSession.userId;
+      const permsChanged =
+        Boolean(prev) &&
+        prev!.userId === nextSession.userId &&
+        prev!.permissionsSignature !== nextSession.permissionsSignature;
+
+      activeSessionRef.current = nextSession;
+      setActiveSession(nextSession);
+
+      if (permsChanged) {
+        // 同一账号权限变更时立即清空内存与该账号本地缓存，避免旧高权限答案/草稿残留
+        try {
+          window.localStorage.removeItem(getMessagesStorageKey(nextSession.userId));
+          window.localStorage.removeItem(getActionsStorageKey(nextSession.userId));
+        } catch {
+          // 忽略
+        }
+        resetInMemoryState();
+      } else if (userChanged) {
+        // 账号切换或首次加载：先立即清空上一账号内存并中止在途请求，再仅恢复当前 userId 且权限签名匹配的隔离缓存
+        resetInMemoryState();
+        try {
+          const rawMsgs = window.localStorage.getItem(getMessagesStorageKey(nextSession.userId));
+          if (rawMsgs) {
+            const parsed = JSON.parse(rawMsgs) as ScopedStoredMessages;
+            if (
+              parsed &&
+              parsed.userId === nextSession.userId &&
+              parsed.permissionsSignature === nextSession.permissionsSignature &&
+              Array.isArray(parsed.messages) &&
+              parsed.messages.length > 0
+            ) {
+              setMessages(parsed.messages);
+            } else {
+              window.localStorage.removeItem(getMessagesStorageKey(nextSession.userId));
+            }
+          }
+
+          const rawActions = window.localStorage.getItem(getActionsStorageKey(nextSession.userId));
+          if (rawActions) {
+            const parsedActions = JSON.parse(rawActions) as ScopedStoredActions;
+            if (
+              parsedActions &&
+              parsedActions.userId === nextSession.userId &&
+              parsedActions.permissionsSignature === nextSession.permissionsSignature &&
+              parsedActions.actions &&
+              typeof parsedActions.actions === "object"
+            ) {
+              setActionStates(parsedActions.actions);
+            } else {
+              window.localStorage.removeItem(getActionsStorageKey(nextSession.userId));
+            }
+          }
+        } catch {
+          // 忽略损坏的隔离缓存
+        }
+      }
+
+      setSessionChecked(true);
+    } catch {
+      if (seq !== syncSeqRef.current) return;
+      activeSessionRef.current = null;
+      setActiveSession(null);
+      resetInMemoryState();
+      setSessionChecked(true);
+    }
+  }, [resetInMemoryState]);
+
   useEffect(() => {
-    if (!hydrated) return;
+    syncAuthSession();
+  }, [syncAuthSession]);
+
+  useEffect(() => {
+    if (open) {
+      syncAuthSession();
+    }
+  }, [open, syncAuthSession]);
+
+  useEffect(() => {
+    const handleAuthChange = () => {
+      syncAuthSession();
+    };
+    window.addEventListener("auth-session-changed", handleAuthChange);
+    return () => {
+      window.removeEventListener("auth-session-changed", handleAuthChange);
+      abortInFlightRequests();
+    };
+  }, [syncAuthSession, abortInFlightRequests]);
+
+  // 仅在已验证真实 session userId 时写入按 userId 隔离的 localStorage；匿名状态永不持久化
+  useEffect(() => {
+    if (!sessionChecked || !activeSession) return;
+    try {
+      const payload: ScopedStoredMessages = {
+        userId: activeSession.userId,
+        permissionsSignature: activeSession.permissionsSignature,
+        messages: messages.slice(-40),
+      };
+      window.localStorage.setItem(getMessagesStorageKey(activeSession.userId), JSON.stringify(payload));
+    } catch {
+      // 忽略
+    }
+  }, [messages, sessionChecked, activeSession]);
+
+  // 仅持久化已最终确认完成的 action 状态，并严格绑定 userId + permissionsSignature
+  useEffect(() => {
+    if (!sessionChecked || !activeSession) return;
     try {
       const confirmedOnly: Record<string, ActionExecutionRecord> = {};
       for (const [k, v] of Object.entries(actionStates)) {
@@ -352,11 +524,16 @@ export function AiAssistantDrawer({ open, onClose, pageContext }: AiAssistantDra
           confirmedOnly[k] = v;
         }
       }
-      window.localStorage.setItem(ACTION_STATE_KEY, JSON.stringify(confirmedOnly));
+      const payload: ScopedStoredActions = {
+        userId: activeSession.userId,
+        permissionsSignature: activeSession.permissionsSignature,
+        actions: confirmedOnly,
+      };
+      window.localStorage.setItem(getActionsStorageKey(activeSession.userId), JSON.stringify(payload));
     } catch {
       // 忽略
     }
-  }, [actionStates, hydrated]);
+  }, [actionStates, sessionChecked, activeSession]);
 
   useEffect(() => {
     if (open) {
@@ -369,16 +546,23 @@ export function AiAssistantDrawer({ open, onClose, pageContext }: AiAssistantDra
   function handleClearHistory() {
     const initial = [createWelcomeMessage(pageContext)];
     setMessages(initial);
-    try {
-      window.localStorage.removeItem(STORAGE_KEY);
-    } catch {
-      // 忽略
+    setActionStates({});
+    const current = activeSessionRef.current;
+    if (current) {
+      try {
+        window.localStorage.removeItem(getMessagesStorageKey(current.userId));
+        window.localStorage.removeItem(getActionsStorageKey(current.userId));
+      } catch {
+        // 忽略
+      }
     }
   }
 
   async function sendQuestion(text: string) {
     const q = text.trim();
     if (!q || loading) return;
+
+    const capturedUserId = activeSessionRef.current?.userId || null;
 
     const userMsg: ChatMessage = {
       id: `u-${Date.now()}`,
@@ -387,19 +571,27 @@ export function AiAssistantDrawer({ open, onClose, pageContext }: AiAssistantDra
       timestamp: new Date().toISOString(),
     };
 
-    const recentHistory = messages
-      .filter((m) => m.id !== "welcome")
-      .slice(-6)
-      .map((m) => ({ role: m.role, content: m.content }));
+    // 仅在已登录且归属当前 userId 时附带历史，防止匿名或切换瞬间携带旧历史
+    const recentHistory = capturedUserId
+      ? messages
+          .filter((m) => m.id !== "welcome")
+          .slice(-6)
+          .map((m) => ({ role: m.role, content: m.content }))
+      : [];
 
     setMessages((prev) => [...prev, userMsg]);
     setInput("");
     setLoading(true);
 
+    abortInFlightRequests();
+    const controller = new AbortController();
+    abortControllerRef.current = controller;
+
     try {
       const res = await fetch("/api/ai/chat", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
+        signal: controller.signal,
         body: JSON.stringify({
           message: q,
           pageContext,
@@ -407,6 +599,28 @@ export function AiAssistantDrawer({ open, onClose, pageContext }: AiAssistantDra
         }),
       });
       const data = await res.json();
+
+      // 若请求期间账号已切换或退出，直接丢弃过时响应
+      if ((activeSessionRef.current?.userId || null) !== capturedUserId) {
+        return;
+      }
+
+      if (res.status === 401) {
+        activeSessionRef.current = null;
+        setActiveSession(null);
+        setActionStates({});
+        setMessages([
+          createWelcomeMessage(pageContext),
+          {
+            id: `a-${Date.now()}`,
+            role: "assistant",
+            content: `${data.error || "未登录或会话已过期"}（请先在「系统与 AI 配置」或「用户管理」完成登录后再使用内部 AI 助手）。`,
+            timestamp: new Date().toISOString(),
+          },
+        ]);
+        return;
+      }
+
       setMessages((prev) => [
         ...prev,
         {
@@ -419,7 +633,13 @@ export function AiAssistantDrawer({ open, onClose, pageContext }: AiAssistantDra
           timestamp: data.timestamp || new Date().toISOString(),
         },
       ]);
-    } catch {
+    } catch (err) {
+      if (err instanceof DOMException && err.name === "AbortError") {
+        return;
+      }
+      if ((activeSessionRef.current?.userId || null) !== capturedUserId) {
+        return;
+      }
       setMessages((prev) => [
         ...prev,
         {
@@ -429,6 +649,9 @@ export function AiAssistantDrawer({ open, onClose, pageContext }: AiAssistantDra
         },
       ]);
     } finally {
+      if (abortControllerRef.current === controller) {
+        abortControllerRef.current = null;
+      }
       setLoading(false);
     }
   }
@@ -438,11 +661,17 @@ export function AiAssistantDrawer({ open, onClose, pageContext }: AiAssistantDra
       return;
     }
 
+    const capturedUserId = activeSessionRef.current?.userId || null;
     setSubmittingActionId(action.actionId);
+
+    const controller = new AbortController();
+    abortControllerRef.current = controller;
+
     try {
       const res = await fetch("/api/ai/action", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
+        signal: controller.signal,
         body: JSON.stringify({
           actionId: action.actionId,
           draftToken: action.draftToken,
@@ -455,6 +684,10 @@ export function AiAssistantDrawer({ open, onClose, pageContext }: AiAssistantDra
         }),
       });
       const data = await res.json();
+
+      if ((activeSessionRef.current?.userId || null) !== capturedUserId) {
+        return;
+      }
 
       if (res.ok) {
         const createdPoNos = Array.isArray(data.createdOrders)
@@ -478,7 +711,6 @@ export function AiAssistantDrawer({ open, onClose, pageContext }: AiAssistantDra
           },
         }));
       } else if (res.status === 409 && data.inProgress === true) {
-        // 另一标签页或并发请求正在处理中，不得误判为已成功确认
         setActionStates((prev) => ({
           ...prev,
           [action.actionId]: {
@@ -487,6 +719,9 @@ export function AiAssistantDrawer({ open, onClose, pageContext }: AiAssistantDra
           },
         }));
       } else if (res.status === 401 || res.status === 403) {
+        if (res.status === 401) {
+          syncAuthSession();
+        }
         setActionStates((prev) => ({
           ...prev,
           [action.actionId]: {
@@ -503,7 +738,13 @@ export function AiAssistantDrawer({ open, onClose, pageContext }: AiAssistantDra
           },
         }));
       }
-    } catch {
+    } catch (err) {
+      if (err instanceof DOMException && err.name === "AbortError") {
+        return;
+      }
+      if ((activeSessionRef.current?.userId || null) !== capturedUserId) {
+        return;
+      }
       setActionStates((prev) => ({
         ...prev,
         [action.actionId]: {
@@ -512,6 +753,9 @@ export function AiAssistantDrawer({ open, onClose, pageContext }: AiAssistantDra
         },
       }));
     } finally {
+      if (abortControllerRef.current === controller) {
+        abortControllerRef.current = null;
+      }
       setSubmittingActionId(null);
     }
   }
