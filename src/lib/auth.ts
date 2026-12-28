@@ -38,11 +38,18 @@ export class AuthConfigError extends Error {
 interface LoginAttemptRecord {
   failures: number[];
   lockedUntil: number;
+  inFlight: number;
+}
+
+interface GlobalRateLimitState {
+  failures: number[];
+  lockedUntil: number;
 }
 
 const globalForAuth = globalThis as unknown as {
   __smartCommerceDevOnlySessionSecret?: Buffer;
   __smartCommerceLoginRateLimitMap?: Map<string, LoginAttemptRecord>;
+  __smartCommerceGlobalRateLimit?: GlobalRateLimitState;
 };
 
 function getLoginRateLimitMap(): Map<string, LoginAttemptRecord> {
@@ -52,10 +59,18 @@ function getLoginRateLimitMap(): Map<string, LoginAttemptRecord> {
   return globalForAuth.__smartCommerceLoginRateLimitMap;
 }
 
+function getGlobalRateLimitState(): GlobalRateLimitState {
+  if (!globalForAuth.__smartCommerceGlobalRateLimit) {
+    globalForAuth.__smartCommerceGlobalRateLimit = { failures: [], lockedUntil: 0 };
+  }
+  return globalForAuth.__smartCommerceGlobalRateLimit;
+}
+
 export const MAX_USERNAME_LENGTH = 64;
 export const MAX_PASSWORD_LENGTH = 128;
 export const MAX_RATE_LIMIT_ENTRIES = 2000;
 export const LOGIN_RATE_LIMIT_MAX_IP_FAILURES = 15;
+export const LOGIN_RATE_LIMIT_GLOBAL_MAX_FAILURES = 120;
 export const SESSION_CLOCK_SKEW_SECONDS = 60;
 
 /**
@@ -92,20 +107,121 @@ function buildLoginRateKeys(req: NextRequest, username: string): Array<{ key: st
   return keys;
 }
 
-function enforceRateLimitHardCap(store: Map<string, LoginAttemptRecord>, now: number): void {
-  if (store.size < MAX_RATE_LIMIT_ENTRIES) return;
+/**
+ * 仅清理已过期且无在途请求的限流记录，绝不通过 FIFO 淘汰仍处于锁定期或活跃窗口内的账号锁。
+ * 当活跃条目达到 MAX_RATE_LIMIT_ENTRIES 硬上限时，新键一律按 fail-closed 返回 429，彻底防御用户名喷洒攻击。
+ * 注意：当前为单进程内存实现，仅适用于单实例部署；多实例部署需接入共享 Redis。
+ */
+function pruneExpiredRateLimitEntries(store: Map<string, LoginAttemptRecord>, now: number): void {
   for (const [k, v] of Array.from(store.entries())) {
-    const active = v.failures.filter((ts) => now - ts < LOGIN_RATE_LIMIT_WINDOW_MS);
-    if (active.length === 0 && v.lockedUntil <= now) {
+    v.failures = v.failures.filter((ts) => now - ts < LOGIN_RATE_LIMIT_WINDOW_MS);
+    if (v.failures.length === 0 && v.lockedUntil <= now && v.inFlight <= 0) {
       store.delete(k);
     }
   }
-  // 清理过期后若仍达到硬上限，按插入顺序 FIFO 淘汰最旧条目，防止内存耗尽
-  while (store.size >= MAX_RATE_LIMIT_ENTRIES) {
-    const oldestKey = store.keys().next().value;
-    if (oldestKey === undefined) break;
-    store.delete(oldestKey);
+}
+
+export interface LoginSlotResult {
+  allowed: boolean;
+  retryAfterSec: number;
+  release: () => void;
+}
+
+/**
+ * 原子预占登录并发槽位：
+ * 1. 检查全局失败预算（防跨账号喷洒）
+ * 2. 检查账号/可信 IP 锁定状态与 (failures + inFlight >= limit) 并发上限（防并发请求在 scrypt 完成前同时穿透 5 次上限）
+ * 3. 容量满时只清理过期条目，绝不淘汰有效锁；若仍满则 fail-closed 拒绝并返回 429
+ */
+export function acquireLoginAttemptSlot(req: NextRequest, username: string): LoginSlotResult {
+  const noop = () => {};
+  const store = getLoginRateLimitMap();
+  const globalState = getGlobalRateLimitState();
+  const now = Date.now();
+
+  globalState.failures = globalState.failures.filter((ts) => now - ts < LOGIN_RATE_LIMIT_WINDOW_MS);
+  if (globalState.lockedUntil > now) {
+    return {
+      allowed: false,
+      retryAfterSec: Math.max(1, Math.ceil((globalState.lockedUntil - now) / 1000)),
+      release: noop,
+    };
   }
+
+  const rateKeys = buildLoginRateKeys(req, username);
+  let maxRetryMs = 0;
+  let newKeysNeeded = 0;
+
+  for (const { key, limit } of rateKeys) {
+    const record = store.get(key);
+    if (!record) {
+      newKeysNeeded += 1;
+      continue;
+    }
+    if (record.lockedUntil > now) {
+      maxRetryMs = Math.max(maxRetryMs, record.lockedUntil - now);
+      continue;
+    }
+    record.failures = record.failures.filter((ts) => now - ts < LOGIN_RATE_LIMIT_WINDOW_MS);
+    if (record.failures.length + record.inFlight >= limit) {
+      maxRetryMs = Math.max(maxRetryMs, LOGIN_RATE_LIMIT_WINDOW_MS);
+      continue;
+    }
+    if (record.failures.length === 0 && record.inFlight <= 0) {
+      store.delete(key);
+      newKeysNeeded += 1;
+    }
+  }
+
+  if (maxRetryMs > 0) {
+    return {
+      allowed: false,
+      retryAfterSec: Math.max(1, Math.ceil(maxRetryMs / 1000)),
+      release: noop,
+    };
+  }
+
+  if (newKeysNeeded > 0 && store.size + newKeysNeeded > MAX_RATE_LIMIT_ENTRIES) {
+    pruneExpiredRateLimitEntries(store, now);
+    if (store.size + newKeysNeeded > MAX_RATE_LIMIT_ENTRIES) {
+      return {
+        allowed: false,
+        retryAfterSec: 60,
+        release: noop,
+      };
+    }
+  }
+
+  const acquiredKeys: string[] = [];
+  for (const { key } of rateKeys) {
+    let record = store.get(key);
+    if (!record) {
+      record = { failures: [], lockedUntil: 0, inFlight: 0 };
+      store.set(key, record);
+    }
+    record.inFlight += 1;
+    acquiredKeys.push(key);
+  }
+
+  let released = false;
+  return {
+    allowed: true,
+    retryAfterSec: 0,
+    release: () => {
+      if (released) return;
+      released = true;
+      const releaseNow = Date.now();
+      for (const key of acquiredKeys) {
+        const record = store.get(key);
+        if (!record) continue;
+        record.inFlight = Math.max(0, record.inFlight - 1);
+        record.failures = record.failures.filter((ts) => releaseNow - ts < LOGIN_RATE_LIMIT_WINDOW_MS);
+        if (record.failures.length === 0 && record.lockedUntil <= releaseNow && record.inFlight <= 0) {
+          store.delete(key);
+        }
+      }
+    },
+  };
 }
 
 export function checkLoginRateLimit(
@@ -113,19 +229,38 @@ export function checkLoginRateLimit(
   username: string
 ): { allowed: boolean; retryAfterSec: number } {
   const store = getLoginRateLimitMap();
+  const globalState = getGlobalRateLimitState();
   const now = Date.now();
-  let maxRetryMs = 0;
 
-  for (const { key } of buildLoginRateKeys(req, username)) {
+  globalState.failures = globalState.failures.filter((ts) => now - ts < LOGIN_RATE_LIMIT_WINDOW_MS);
+  if (globalState.lockedUntil > now) {
+    return {
+      allowed: false,
+      retryAfterSec: Math.max(1, Math.ceil((globalState.lockedUntil - now) / 1000)),
+    };
+  }
+
+  let maxRetryMs = 0;
+  let newKeysNeeded = 0;
+
+  for (const { key, limit } of buildLoginRateKeys(req, username)) {
     const record = store.get(key);
-    if (!record) continue;
+    if (!record) {
+      newKeysNeeded += 1;
+      continue;
+    }
     if (record.lockedUntil > now) {
       maxRetryMs = Math.max(maxRetryMs, record.lockedUntil - now);
       continue;
     }
     record.failures = record.failures.filter((ts) => now - ts < LOGIN_RATE_LIMIT_WINDOW_MS);
-    if (record.failures.length === 0) {
+    if (record.failures.length + record.inFlight >= limit) {
+      maxRetryMs = Math.max(maxRetryMs, LOGIN_RATE_LIMIT_WINDOW_MS);
+      continue;
+    }
+    if (record.failures.length === 0 && record.inFlight <= 0) {
       store.delete(key);
+      newKeysNeeded += 1;
     }
   }
 
@@ -135,16 +270,39 @@ export function checkLoginRateLimit(
       retryAfterSec: Math.max(1, Math.ceil(maxRetryMs / 1000)),
     };
   }
+
+  if (newKeysNeeded > 0 && store.size + newKeysNeeded > MAX_RATE_LIMIT_ENTRIES) {
+    pruneExpiredRateLimitEntries(store, now);
+    if (store.size + newKeysNeeded > MAX_RATE_LIMIT_ENTRIES) {
+      return { allowed: false, retryAfterSec: 60 };
+    }
+  }
+
   return { allowed: true, retryAfterSec: 0 };
 }
 
 export function recordLoginFailure(req: NextRequest, username: string): void {
   const store = getLoginRateLimitMap();
+  const globalState = getGlobalRateLimitState();
   const now = Date.now();
-  enforceRateLimitHardCap(store, now);
+
+  globalState.failures = globalState.failures.filter((ts) => now - ts < LOGIN_RATE_LIMIT_WINDOW_MS);
+  globalState.failures.push(now);
+  if (globalState.failures.length >= LOGIN_RATE_LIMIT_GLOBAL_MAX_FAILURES) {
+    globalState.lockedUntil = now + LOGIN_RATE_LIMIT_WINDOW_MS;
+  }
+
+  if (store.size >= MAX_RATE_LIMIT_ENTRIES) {
+    pruneExpiredRateLimitEntries(store, now);
+  }
 
   for (const { key, limit } of buildLoginRateKeys(req, username)) {
-    const record = store.get(key) || { failures: [], lockedUntil: 0 };
+    let record = store.get(key);
+    if (!record) {
+      // 达到容量上限时绝不淘汰有效锁，新键不再插入（由 acquireLoginAttemptSlot fail-closed 429 拦截）
+      if (store.size >= MAX_RATE_LIMIT_ENTRIES) continue;
+      record = { failures: [], lockedUntil: 0, inFlight: 0 };
+    }
     record.failures = record.failures.filter((ts) => now - ts < LOGIN_RATE_LIMIT_WINDOW_MS);
     record.failures.push(now);
     if (record.failures.length >= limit) {
@@ -156,7 +314,14 @@ export function recordLoginFailure(req: NextRequest, username: string): void {
 
 export function clearLoginFailures(req: NextRequest, username: string): void {
   const store = getLoginRateLimitMap();
-  store.delete(`acct:${normalizeRateUsername(username)}`);
+  const key = `acct:${normalizeRateUsername(username)}`;
+  const record = store.get(key);
+  if (!record) return;
+  record.failures = [];
+  record.lockedUntil = 0;
+  if (record.inFlight <= 0) {
+    store.delete(key);
+  }
 }
 
 export function isProductionRuntime(): boolean {

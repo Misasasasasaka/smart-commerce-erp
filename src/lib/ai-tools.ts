@@ -1,7 +1,7 @@
 import { randomBytes } from "crypto";
 import { prisma } from "./prisma";
 import { formatCurrency } from "./format";
-import { hasAnyRequiredPermission, signPayloadToken } from "@/app/api/system/_lib/auth";
+import { hasAnyRequiredPermission, signPayloadToken } from "@/lib/auth";
 
 export interface LowStockProductItem {
   id: string;

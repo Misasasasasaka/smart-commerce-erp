@@ -75,7 +75,7 @@ interface AiAssistantDrawerProps {
 
 const LEGACY_STORAGE_KEY = "smart-commerce-erp:ai-chat-history:v1";
 const LEGACY_ACTION_STATE_KEY = "smart-commerce-erp:ai-action-state:v1";
-const AUTH_SESSION_ENDPOINT = "/api/system/auth";
+const AUTH_SESSION_ENDPOINT = "/api/auth/session";
 
 interface DrawerAuthSession {
   userId: string;

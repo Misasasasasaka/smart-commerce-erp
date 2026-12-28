@@ -1003,6 +1003,274 @@ async function main() {
     }
   });
 
+
+  // 12. Cancel-after-partial-refund inventory double-cap (Agent 3 2b90c35)
+  await runCase("12. Cancel-after-partial-refund inventory double-cap (no duplicate restock)", async () => {
+    const p1 = await prisma.product.create({
+      data: {
+        skuCode: `E2E-DCAP-A-${Date.now()}`,
+        name: "取消双封顶商品A",
+        category: "鞋靴",
+        brand: "测试",
+        spec: "41",
+        price: 100,
+        originalPrice: 120,
+        costPrice: 50,
+        stock: 20,
+        safetyStock: 2,
+        status: "ON_SALE",
+        warehouse: "华东仓",
+      },
+    });
+    const p2 = await prisma.product.create({
+      data: {
+        skuCode: `E2E-DCAP-B-${Date.now()}`,
+        name: "取消双封顶商品B",
+        category: "鞋靴",
+        brand: "测试",
+        spec: "42",
+        price: 200,
+        originalPrice: 220,
+        costPrice: 100,
+        stock: 30,
+        safetyStock: 2,
+        status: "ON_SALE",
+        warehouse: "华东仓",
+      },
+    });
+
+    const ord = await prisma.order.create({
+      data: {
+        orderNo: `ORD-DCAP-${Date.now()}`,
+        userId: buyer.data.user.id,
+        customerName: buyer.data.user.nickname,
+        channel: "自营商城",
+        paymentMethod: "微信支付",
+        region: "华东区",
+        totalAmount: 600,
+        status: "PENDING_SHIP",
+        items: {
+          create: [
+            { productId: p1.id, productName: p1.name, spec: "41", quantity: 2, unitPrice: 100 },
+            { productId: p2.id, productName: p2.name, spec: "42", quantity: 2, unitPrice: 200 },
+          ],
+        },
+      },
+      include: { items: true },
+    });
+    const itemA = ord.items.find((i) => i.productId === p1.id);
+
+    // Refund 1 of 2 for item A via orderItemId alias -> restocks p1 from 20 -> 21
+    const refA = await api("/api/after-sales", {
+      method: "POST",
+      cookie: buyer.cookie,
+      body: { orderId: ord.id, orderItemId: itemA.id, quantity: 1, refundType: "REFUND_ONLY", reason: "先退1件A" },
+    });
+    assert.equal(refA.status, 201, `Create partial refund A failed: ${refA.status} ${refA.text}`);
+    const appA = await api("/api/after-sales", {
+      method: "PATCH",
+      cookie: service.cookie,
+      body: { id: refA.json.afterSale.id, status: "COMPLETED" },
+    });
+    assert.equal(appA.status, 200, `Approve partial refund A failed: ${appA.status} ${appA.text}`);
+    assert.equal((await prisma.product.findUnique({ where: { id: p1.id } })).stock, 21);
+
+    // Now cancel/close the order -> double-cap MUST restock ONLY remaining 1 of p1 (21->22) and 2 of p2 (30->32)
+    const closeRes = await api("/api/orders", {
+      method: "PATCH",
+      cookie: operator.cookie,
+      body: { id: ord.id, status: "CLOSED", note: "部分退款后取消订单测试" },
+    });
+    assert.equal(closeRes.status, 200, `Close order failed: ${closeRes.status} ${closeRes.text}`);
+
+    const p1Final = await prisma.product.findUnique({ where: { id: p1.id } });
+    const p2Final = await prisma.product.findUnique({ where: { id: p2.id } });
+    assert.equal(p1Final.stock, 22, `Expected p1 stock 20 + 1(refund) + 1(cancel) = 22 (no double restock!), got ${p1Final.stock}`);
+    assert.equal(p2Final.stock, 32, `Expected p2 stock 30 + 2(cancel) = 32, got ${p2Final.stock}`);
+  });
+
+  // 13. Concurrent after-sale approval (2 parallel PATCH -> exactly 1 succeeds, stock restocked once)
+  await runCase("13. Concurrent after-sale approval allows exactly 1 winner & single restock", async () => {
+    const prod = await prisma.product.create({
+      data: {
+        skuCode: `E2E-CONC-${Date.now()}`,
+        name: "并发审批测试商品",
+        category: "服饰",
+        brand: "测试",
+        spec: "L",
+        price: 150,
+        originalPrice: 180,
+        costPrice: 70,
+        stock: 10,
+        safetyStock: 2,
+        status: "ON_SALE",
+        warehouse: "华东仓",
+      },
+    });
+    const ord = await prisma.order.create({
+      data: {
+        orderNo: `ORD-CONC-${Date.now()}`,
+        userId: buyer.data.user.id,
+        customerName: buyer.data.user.nickname,
+        channel: "自营商城",
+        paymentMethod: "微信支付",
+        region: "华东区",
+        totalAmount: 150,
+        status: "PENDING_SHIP",
+        items: {
+          create: [{ productId: prod.id, productName: prod.name, spec: "L", quantity: 1, unitPrice: 150 }],
+        },
+      },
+      include: { items: true },
+    });
+    const createAs = await api("/api/after-sales", {
+      method: "POST",
+      cookie: buyer.cookie,
+      body: { orderId: ord.id, orderItemId: ord.items[0].id, quantity: 1, refundType: "RETURN_REFUND", reason: "并发审批测试" },
+    });
+    assert.equal(createAs.status, 201);
+    const asId = createAs.json.afterSale.id;
+
+    const [r1, r2] = await Promise.all([
+      api("/api/after-sales", { method: "PATCH", cookie: service.cookie, body: { id: asId, status: "COMPLETED" } }),
+      api("/api/after-sales", { method: "PATCH", cookie: admin.cookie, body: { id: asId, status: "COMPLETED" } }),
+    ]);
+    const statuses = [r1.status, r2.status].sort((a, b) => a - b);
+    assert.equal(statuses[0], 200, `Expected exactly 1 approval 200, got ${statuses.join(",")}`);
+    assert.ok([400, 409].includes(statuses[1]), `Expected 2nd concurrent approval 400/409, got ${statuses.join(",")}`);
+
+    const prodAfter = await prisma.product.findUnique({ where: { id: prod.id } });
+    assert.equal(prodAfter.stock, 11, `Stock must restock only once (10 -> 11), got ${prodAfter.stock}`);
+  });
+
+  // 14. Dashboard-only activity currency redaction & Marketing minimal whitelist E2E
+  await runCase("14. Dashboard-only activity redaction (no ¥ amounts) & Marketing minimal whitelist", async () => {
+    const dashOnlyRole = await prisma.role.create({
+      data: { roleName: "脱敏看板角色", roleKey: "E2E_DASH_REDACT", description: "仅看板", permissions: "dashboard:view", status: "ACTIVE" },
+    });
+    const mktRole = await prisma.role.create({
+      data: { roleName: "最小营销角色", roleKey: "E2E_MKT_MIN", description: "仅营销白名单", permissions: "content:marketing", status: "ACTIVE" },
+    });
+
+    // Inject an ORDER activity log with explicit currency amounts to guarantee test coverage
+    await prisma.activityLog.create({
+      data: {
+        type: "ORDER",
+        title: "收到新售后申请 ¥888.88",
+        detail: "订单 ORD-REDACT 申请退货退款 ¥888.88（共 1200元 / 1.5万元）",
+        timeLabel: "刚刚",
+      },
+    });
+
+    // Verify dashboard:view-only redacts ALL currency figures in activities
+    await prisma.user.update({ where: { username: "cs_zhao" }, data: { role: dashOnlyRole.roleKey } });
+    const dashRes = await api("/api/dashboard", { cookie: service.cookie });
+    assert.equal(dashRes.status, 200);
+    assert.equal(dashRes.json?.financialsRestricted, true);
+    const acts = dashRes.json?.activities || [];
+    assert.ok(acts.length > 0, "Expected non-empty activities");
+    for (const a of acts) {
+      assert.notEqual(a.type, "FINANCE", "dashboard:view-only must not receive FINANCE activities");
+      const combined = `${a.title || ""} ${a.detail || ""}`;
+      assert.ok(
+        !/(?:¥|￥|RMB\s*)\d|\d+(?:\.\d+)?\s*(?:万元|元)/i.test(combined),
+        `Financial amount leaked in dashboard-only activity: ${combined}`
+      );
+    }
+
+    // Verify marketing role minimal whitelist on /api/finance
+    await prisma.user.update({ where: { username: "cs_zhao" }, data: { role: mktRole.roleKey } });
+    const mktFin = await api("/api/finance", { cookie: service.cookie });
+    assert.equal(mktFin.status, 200, `Marketing GET /api/finance expected 200, got ${mktFin.status}`);
+    assert.equal(mktFin.json?.scope, "marketing-only", "Marketing must receive scope=marketing-only");
+    assert.deepEqual(
+      Object.keys(mktFin.json || {}).sort(),
+      ["campaigns", "reviews", "scope"],
+      "Marketing /api/finance must return ONLY minimal whitelist keys (campaigns, reviews, scope)"
+    );
+    assert.equal(mktFin.json?.summary, undefined, "Marketing must NOT see financial summary");
+    assert.equal(mktFin.json?.ledger, undefined, "Marketing must NOT see financial ledger");
+    assert.equal(mktFin.json?.budgets, undefined, "Marketing must NOT see budgets");
+    assert.ok(Array.isArray(mktFin.json?.campaigns), "Marketing should receive campaigns whitelist");
+    assert.ok(Array.isArray(mktFin.json?.reviews), "Marketing should receive reviews whitelist");
+    for (const rv of mktFin.json.reviews) {
+      assert.equal(rv.user?.email, undefined, "Marketing review must NOT leak user email");
+      assert.equal(rv.user?.passwordHash, undefined, "Marketing review must NOT leak passwordHash");
+    }
+
+    const mktWriteFin = await api("/api/finance", {
+      method: "POST",
+      cookie: service.cookie,
+      body: { period: "2026-12", subject: "营销越权写预算", budgetAmt: 10 },
+    });
+    assert.equal(mktWriteFin.status, 403, `Marketing POST /api/finance expected 403, got ${mktWriteFin.status}`);
+
+    // Restore cs_zhao
+    await prisma.user.update({ where: { username: "cs_zhao" }, data: { role: "SERVICE" } });
+    await prisma.role.delete({ where: { id: dashOnlyRole.id } });
+    await prisma.role.delete({ where: { id: mktRole.id } });
+  });
+
+  // 15. Auth rate limiter: concurrent burst slot cap, valid login unaffected before global cap, global spray fail-closed & locked account never evicted
+  await runCase("15. Auth rate-limit concurrent burst cap, global spray fail-closed 429 & active lock preserved", async () => {
+    // 15a. Concurrent burst of 8 wrong-password requests on same account -> atomic in-flight reservation MUST reject >=3 with 429
+    const burstUser = `e2e_burst_${Date.now()}`;
+    const burstResults = await Promise.all(
+      Array.from({ length: 8 }, () =>
+        api("/api/auth/session", {
+          method: "POST",
+          body: { username: burstUser, password: "wrong-password-123" },
+        })
+      )
+    );
+    const burst429 = burstResults.filter((r) => r.status === 429).length;
+    const burst401 = burstResults.filter((r) => r.status === 401).length;
+    assert.ok(burst401 <= 5, `Concurrent burst exceeded 5 failures before lock: 401=${burst401}, 429=${burst429}`);
+    assert.ok(burst429 >= 3, `Expected >=3 requests blocked by in-flight/lock 429, got 429=${burst429}`);
+
+    // 15b. Lock a specific victim account
+    const victimUser = `e2e_victim_${Date.now()}`;
+    for (let i = 0; i < 5; i++) {
+      await api("/api/auth/session", {
+        method: "POST",
+        body: { username: victimUser, password: "" },
+      });
+    }
+    const victimLockedBefore = await api("/api/auth/session", {
+      method: "POST",
+      body: { username: victimUser, password: "any" },
+    });
+    assert.equal(victimLockedBefore.status, 429, `Victim account expected 429, got ${victimLockedBefore.status}`);
+
+    // 15c. Valid non-locked login still succeeds before global budget triggers
+    const validLogin = await api("/api/auth/session", {
+      method: "POST",
+      body: { username: "suixinxi", password: PASSWORDS.suixinxi },
+    });
+    assert.equal(validLogin.status, 200, `Valid non-locked login expected 200, got ${validLogin.status}`);
+
+    // 15d. Spray >120 distinct usernames with empty password (fast, triggers global failure budget) -> MUST fail-closed 429
+    let hitGlobal429 = false;
+    for (let i = 0; i < 130; i++) {
+      const r = await api("/api/auth/session", {
+        method: "POST",
+        body: { username: `spray_${Date.now()}_${i}`, password: "" },
+      });
+      if (r.status === 429) {
+        hitGlobal429 = true;
+        break;
+      }
+    }
+    assert.equal(hitGlobal429, true, "Spraying >120 distinct usernames MUST trigger global fail-closed 429");
+
+    // 15e. Victim account MUST STILL be locked 429 (never evicted!)
+    const victimLockedAfter = await api("/api/auth/session", {
+      method: "POST",
+      body: { username: victimUser, password: "any" },
+    });
+    assert.equal(victimLockedAfter.status, 429, `Victim lock must survive spray (expected 429), got ${victimLockedAfter.status}`);
+  });
+
   console.log(`\nALL ${results.length}/${results.length} STAGING INTEGRATION E2E SUITES PASSED.`);
 }
 

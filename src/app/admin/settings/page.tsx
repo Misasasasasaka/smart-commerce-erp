@@ -76,7 +76,7 @@ export default function AdminSettingsPage() {
 
   const fetchAuthAndRoles = useCallback(async () => {
     try {
-      const authRes = await fetch("/api/system/auth");
+      const authRes = await fetch("/api/auth/session");
       const authData = await authRes.json();
       setPasscodeRequired(Boolean(authData?.passwordRequired ?? authData?.passcodeRequired));
       if (authRes.ok && authData?.authenticated) {

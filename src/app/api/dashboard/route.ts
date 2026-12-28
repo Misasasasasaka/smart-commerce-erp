@@ -284,9 +284,20 @@ export async function GET(req: NextRequest) {
       ? pendingItems
       : pendingItems.map((item) => ({ ...item, amount: null }));
 
+    const redactFinancialText = (text: string): string =>
+      text
+        .replace(/(?:¥|￥|RMB\s*)[\d,]+(?:\.\d+)?(?:\s*万)?/gi, "[金额已脱敏]")
+        .replace(/[\d,]+(?:\.\d+)?\s*(?:万元|元)/g, "[金额已脱敏]");
+
     const safeActivities = canViewFinancials
       ? activities
-      : activities.filter((a) => a.type !== "FINANCE");
+      : activities
+          .filter((a) => a.type !== "FINANCE")
+          .map((a) => ({
+            ...a,
+            title: redactFinancialText(a.title),
+            detail: redactFinancialText(a.detail),
+          }));
 
     const safeCampaigns = canViewFinancials
       ? campaigns

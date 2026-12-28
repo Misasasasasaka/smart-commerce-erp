@@ -10,7 +10,7 @@ import {
   AuthConfigError,
   hasAnyRequiredPermission,
   requireAuthAndPermission,
-} from "@/app/api/system/_lib/auth";
+} from "@/lib/auth";
 
 export const dynamic = "force-dynamic";
 

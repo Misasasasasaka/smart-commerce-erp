@@ -37,7 +37,7 @@ export function SystemAuthPanel({
     setLoading(true);
     setSubmitError("");
     try {
-      const res = await fetch("/api/system/auth", {
+      const res = await fetch("/api/auth/session", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
@@ -63,7 +63,7 @@ export function SystemAuthPanel({
   async function handleLogout() {
     setLoading(true);
     try {
-      await fetch("/api/system/auth", { method: "DELETE" });
+      await fetch("/api/auth/session", { method: "DELETE" });
       window.dispatchEvent(new CustomEvent("auth-session-changed"));
       onAuthChanged();
     } finally {

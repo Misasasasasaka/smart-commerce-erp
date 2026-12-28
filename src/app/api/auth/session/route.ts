@@ -1,9 +1,9 @@
 import { NextRequest, NextResponse } from "next/server";
 import { prisma } from "@/lib/prisma";
 import {
+  acquireLoginAttemptSlot,
   attachSessionCookie,
   AuthConfigError,
-  checkLoginRateLimit,
   clearLoginFailures,
   clearSessionCookie,
   createSessionToken,
@@ -99,64 +99,78 @@ export async function POST(req: NextRequest) {
       );
     }
 
-    const rate = checkLoginRateLimit(req, username);
-    if (!rate.allowed) {
+    const slot = acquireLoginAttemptSlot(req, username);
+    if (!slot.allowed) {
       return NextResponse.json(
         {
-          error: `登录失败次数过多，请在 ${rate.retryAfterSec} 秒后重试`,
+          error: `登录请求过于频繁或失败次数过多，请在 ${slot.retryAfterSec} 秒后重试`,
           code: "RATE_LIMITED",
-          retryAfterSec: rate.retryAfterSec,
+          retryAfterSec: slot.retryAfterSec,
         },
         {
           status: 429,
-          headers: { "Retry-After": String(rate.retryAfterSec) },
+          headers: { "Retry-After": String(slot.retryAfterSec) },
         }
       );
     }
 
-    const userRecord = await prisma.user.findUnique({
-      where: { username },
-      select: {
-        id: true,
-        username: true,
-        nickname: true,
-        email: true,
-        role: true,
-        region: true,
-        status: true,
-        passwordHash: true,
-      },
-    });
+    let userRecord: {
+      id: string;
+      username: string;
+      nickname: string;
+      email: string;
+      role: string;
+      region: string;
+      status: string;
+      passwordHash: string | null;
+    } | null = null;
+    try {
+      userRecord = await prisma.user.findUnique({
+        where: { username },
+        select: {
+          id: true,
+          username: true,
+          nickname: true,
+          email: true,
+          role: true,
+          region: true,
+          status: true,
+          passwordHash: true,
+        },
+      });
 
-    if (runtime.credentialsConfigured) {
-      if (!password) {
-        recordLoginFailure(req, username);
-        return NextResponse.json({ error: "请输入该账号的独立密码" }, { status: 400 });
-      }
-      const valid = verifyUserCredential(username, password, userRecord?.passwordHash);
-      if (!valid || !userRecord) {
+      if (runtime.credentialsConfigured) {
+        if (!password) {
+          recordLoginFailure(req, username);
+          return NextResponse.json({ error: "请输入该账号的独立密码" }, { status: 400 });
+        }
+        const valid = verifyUserCredential(username, password, userRecord?.passwordHash);
+        if (!valid || !userRecord) {
+          recordLoginFailure(req, username);
+          return NextResponse.json(GENERIC_LOGIN_ERROR, { status: 401 });
+        }
+      } else if (!runtime.demoLoginEnabled) {
+        return NextResponse.json(
+          {
+            error: "服务端未配置按账号独立凭据，且演示登录未启用，拒绝登录",
+            code: "AUTH_NOT_CONFIGURED",
+          },
+          { status: 503 }
+        );
+      } else if (!userRecord) {
         recordLoginFailure(req, username);
         return NextResponse.json(GENERIC_LOGIN_ERROR, { status: 401 });
       }
-    } else if (!runtime.demoLoginEnabled) {
-      return NextResponse.json(
-        {
-          error: "服务端未配置按账号独立凭据，且演示登录未启用，拒绝登录",
-          code: "AUTH_NOT_CONFIGURED",
-        },
-        { status: 503 }
-      );
-    } else if (!userRecord) {
-      recordLoginFailure(req, username);
-      return NextResponse.json(GENERIC_LOGIN_ERROR, { status: 401 });
-    }
 
-    if (userRecord.status !== "ACTIVE") {
-      recordLoginFailure(req, username);
-      return NextResponse.json(GENERIC_LOGIN_ERROR, { status: 401 });
-    }
+      if (userRecord.status !== "ACTIVE") {
+        recordLoginFailure(req, username);
+        return NextResponse.json(GENERIC_LOGIN_ERROR, { status: 401 });
+      }
 
-    clearLoginFailures(req, username);
+      clearLoginFailures(req, username);
+    } finally {
+      slot.release();
+    }
 
     const roleRecord = await prisma.role.findUnique({
       where: { roleKey: userRecord.role },

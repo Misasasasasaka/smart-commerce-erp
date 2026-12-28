@@ -72,7 +72,7 @@ export default function AdminSystemUsersPage() {
 
   const loadSession = useCallback(async () => {
     try {
-      const res = await fetch("/api/system/auth");
+      const res = await fetch("/api/auth/session");
       const data = await res.json();
       setPasscodeRequired(Boolean(data?.passwordRequired ?? data?.passcodeRequired));
       if (res.ok && data?.authenticated) {

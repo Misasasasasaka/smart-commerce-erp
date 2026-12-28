@@ -118,17 +118,20 @@ export async function POST(req: NextRequest) {
     const body = await req.json();
     const {
       orderId,
-      itemId,
+      orderItemId: rawOrderItemId,
+      itemId: rawItemId,
       quantity,
       refundType = "RETURN_REFUND",
       reason = "商品尺码/规格不合适",
     } = body as {
       orderId?: string;
+      orderItemId?: string;
       itemId?: string;
       quantity?: number;
       refundType?: string;
       reason?: string;
     };
+    const itemId = String(rawOrderItemId || rawItemId || "").trim() || undefined;
 
     if (!orderId) {
       return NextResponse.json({ error: "缺少订单 ID" }, { status: 400 });
@@ -410,6 +413,20 @@ export async function PATCH(req: NextRequest) {
 
       if (lock.count === 0) {
         throw new Error("CONFLICT:该售后单已被其他操作处理，请刷新页面后重试");
+      }
+
+      // 在获取写锁后再次校验同订单累计已完成退款总额，防止同订单多笔待审售后并发审批超退
+      if (status === "COMPLETED") {
+        const latestCompleted = await tx.afterSale.findMany({
+          where: { orderId: current.orderId, status: "COMPLETED" },
+          select: { id: true, refundAmount: true },
+        });
+        const latestTotalCents = latestCompleted.reduce((sum, a) => sum + toCents(a.refundAmount), 0);
+        if (latestTotalCents > orderTotalCents) {
+          throw new Error(
+            `CONFLICT:并发审核冲突：订单 ${current.order.orderNo} 累计退款额将超过实付总额，已自动回滚`
+          );
+        }
       }
 
       const restockedItems: Array<{
