@@ -1,165 +1,690 @@
 "use client";
 
 import React, { useCallback, useEffect, useState } from "react";
-import { Truck } from "lucide-react";
-import { formatCurrency, ORDER_STATUS_LABEL } from "@/lib/format";
+import {
+  AlertCircle,
+  CheckCircle2,
+  Eye,
+  Package,
+  Search,
+  Send,
+  Truck,
+  X,
+} from "lucide-react";
+import { formatCurrency, formatDateTime, ORDER_STATUS_LABEL } from "@/lib/format";
 
 interface ShipmentOrder {
   id: string;
   orderNo: string;
   customerName: string;
+  region: string;
+  channel: string;
   shippingAddr: string;
   totalAmount: number;
   status: string;
   carrier: string | null;
   trackingNo: string | null;
-  items: Array<{ id: string; productName: string; quantity: number }>;
+  createdAt: string;
+  updatedAt: string;
+  items: Array<{
+    id: string;
+    productName: string;
+    spec: string;
+    unitPrice: number;
+    quantity: number;
+    product?: {
+      skuCode: string;
+      warehouse: string;
+    };
+  }>;
 }
+
+interface ShipmentSummary {
+  totalCount: number;
+  pendingShipCount: number;
+  shippedCount: number;
+  pendingAuditCount: number;
+}
+
+const CARRIERS = ["顺丰速运", "京东物流", "中通快递", "圆通速递", "韵达快递"];
+const SHIPPABLE_STATUSES = ["PENDING_SHIP", "PENDING_CONFIRM", "PARTIAL_SHIPPED"];
+
+const ORDER_BADGE_CLASS: Record<string, string> = {
+  PENDING_AUDIT: "bg-amber-500/15 text-amber-500 border-amber-500/30",
+  PENDING_CONFIRM: "bg-sky-500/15 text-sky-500 border-sky-500/30",
+  PENDING_SHIP: "bg-blue-500/15 text-blue-500 border-blue-500/30",
+  PARTIAL_SHIPPED: "bg-indigo-500/15 text-indigo-500 border-indigo-500/30",
+  COMPLETED: "bg-emerald-500/15 text-emerald-500 border-emerald-500/30",
+  CLOSED: "bg-slate-500/15 text-slate-500 border-slate-500/30",
+};
 
 export default function AdminShipmentsPage() {
   const [orders, setOrders] = useState<ShipmentOrder[]>([]);
+  const [summary, setSummary] = useState<ShipmentSummary>({
+    totalCount: 0,
+    pendingShipCount: 0,
+    shippedCount: 0,
+    pendingAuditCount: 0,
+  });
+
+  const [statusTab, setStatusTab] = useState("ALL");
+  const [query, setQuery] = useState("");
+  const [loading, setLoading] = useState(true);
+
+  // 批量发货
+  const [selectedIds, setSelectedIds] = useState<string[]>([]);
+  const [batchCarrier, setBatchCarrier] = useState("顺丰速运");
+  const [batchSubmitting, setBatchSubmitting] = useState(false);
+
+  // 单笔发货弹窗
   const [shippingOrder, setShippingOrder] = useState<ShipmentOrder | null>(null);
   const [carrier, setCarrier] = useState("顺丰速运");
   const [trackingNo, setTrackingNo] = useState("");
+  const [shipSubmitting, setShipSubmitting] = useState(false);
+  const [shipError, setShipError] = useState<string | null>(null);
 
-  const load = useCallback(async () => {
-    const res = await fetch("/api/modules?type=shipments");
-    const data = await res.json();
-    setOrders(data.items || []);
+  // 物流单详情抽屉
+  const [detailOrder, setDetailOrder] = useState<ShipmentOrder | null>(null);
+
+  const [toast, setToast] = useState<{ type: "success" | "error"; text: string } | null>(null);
+
+  const showToast = useCallback((type: "success" | "error", text: string) => {
+    setToast({ type, text });
+    setTimeout(() => {
+      setToast((prev) => (prev?.text === text ? null : prev));
+    }, 4000);
   }, []);
 
+  const load = useCallback(async () => {
+    setLoading(true);
+    try {
+      const params = new URLSearchParams();
+      if (statusTab !== "ALL") params.set("status", statusTab);
+      if (query.trim()) params.set("q", query.trim());
+
+      const res = await fetch(`/api/warehouse/shipments?${params.toString()}`);
+      const data = await res.json();
+      if (!res.ok) {
+        showToast("error", data.error || "加载发货列表失败");
+        return;
+      }
+      const nextItems: ShipmentOrder[] = data.items || [];
+      setOrders(nextItems);
+      if (data.summary) setSummary(data.summary);
+      setSelectedIds((prev) =>
+        prev.filter((id) =>
+          nextItems.some((o) => o.id === id && !o.trackingNo && SHIPPABLE_STATUSES.includes(o.status))
+        )
+      );
+      setDetailOrder((prev) => (prev ? nextItems.find((o) => o.id === prev.id) || prev : null));
+    } catch {
+      showToast("error", "网络异常，无法加载发货列表");
+    } finally {
+      setLoading(false);
+    }
+  }, [statusTab, query, showToast]);
+
   useEffect(() => {
-    load();
+    const timer = setTimeout(() => {
+      load();
+    }, 150);
+    return () => clearTimeout(timer);
   }, [load]);
 
-  async function handleShip(e: React.FormEvent) {
-    e.preventDefault();
-    if (!shippingOrder) return;
-    await fetch("/api/modules", {
-      method: "PATCH",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        type: "shipments",
-        id: shippingOrder.id,
-        carrier,
-        trackingNo: trackingNo.trim() || `SF${Date.now().toString().slice(-10)}`,
-      }),
-    });
-    setShippingOrder(null);
-    setTrackingNo("");
-    load();
+  const shippableOrders = orders.filter(
+    (o) => !o.trackingNo && SHIPPABLE_STATUSES.includes(o.status)
+  );
+  const allShippableSelected =
+    shippableOrders.length > 0 && shippableOrders.every((o) => selectedIds.includes(o.id));
+
+  function toggleSelectAll() {
+    if (allShippableSelected) {
+      setSelectedIds([]);
+    } else {
+      setSelectedIds(shippableOrders.map((o) => o.id));
+    }
   }
 
+  function toggleSelectOne(id: string) {
+    setSelectedIds((prev) =>
+      prev.includes(id) ? prev.filter((item) => item !== id) : [...prev, id]
+    );
+  }
+
+  async function handleSingleShip(e: React.FormEvent) {
+    e.preventDefault();
+    if (!shippingOrder) return;
+    setShipError(null);
+    setShipSubmitting(true);
+    try {
+      const res = await fetch("/api/warehouse/shipments", {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          id: shippingOrder.id,
+          carrier,
+          trackingNo: trackingNo.trim() || undefined,
+        }),
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        setShipError(data.error || "发货失败");
+        return;
+      }
+      showToast(
+        "success",
+        `订单 ${shippingOrder.orderNo} 已通过 ${data.item.carrier} 发出（单号 ${data.item.trackingNo}）`
+      );
+      setShippingOrder(null);
+      setTrackingNo("");
+      await load();
+    } catch {
+      setShipError("网络异常，请稍后重试");
+    } finally {
+      setShipSubmitting(false);
+    }
+  }
+
+  async function handleBatchShip() {
+    if (selectedIds.length === 0) return;
+    setBatchSubmitting(true);
+    try {
+      const res = await fetch("/api/warehouse/shipments", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          orderIds: selectedIds,
+          carrier: batchCarrier,
+        }),
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        showToast("error", data.error || "批量发货失败");
+        return;
+      }
+      const skipMsg = data.skipped?.length ? `，跳过 ${data.skipped.length} 笔` : "";
+      showToast(
+        "success",
+        `已一键生成 ${data.shippedCount} 笔 ${batchCarrier} 运单并完成出库${skipMsg}`
+      );
+      setSelectedIds([]);
+      await load();
+    } catch {
+      showToast("error", "网络异常，批量发货失败");
+    } finally {
+      setBatchSubmitting(false);
+    }
+  }
+
+  const tabs = [
+    { key: "ALL", label: "全部订单", count: summary.totalCount },
+    { key: "PENDING_SHIP", label: "待发货", count: summary.pendingShipCount },
+    { key: "SHIPPED", label: "已发货", count: summary.shippedCount },
+    { key: "PENDING_AUDIT", label: "待审核", count: summary.pendingAuditCount },
+  ];
+
   return (
-    <div className="space-y-4">
+    <div className="space-y-5">
+      {toast && (
+        <div
+          className={`flex items-center justify-between gap-2 px-4 py-2.5 rounded-lg border text-xs font-medium ${
+            toast.type === "success"
+              ? "bg-emerald-500/15 text-emerald-500 border-emerald-500/30"
+              : "bg-rose-500/15 text-rose-500 border-rose-500/30"
+          }`}
+        >
+          <span className="flex items-center gap-2">
+            {toast.type === "success" ? (
+              <CheckCircle2 className="w-4 h-4 shrink-0" />
+            ) : (
+              <AlertCircle className="w-4 h-4 shrink-0" />
+            )}
+            {toast.text}
+          </span>
+          <button type="button" onClick={() => setToast(null)} aria-label="关闭提示">
+            <X className="w-3.5 h-3.5" />
+          </button>
+        </div>
+      )}
+
+      {/* KPI 行 */}
+      <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
+        <div className="saas-card p-4">
+          <div className="text-xs text-[var(--el-text-color-secondary)]">履约订单总数</div>
+          <div className="text-xl font-bold text-[var(--el-text-color-primary)] mt-1">
+            {summary.totalCount} 单
+          </div>
+          <div className="text-xs text-[var(--el-text-color-secondary)] mt-1">C 端与渠道统一出库</div>
+        </div>
+        <div className="saas-card p-4">
+          <div className="text-xs text-[var(--el-text-color-secondary)]">待发货订单</div>
+          <div className="text-xl font-bold text-[#409eff] mt-1">{summary.pendingShipCount} 单</div>
+          <div className="text-xs text-[var(--el-text-color-secondary)] mt-1">支持批量一键生成运单</div>
+        </div>
+        <div className="saas-card p-4">
+          <div className="text-xs text-[var(--el-text-color-secondary)]">已发货完成</div>
+          <div className="text-xl font-bold text-emerald-500 mt-1">{summary.shippedCount} 单</div>
+          <div className="text-xs text-[var(--el-text-color-secondary)] mt-1">均已同步记录出库流水</div>
+        </div>
+        <div className="saas-card p-4">
+          <div className="text-xs text-[var(--el-text-color-secondary)]">待审核拦截</div>
+          <div className="text-xl font-bold text-amber-500 mt-1">{summary.pendingAuditCount} 单</div>
+          <div className="text-xs text-[var(--el-text-color-secondary)] mt-1">审核通过后方可出库</div>
+        </div>
+      </div>
+
+      {/* 主表格卡片 */}
       <div className="saas-card p-5 space-y-4">
-        <div className="flex items-center gap-2">
-          <Truck className="w-5 h-5 text-[#409eff]" />
-          <div>
-            <h2 className="text-base font-bold text-slate-900">发货与物流单管理</h2>
-            <p className="text-xs text-slate-400">对接 C 端与渠道订单，录入物流承运商与快递单号完成出库发货</p>
+        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+          <div className="flex items-center gap-2">
+            <Truck className="w-5 h-5 text-[#409eff] shrink-0" />
+            <div>
+              <h2 className="text-base font-bold text-[var(--el-text-color-primary)]">
+                发货与物流单管理
+              </h2>
+              <p className="text-xs text-[var(--el-text-color-secondary)]">
+                支持按待发货/已发货筛选、批量一键生成运单出库与物流单详情追溯
+              </p>
+            </div>
+          </div>
+
+          {/* 批量发货工具栏 */}
+          <div className="flex flex-wrap items-center gap-2">
+            <select
+              value={batchCarrier}
+              onChange={(e) => setBatchCarrier(e.target.value)}
+              className="px-2.5 py-1.5 text-xs rounded-lg border border-[var(--el-border-color-light)] bg-[var(--el-fill-color-blank)] text-[var(--el-text-color-primary)]"
+            >
+              {CARRIERS.map((c) => (
+                <option key={c} value={c}>
+                  {c}
+                </option>
+              ))}
+            </select>
+            <button
+              type="button"
+              disabled={selectedIds.length === 0 || batchSubmitting}
+              onClick={handleBatchShip}
+              className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg bg-[#409eff] hover:bg-[#1677ff] disabled:opacity-50 text-white text-xs font-medium transition"
+            >
+              <Send className="w-3.5 h-3.5" />
+              {batchSubmitting
+                ? "批量发货中..."
+                : `批量一键发货${selectedIds.length > 0 ? ` (${selectedIds.length})` : ""}`}
+            </button>
+          </div>
+        </div>
+
+        {/* 状态 Tab + 搜索 */}
+        <div className="flex flex-col md:flex-row md:items-center justify-between gap-3">
+          <div className="flex flex-wrap items-center gap-1.5">
+            {tabs.map((t) => {
+              const active = statusTab === t.key;
+              return (
+                <button
+                  key={t.key}
+                  type="button"
+                  onClick={() => setStatusTab(t.key)}
+                  className={`px-3 py-1.5 rounded-lg text-xs font-medium border transition ${
+                    active
+                      ? "bg-[#409eff] text-white border-[#409eff]"
+                      : "bg-[var(--el-fill-color-light)] text-[var(--el-text-color-regular)] border-[var(--el-border-color-light)] hover:border-[#409eff]"
+                  }`}
+                >
+                  {t.label} ({t.count})
+                </button>
+              );
+            })}
+          </div>
+
+          <div className="relative w-full md:w-64">
+            <Search className="w-3.5 h-3.5 text-[var(--el-text-color-secondary)] absolute left-3 top-1/2 -translate-y-1/2" />
+            <input
+              type="text"
+              value={query}
+              onChange={(e) => setQuery(e.target.value)}
+              placeholder="搜订单号 / 客户 / 运单号 / 地址..."
+              className="w-full pl-8 pr-3 py-1.5 text-xs rounded-lg border border-[var(--el-border-color-light)] bg-[var(--el-fill-color-blank)] text-[var(--el-text-color-primary)] focus:outline-none focus:border-[#409eff]"
+            />
           </div>
         </div>
 
         <div className="overflow-x-auto">
           <table className="w-full text-xs text-left">
-            <thead className="bg-slate-50 text-slate-500">
+            <thead className="bg-[var(--el-fill-color-light)] text-[var(--el-text-color-secondary)]">
               <tr>
+                <th className="p-3 w-10">
+                  <input
+                    type="checkbox"
+                    aria-label="全选待发货订单"
+                    checked={allShippableSelected}
+                    disabled={shippableOrders.length === 0}
+                    onChange={toggleSelectAll}
+                    className="accent-[#409eff]"
+                  />
+                </th>
                 <th className="p-3">订单编号</th>
                 <th className="p-3">收货客户</th>
                 <th className="p-3">商品明细</th>
                 <th className="p-3">收货地址</th>
                 <th className="p-3">承运商 / 运单号</th>
                 <th className="p-3">状态</th>
-                <th className="p-3">操作</th>
+                <th className="p-3 text-right">操作</th>
               </tr>
             </thead>
-            <tbody className="divide-y divide-slate-100">
-              {orders.map((o) => {
-                const st = ORDER_STATUS_LABEL[o.status] || { label: o.status, color: "bg-slate-100" };
-                return (
-                  <tr key={o.id} className="hover:bg-slate-50/70">
-                    <td className="p-3 font-mono text-[#409eff]">{o.orderNo}</td>
-                    <td className="p-3 font-medium text-slate-900">
-                      <div>{o.customerName}</div>
-                      <div className="text-slate-400">{formatCurrency(o.totalAmount)}</div>
-                    </td>
-                    <td className="p-3 text-slate-700">
-                      {o.items.map((i) => `${i.productName} ×${i.quantity}`).join("、")}
-                    </td>
-                    <td className="p-3 text-slate-500 max-w-xs truncate">{o.shippingAddr}</td>
-                    <td className="p-3 font-mono">
-                      {o.trackingNo ? (
-                        <div>
-                          <span className="text-slate-800">{o.carrier}</span>
-                          <div className="text-slate-400">{o.trackingNo}</div>
+            <tbody className="divide-y divide-[var(--el-border-color-light)]">
+              {loading ? (
+                <tr>
+                  <td colSpan={8} className="p-8 text-center text-[var(--el-text-color-secondary)]">
+                    正在加载发货单...
+                  </td>
+                </tr>
+              ) : orders.length === 0 ? (
+                <tr>
+                  <td colSpan={8} className="p-8 text-center text-[var(--el-text-color-secondary)]">
+                    当前筛选条件下暂无订单
+                  </td>
+                </tr>
+              ) : (
+                orders.map((o) => {
+                  const st = ORDER_STATUS_LABEL[o.status] || { label: o.status, color: "" };
+                  const badgeCls =
+                    ORDER_BADGE_CLASS[o.status] ||
+                    "bg-slate-500/15 text-slate-500 border-slate-500/30";
+                  const canShip = !o.trackingNo && SHIPPABLE_STATUSES.includes(o.status);
+                  const isShipped = Boolean(o.trackingNo) || o.status === "COMPLETED";
+
+                  return (
+                    <tr key={o.id} className="hover:bg-[var(--el-fill-color-light)] transition">
+                      <td className="p-3">
+                        <input
+                          type="checkbox"
+                          disabled={!canShip}
+                          checked={selectedIds.includes(o.id)}
+                          onChange={() => toggleSelectOne(o.id)}
+                          aria-label={`选择订单 ${o.orderNo}`}
+                          className="accent-[#409eff] disabled:opacity-30"
+                        />
+                      </td>
+                      <td className="p-3 font-mono text-[#409eff] whitespace-nowrap">{o.orderNo}</td>
+                      <td className="p-3 font-medium text-[var(--el-text-color-primary)]">
+                        <div>{o.customerName}</div>
+                        <div className="text-[11px] text-[var(--el-text-color-secondary)]">
+                          {formatCurrency(o.totalAmount)} · {o.region}
                         </div>
-                      ) : (
-                        <span className="text-slate-400">未录入运单</span>
-                      )}
-                    </td>
-                    <td className="p-3">
-                      <span className={`px-2 py-0.5 rounded border ${st.color}`}>{st.label}</span>
-                    </td>
-                    <td className="p-3">
-                      {!o.trackingNo ? (
+                      </td>
+                      <td className="p-3 text-[var(--el-text-color-regular)]">
+                        {o.items.map((i) => `${i.productName} ×${i.quantity}`).join("、")}
+                      </td>
+                      <td className="p-3 text-[var(--el-text-color-secondary)] max-w-xs truncate">
+                        {o.shippingAddr}
+                      </td>
+                      <td className="p-3 font-mono">
+                        {o.trackingNo ? (
+                          <div>
+                            <span className="text-[var(--el-text-color-primary)]">{o.carrier}</span>
+                            <div className="text-[11px] text-[var(--el-text-color-secondary)]">
+                              {o.trackingNo}
+                            </div>
+                          </div>
+                        ) : (
+                          <span className="text-[var(--el-text-color-secondary)]">未录入运单</span>
+                        )}
+                      </td>
+                      <td className="p-3 whitespace-nowrap">
+                        <span className={`px-2 py-0.5 rounded border ${badgeCls}`}>{st.label}</span>
+                      </td>
+                      <td className="p-3 text-right whitespace-nowrap space-x-2">
+                        {canShip && (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setShippingOrder(o);
+                              setCarrier("顺丰速运");
+                              setTrackingNo("");
+                              setShipError(null);
+                            }}
+                            className="text-[#409eff] font-medium hover:underline"
+                          >
+                            录入运单发货
+                          </button>
+                        )}
                         <button
                           type="button"
-                          onClick={() => setShippingOrder(o)}
-                          className="text-[#409eff] font-medium hover:underline"
+                          onClick={() => setDetailOrder(o)}
+                          className="inline-flex items-center gap-1 text-[var(--el-text-color-regular)] hover:text-[#409eff]"
                         >
-                          录入运单发货
+                          <Eye className="w-3.5 h-3.5" />
+                          {isShipped ? "物流详情" : "详情"}
                         </button>
-                      ) : (
-                        <span className="text-emerald-600">已发出</span>
-                      )}
-                    </td>
-                  </tr>
-                );
-              })}
+                      </td>
+                    </tr>
+                  );
+                })
+              )}
             </tbody>
           </table>
         </div>
       </div>
 
+      {/* 单笔发货弹窗 */}
       {shippingOrder && (
-        <div className="fixed inset-0 z-50 bg-slate-900/40 flex items-center justify-center p-4">
-          <form onSubmit={handleShip} className="saas-card max-w-md w-full p-6 space-y-4 shadow-xl">
-            <h3 className="text-base font-bold text-slate-900">录入物流单并确认发货</h3>
-            <div className="text-xs text-slate-500">
-              订单号：<span className="font-mono text-slate-800">{shippingOrder.orderNo}</span>
-            </div>
-            <div className="space-y-3 text-sm">
-              <select
-                value={carrier}
-                onChange={(e) => setCarrier(e.target.value)}
-                className="w-full px-3 py-2 border border-slate-200 rounded-lg bg-transparent"
-              >
-                <option value="顺丰速运">顺丰速运</option>
-                <option value="京东物流">京东物流</option>
-                <option value="中通快递">中通快递</option>
-                <option value="圆通速递">圆通速递</option>
-              </select>
-              <input
-                placeholder="快递单号（留空则自动生成）"
-                value={trackingNo}
-                onChange={(e) => setTrackingNo(e.target.value)}
-                className="w-full px-3 py-2 border border-slate-200 rounded-lg bg-transparent"
-              />
-            </div>
-            <div className="flex justify-end gap-2">
+        <div className="fixed inset-0 z-50 bg-black/50 flex items-center justify-center p-4">
+          <form
+            onSubmit={handleSingleShip}
+            className="saas-card max-w-md w-full p-6 space-y-4 shadow-xl"
+          >
+            <div className="flex items-center justify-between">
+              <h3 className="text-base font-bold text-[var(--el-text-color-primary)]">
+                录入物流单并确认发货
+              </h3>
               <button
                 type="button"
                 onClick={() => setShippingOrder(null)}
-                className="px-4 py-2 rounded-lg border border-slate-200 text-xs text-slate-600"
+                className="text-[var(--el-text-color-secondary)]"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <div className="p-3 rounded-lg bg-[var(--el-fill-color-light)] border border-[var(--el-border-color-light)] text-xs space-y-1">
+              <div className="flex justify-between">
+                <span className="text-[var(--el-text-color-secondary)]">订单编号</span>
+                <span className="font-mono font-semibold text-[#409eff]">
+                  {shippingOrder.orderNo}
+                </span>
+              </div>
+              <div className="flex justify-between">
+                <span className="text-[var(--el-text-color-secondary)]">收货客户</span>
+                <span className="text-[var(--el-text-color-primary)]">
+                  {shippingOrder.customerName}
+                </span>
+              </div>
+              <div className="text-[var(--el-text-color-secondary)] truncate">
+                收货地址：{shippingOrder.shippingAddr}
+              </div>
+            </div>
+
+            {shipError && (
+              <div className="px-3 py-2 rounded-lg bg-rose-500/15 border border-rose-500/30 text-rose-500 text-xs">
+                {shipError}
+              </div>
+            )}
+
+            <div className="space-y-3 text-xs">
+              <div>
+                <label className="block mb-1 text-[var(--el-text-color-secondary)]">物流承运商</label>
+                <select
+                  value={carrier}
+                  onChange={(e) => setCarrier(e.target.value)}
+                  className="w-full px-3 py-2 border border-[var(--el-border-color-light)] rounded-lg bg-[var(--el-fill-color-blank)] text-[var(--el-text-color-primary)]"
+                >
+                  {CARRIERS.map((c) => (
+                    <option key={c} value={c}>
+                      {c}
+                    </option>
+                  ))}
+                </select>
+              </div>
+              <div>
+                <label className="block mb-1 text-[var(--el-text-color-secondary)]">
+                  快递运单号（留空则按承运商规则自动生成）
+                </label>
+                <input
+                  placeholder="例如：SF14892038123"
+                  value={trackingNo}
+                  onChange={(e) => setTrackingNo(e.target.value)}
+                  className="w-full px-3 py-2 border border-[var(--el-border-color-light)] rounded-lg bg-[var(--el-fill-color-blank)] text-[var(--el-text-color-primary)]"
+                />
+              </div>
+            </div>
+
+            <div className="flex justify-end gap-2 pt-2">
+              <button
+                type="button"
+                onClick={() => setShippingOrder(null)}
+                className="px-4 py-2 rounded-lg border border-[var(--el-border-color-light)] text-xs text-[var(--el-text-color-regular)]"
               >
                 取消
               </button>
-              <button type="submit" className="px-4 py-2 rounded-lg bg-[#409eff] text-white text-xs font-medium">
-                确认发货
+              <button
+                type="submit"
+                disabled={shipSubmitting}
+                className="px-4 py-2 rounded-lg bg-[#409eff] hover:bg-[#1677ff] disabled:opacity-60 text-white text-xs font-medium"
+              >
+                {shipSubmitting ? "发货中..." : "确认发货并记流水"}
               </button>
             </div>
           </form>
+        </div>
+      )}
+
+      {/* 物流单详情抽屉 */}
+      {detailOrder && (
+        <div
+          className="fixed inset-0 z-50 bg-black/50 flex justify-end"
+          onClick={() => setDetailOrder(null)}
+        >
+          <div
+            className="w-full max-w-lg h-full bg-[var(--el-bg-color)] border-l border-[var(--el-border-color-light)] p-6 overflow-y-auto space-y-5 shadow-2xl"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="flex items-start justify-between gap-3">
+              <div>
+                <h3 className="text-base font-bold text-[var(--el-text-color-primary)]">
+                  物流单详情
+                </h3>
+                <p className="text-xs font-mono text-[#409eff] mt-0.5">{detailOrder.orderNo}</p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setDetailOrder(null)}
+                className="p-1.5 rounded-lg text-[var(--el-text-color-secondary)] hover:bg-[var(--el-fill-color-light)]"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <div className="p-4 rounded-lg bg-[var(--el-fill-color-light)] border border-[var(--el-border-color-light)] space-y-2 text-xs">
+              <div className="flex justify-between">
+                <span className="text-[var(--el-text-color-secondary)]">承运商</span>
+                <span className="font-semibold text-[var(--el-text-color-primary)]">
+                  {detailOrder.carrier || "尚未分配"}
+                </span>
+              </div>
+              <div className="flex justify-between">
+                <span className="text-[var(--el-text-color-secondary)]">运单号</span>
+                <span className="font-mono text-[#409eff]">
+                  {detailOrder.trackingNo || "待生成"}
+                </span>
+              </div>
+              <div className="flex justify-between">
+                <span className="text-[var(--el-text-color-secondary)]">收货客户</span>
+                <span className="text-[var(--el-text-color-primary)]">
+                  {detailOrder.customerName}（{detailOrder.region}）
+                </span>
+              </div>
+              <div className="flex justify-between gap-4">
+                <span className="text-[var(--el-text-color-secondary)] shrink-0">收货地址</span>
+                <span className="text-right text-[var(--el-text-color-regular)]">
+                  {detailOrder.shippingAddr}
+                </span>
+              </div>
+              <div className="flex justify-between">
+                <span className="text-[var(--el-text-color-secondary)]">订单金额</span>
+                <span className="font-semibold text-[var(--el-text-color-primary)]">
+                  {formatCurrency(detailOrder.totalAmount)}
+                </span>
+              </div>
+            </div>
+
+            {/* 出库商品清单 */}
+            <div className="space-y-2.5">
+              <div className="flex items-center gap-2 text-sm font-semibold text-[var(--el-text-color-primary)]">
+                <Package className="w-4 h-4 text-[#409eff]" />
+                出库商品清单（{detailOrder.items.length}）
+              </div>
+              {detailOrder.items.map((item) => (
+                <div
+                  key={item.id}
+                  className="p-3 rounded-lg bg-[var(--el-fill-color-light)] border border-[var(--el-border-color-light)] flex items-center justify-between text-xs"
+                >
+                  <div>
+                    <div className="font-medium text-[var(--el-text-color-primary)]">
+                      {item.productName}
+                    </div>
+                    <div className="text-[11px] text-[var(--el-text-color-secondary)] mt-0.5">
+                      规格：{item.spec}
+                      {item.product?.skuCode ? ` · SKU: ${item.product.skuCode}` : ""}
+                      {item.product?.warehouse ? ` · ${item.product.warehouse}` : ""}
+                    </div>
+                  </div>
+                  <div className="text-right shrink-0">
+                    <div className="font-bold text-[var(--el-text-color-primary)]">
+                      × {item.quantity}
+                    </div>
+                    <div className="text-[11px] text-[var(--el-text-color-secondary)]">
+                      {formatCurrency(item.unitPrice)}
+                    </div>
+                  </div>
+                </div>
+              ))}
+            </div>
+
+            {/* 履约节点 */}
+            <div className="space-y-2.5">
+              <div className="text-sm font-semibold text-[var(--el-text-color-primary)]">
+                履约节点追踪
+              </div>
+              <div className="space-y-3 pl-3 border-l-2 border-[var(--el-border-color-light)] text-xs">
+                <div>
+                  <div className="font-medium text-[var(--el-text-color-primary)]">
+                    订单创建（{detailOrder.channel}）
+                  </div>
+                  <div className="text-[var(--el-text-color-secondary)]">
+                    {formatDateTime(detailOrder.createdAt)}
+                  </div>
+                </div>
+                {detailOrder.trackingNo ? (
+                  <div>
+                    <div className="font-medium text-emerald-500">
+                      已出库揽收 · {detailOrder.carrier}（{detailOrder.trackingNo}）
+                    </div>
+                    <div className="text-[var(--el-text-color-secondary)]">
+                      {formatDateTime(detailOrder.updatedAt)} · 已同步写入库存出库流水
+                    </div>
+                  </div>
+                ) : (
+                  <div>
+                    <div className="font-medium text-amber-500">等待仓库打单出库</div>
+                    <div className="text-[var(--el-text-color-secondary)]">
+                      当前状态：{ORDER_STATUS_LABEL[detailOrder.status]?.label || detailOrder.status}
+                    </div>
+                  </div>
+                )}
+              </div>
+            </div>
+          </div>
         </div>
       )}
     </div>
