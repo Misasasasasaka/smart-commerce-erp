@@ -39,6 +39,8 @@ interface OrderItemView {
 interface AfterSaleView {
   id: string;
   refundNo: string;
+  orderItemId?: string | null;
+  productId?: string | null;
   productName: string;
   spec: string;
   quantity: number;
@@ -47,6 +49,91 @@ interface AfterSaleView {
   reason: string;
   status: string;
   createdAt: string;
+}
+
+interface ItemRefundEligibility {
+  item: OrderItemView;
+  claimedQty: number;
+  remainingQty: number;
+  eligible: boolean;
+  maxRefundAmount: number;
+  activeAfterSales: AfterSaleView[];
+}
+
+interface OrderRefundEligibility {
+  activeAfterSales: AfterSaleView[];
+  hasWholeOrderActive: boolean;
+  remainingOrderAmount: number;
+  canWholeOrderRefund: boolean;
+  itemEligibilities: ItemRefundEligibility[];
+  eligibleItems: ItemRefundEligibility[];
+  canRequestAnyRefund: boolean;
+}
+
+function computeOrderRefundState(order: BuyerOrder): OrderRefundEligibility {
+  const activeAfterSales = order.afterSales.filter(
+    (a) => a.status === "PENDING" || a.status === "COMPLETED"
+  );
+  const activeRefundedAmount = Number(
+    activeAfterSales.reduce((sum, a) => sum + a.refundAmount, 0).toFixed(2)
+  );
+  const remainingOrderAmount = Math.max(
+    0,
+    Number((order.totalAmount - activeRefundedAmount).toFixed(2))
+  );
+  const hasWholeOrderActive = activeAfterSales.some((a) => !a.orderItemId);
+  const itemsSubtotal = order.items.reduce(
+    (sum, it) => sum + it.unitPrice * it.quantity,
+    0
+  );
+  const ratio = itemsSubtotal > 0 ? Math.min(1, order.totalAmount / itemsSubtotal) : 1;
+
+  const itemEligibilities: ItemRefundEligibility[] = order.items.map((item) => {
+    const itemActive = activeAfterSales.filter((a) => a.orderItemId === item.id);
+    const claimedQty = itemActive.reduce((sum, a) => sum + a.quantity, 0);
+    const remainingQty = hasWholeOrderActive
+      ? 0
+      : Math.max(0, item.quantity - claimedQty);
+    const eligible =
+      order.status !== "CLOSED" &&
+      !hasWholeOrderActive &&
+      remainingQty > 0 &&
+      remainingOrderAmount > 0;
+    const maxRefundAmount = eligible
+      ? Math.min(
+          remainingOrderAmount,
+          Number(Math.max(0.01, item.unitPrice * remainingQty * ratio).toFixed(2))
+        )
+      : 0;
+    return {
+      item,
+      claimedQty,
+      remainingQty,
+      eligible,
+      maxRefundAmount,
+      activeAfterSales: itemActive,
+    };
+  });
+
+  const eligibleItems = itemEligibilities.filter((e) => e.eligible);
+  const canWholeOrderRefund =
+    order.status !== "CLOSED" &&
+    activeAfterSales.length === 0 &&
+    remainingOrderAmount > 0;
+  const canRequestAnyRefund =
+    order.status !== "CLOSED" &&
+    remainingOrderAmount > 0 &&
+    (canWholeOrderRefund || eligibleItems.length > 0);
+
+  return {
+    activeAfterSales,
+    hasWholeOrderActive,
+    remainingOrderAmount,
+    canWholeOrderRefund,
+    itemEligibilities,
+    eligibleItems,
+    canRequestAnyRefund,
+  };
 }
 
 interface BuyerOrder {
@@ -109,6 +196,7 @@ export default function StoreOrdersPage() {
   const [q, setQ] = useState("");
   const [debouncedQ, setDebouncedQ] = useState("");
   const [loading, setLoading] = useState(true);
+  const [loadError, setLoadError] = useState<string | null>(null);
   const [copiedNo, setCopiedNo] = useState<string | null>(null);
 
   // 请求竞态防护：绑定真实会话 uid + 单调递增 filter generation，并在切换买家或筛选时立即清空状态并 abort 旧请求
@@ -149,6 +237,7 @@ export default function StoreOrdersPage() {
     abortControllerRef.current = null;
     setOrders([]);
     setCounts({});
+    setLoadError(null);
     setRefundOrder(null);
     setReviewTarget(null);
     setRefundError(null);
@@ -169,6 +258,7 @@ export default function StoreOrdersPage() {
 
     // 切换筛选或买家时立即清空旧列表，防止旧数据/旧收货地址短暂残留或被慢响应回写
     setOrders([]);
+    setLoadError(null);
     setLoading(true);
     const controller = new AbortController();
     abortControllerRef.current = controller;
@@ -197,8 +287,10 @@ export default function StoreOrdersPage() {
       }
 
       if (!res.ok) {
+        const errData = await res.json().catch(() => ({}));
         setOrders([]);
         setCounts({});
+        setLoadError(errData.error || "加载订单列表失败，请稍后重试");
         return;
       }
 
@@ -218,6 +310,9 @@ export default function StoreOrdersPage() {
     } catch (err) {
       if (err instanceof DOMException && err.name === "AbortError") {
         return;
+      }
+      if (requestGenRef.current === reqGen && activeUidRef.current === expectedUid) {
+        setLoadError("网络连接异常，未能获取订单记录，请重试");
       }
     } finally {
       if (
@@ -324,19 +419,20 @@ export default function StoreOrdersPage() {
     }
   }
 
+  const refundOrderState = refundOrder ? computeOrderRefundState(refundOrder) : null;
+
   const estimatedRefundAmount = (() => {
-    if (!refundOrder) return 0;
-    if (refundItemId === "ALL" || refundOrder.items.length <= 1) {
-      return refundOrder.totalAmount;
+    if (!refundOrder || !refundOrderState) return 0;
+    if (refundItemId === "ALL" && refundOrderState.canWholeOrderRefund) {
+      return refundOrderState.remainingOrderAmount;
     }
-    const target = refundOrder.items.find((it) => it.id === refundItemId);
-    if (!target) return refundOrder.totalAmount;
-    const grossSum = refundOrder.items.reduce((s, it) => s + it.unitPrice * it.quantity, 0);
-    const ratio = grossSum > 0 ? Math.min(1, refundOrder.totalAmount / grossSum) : 1;
-    return Math.min(
-      refundOrder.totalAmount,
-      Number(Math.max(0.01, target.unitPrice * target.quantity * ratio).toFixed(2))
+    const targetElig = refundOrderState.itemEligibilities.find(
+      (e) => e.item.id === refundItemId
     );
+    if (targetElig) {
+      return targetElig.maxRefundAmount;
+    }
+    return refundOrderState.remainingOrderAmount;
   })();
 
   return (
@@ -429,6 +525,19 @@ export default function StoreOrdersPage() {
                 <div key={n} className="saas-card p-5 h-36 animate-pulse bg-[var(--el-bg-color)]" />
               ))}
             </div>
+          ) : loadError ? (
+            <div className="saas-card p-8 text-center space-y-3 border-rose-500/30">
+              <AlertCircle className="w-9 h-9 mx-auto text-rose-500" />
+              <div className="text-sm font-semibold text-rose-500">{loadError}</div>
+              <button
+                type="button"
+                onClick={() => load()}
+                className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg bg-[#1677ff] hover:bg-[#1d4ed8] text-white text-xs font-medium transition"
+              >
+                <RotateCcw className="w-3.5 h-3.5" />
+                重新加载订单
+              </button>
+            </div>
           ) : orders.length === 0 ? (
             <div className="saas-card p-12 text-center space-y-3">
               <Package className="w-10 h-10 mx-auto text-[var(--el-text-color-secondary)]" />
@@ -446,10 +555,8 @@ export default function StoreOrdersPage() {
             <div className="space-y-4">
               {orders.map((o) => {
                 const st = ORDER_STATUS_LABEL[o.status] || { label: o.status, color: "" };
+                const refundState = computeOrderRefundState(o);
                 const latestRefund = o.afterSales[0] || null;
-                const hasActiveRefund = o.afterSales.some(
-                  (a) => a.status === "PENDING" || a.status === "COMPLETED"
-                );
 
                 return (
                   <article key={o.id} className="saas-card p-5 space-y-3.5">
@@ -536,8 +643,29 @@ export default function StoreOrdersPage() {
                               >
                                 {it.productName}
                               </Link>
-                              <div className="text-xs text-[var(--el-text-color-secondary)]">
-                                {it.spec} · {formatCurrency(it.unitPrice)} × {it.quantity}
+                              <div className="text-xs text-[var(--el-text-color-secondary)] flex flex-wrap items-center gap-x-2 gap-y-0.5">
+                                <span>
+                                  {it.spec}
+                                  {it.skuCode ? ` · ${it.skuCode}` : ""} · {formatCurrency(it.unitPrice)} × {it.quantity}
+                                </span>
+                                {(() => {
+                                  const elig = refundState.itemEligibilities.find((e) => e.item.id === it.id);
+                                  if (!elig || elig.claimedQty <= 0) return null;
+                                  const isDone = elig.remainingQty === 0;
+                                  return (
+                                    <span
+                                      className={`inline-flex items-center px-1.5 py-0.5 rounded text-[10px] font-medium ${
+                                        isDone
+                                          ? "bg-amber-500/15 text-amber-700 dark:text-amber-300"
+                                          : "bg-blue-500/15 text-blue-700 dark:text-blue-300"
+                                      }`}
+                                    >
+                                      {isDone
+                                        ? `已申请售后 (${elig.claimedQty}/${it.quantity})`
+                                        : `已退 ${elig.claimedQty} 件 · 剩余可退 ${elig.remainingQty} 件`}
+                                    </span>
+                                  );
+                                })()}
                               </div>
                             </div>
                           </div>
@@ -595,12 +723,18 @@ export default function StoreOrdersPage() {
                           </div>
                         )}
 
-                        {!hasActiveRefund && o.status !== "CLOSED" && (
+                        {refundState.canRequestAnyRefund && (
                           <button
                             type="button"
+                            data-testid={`order-refund-btn-${o.orderNo}`}
                             onClick={() => {
                               setRefundOrder(o);
-                              setRefundItemId("ALL");
+                              const defaultTarget = refundState.canWholeOrderRefund
+                                ? o.items.length > 1
+                                  ? "ALL"
+                                  : o.items[0]?.id || "ALL"
+                                : refundState.eligibleItems[0]?.item.id || "";
+                              setRefundItemId(defaultTarget);
                               setRefundType(
                                 o.status === "PENDING_SHIP" ? "REFUND_ONLY" : "RETURN_REFUND"
                               );
@@ -612,7 +746,9 @@ export default function StoreOrdersPage() {
                             className="inline-flex items-center gap-1 text-xs px-3 py-1.5 rounded-lg border border-[var(--el-border-color-light)] hover:border-rose-400 hover:text-rose-500 text-[var(--el-text-color-regular)] transition"
                           >
                             <RotateCcw className="w-3.5 h-3.5" />
-                            申请售后/退款
+                            {refundState.activeAfterSales.length > 0
+                              ? `为剩余商品申请售后（剩 ${refundState.eligibleItems.length} 项）`
+                              : "申请售后/退款"}
                           </button>
                         )}
                       </div>
@@ -654,31 +790,46 @@ export default function StoreOrdersPage() {
                 订单号：<span className="font-mono font-semibold">{refundOrder.orderNo}</span>
               </div>
               <div>
-                预计退款金额：
+                预计本次退款：
                 <strong className="text-rose-500">{formatCurrency(estimatedRefundAmount)}</strong>（
                 {refundOrder.paymentMethod}原路退回）
               </div>
+              {refundOrderState && (
+                <div className="text-[11px] text-[var(--el-text-color-secondary)]">
+                  订单剩余可退余额：{formatCurrency(refundOrderState.remainingOrderAmount)}
+                </div>
+              )}
             </div>
 
             <div className="space-y-3 text-sm">
-              {refundOrder.items.length > 1 && (
+              {refundOrderState && refundOrder.items.length > 1 && (
                 <div className="space-y-1">
                   <label className="text-xs text-[var(--el-text-color-secondary)]">
-                    退款商品范围（多商品订单）
+                    退款商品范围（按订单明细剩余可退资格）
                   </label>
                   <select
+                    data-testid="refund-item-select"
                     value={refundItemId}
                     onChange={(e) => setRefundItemId(e.target.value)}
                     className="w-full px-3 py-2 border border-[var(--el-border-color-light)] bg-[var(--el-fill-color-light)] text-[var(--el-text-color-primary)] rounded-lg text-xs focus:outline-none focus:border-[#1677ff]"
                   >
-                    <option value="ALL">
-                      整单退款（全部 {refundOrder.items.length} 款，共{" "}
-                      {refundOrder.items.reduce((s, i) => s + i.quantity, 0)} 件）
-                    </option>
-                    {refundOrder.items.map((it, idx) => (
-                      <option key={it.id} value={it.id}>
-                        单品 #{idx + 1}：{it.productName}（{it.spec}
-                        {it.skuCode ? ` / ${it.skuCode}` : ""}）× {it.quantity}
+                    {refundOrderState.canWholeOrderRefund && (
+                      <option value="ALL">
+                        整单退款（全部 {refundOrder.items.length} 款，共{" "}
+                        {refundOrder.items.reduce((s, i) => s + i.quantity, 0)} 件）
+                      </option>
+                    )}
+                    {refundOrderState.itemEligibilities.map((elig, idx) => (
+                      <option
+                        key={elig.item.id}
+                        value={elig.item.id}
+                        disabled={!elig.eligible}
+                      >
+                        单品 #{idx + 1}：{elig.item.productName}（{elig.item.spec}
+                        {elig.item.skuCode ? ` / ${elig.item.skuCode}` : ""}）·{" "}
+                        {elig.eligible
+                          ? `剩余可退 ${elig.remainingQty} 件（约 ${formatCurrency(elig.maxRefundAmount)}）`
+                          : "已申请/已退款"}
                       </option>
                     ))}
                   </select>

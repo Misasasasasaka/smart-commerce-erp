@@ -128,13 +128,22 @@ export default function ProductDetailPage() {
           <h1 className="text-lg font-bold text-[var(--el-text-color-primary)]">
             {error || "商品不存在"}
           </h1>
-          <Link
-            href="/store"
-            className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg bg-[#1677ff] text-white text-sm font-medium"
-          >
-            <ArrowLeft className="w-4 h-4" />
-            返回商城首页
-          </Link>
+          <div className="flex flex-wrap items-center justify-center gap-2.5">
+            <button
+              type="button"
+              onClick={() => load()}
+              className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg border border-[var(--el-border-color-light)] bg-[var(--el-bg-color)] text-[var(--el-text-color-primary)] hover:border-[#1677ff] text-sm font-medium transition"
+            >
+              重新加载
+            </button>
+            <Link
+              href="/store"
+              className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg bg-[#1677ff] text-white text-sm font-medium"
+            >
+              <ArrowLeft className="w-4 h-4" />
+              返回商城首页
+            </Link>
+          </div>
         </div>
       </main>
     );

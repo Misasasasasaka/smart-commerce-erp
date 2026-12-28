@@ -44,10 +44,12 @@ export async function POST(req: NextRequest) {
       where: {
         status: "ON_SALE",
         stock: { gt: 0 },
-        ...(hiddenCategoryList.length > 0
-          ? { category: { notIn: hiddenCategoryList } }
-          : {}),
-        ...(category ? { category: { contains: category } } : {}),
+        AND: [
+          ...(hiddenCategoryList.length > 0
+            ? [{ category: { notIn: hiddenCategoryList } }]
+            : []),
+          ...(category ? [{ category: { contains: category } }] : []),
+        ],
         ...(maxBudget ? { price: { lte: maxBudget } } : {}),
       },
       select: {
