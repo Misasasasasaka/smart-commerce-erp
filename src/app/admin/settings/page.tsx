@@ -16,23 +16,24 @@ import {
 import { SessionUser, SystemAuthPanel } from "../system/_components/SystemAuthPanel";
 
 interface AiHealthPayload {
+  status?: string;
   ok: boolean;
-  mode: "llm" | "local-db-engine";
-  model: string;
-  baseUrlHost: string;
-  apiKeyConfigured: boolean;
-  apiKeyStatusLabel: string;
-  llmReachable: boolean | null;
-  dbConnected: boolean;
-  dbStats: {
+  mode?: "llm" | "local-db-engine";
+  model?: string;
+  baseUrlHost?: string;
+  apiKeyConfigured?: boolean;
+  apiKeyStatusLabel?: string;
+  llmReachable?: boolean | null;
+  dbConnected?: boolean;
+  dbStats?: {
     products: number;
     orders: number;
     users: number;
     roles: number;
     purchaseOrders: number;
   };
-  latencyMs: number;
-  message: string;
+  latencyMs?: number;
+  message?: string;
   checkedAt: string;
 }
 
@@ -120,7 +121,7 @@ export default function AdminSettingsPage() {
         currentUser={currentUser}
         passcodeRequired={passcodeRequired}
         errorMessage="在此建立服务端签名 HttpOnly 会话后，即可在系统管理页面与 AI 确认式采购写库接口中通过 RBAC 权限校验。"
-        onAuthChanged={fetchAuthAndRoles}
+        onAuthChanged={() => { fetchAuthAndRoles(); fetchStatus(false); }}
       />
 
       {/* AI Service Configuration & Connectivity Check */}
@@ -172,7 +173,7 @@ export default function AdminSettingsPage() {
           </div>
         )}
 
-        {health && (
+        {health && health.mode && (
           <div
             className="rounded-xl border p-4 space-y-3"
             style={{
@@ -280,7 +281,7 @@ AI_MODEL="gpt-4o-mini"`}
         <p className="text-xs leading-relaxed" style={{ color: "var(--el-text-color-secondary)" }}>
           当前使用 <strong>Prisma ORM + SQLite</strong> 实现本地零配置持久化存储；所有 AI 确认式采购写库与 RBAC 角色用户变更均通过 <code>prisma.$transaction</code> 原子写入数据库。
         </p>
-        {health?.dbConnected && (
+        {health?.dbConnected && health.dbStats && (
           <div className="grid grid-cols-2 sm:grid-cols-5 gap-2.5 pt-1 text-xs">
             {[
               { label: "商品 SKU", value: health.dbStats.products },

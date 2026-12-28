@@ -1,5 +1,6 @@
-import { NextResponse } from "next/server";
+import { NextRequest, NextResponse } from "next/server";
 import { prisma } from "@/lib/prisma";
+import { requireAuthAndPermission } from "@/app/api/system/_lib/auth";
 
 export const dynamic = "force-dynamic";
 
@@ -12,7 +13,7 @@ function extractSafeHost(url: string): string {
   }
 }
 
-async function runHealthCheck(probeUpstream: boolean) {
+async function runAuthorizedHealthCheck(probeUpstream: boolean) {
   const startedAt = Date.now();
   const apiKey = (process.env.AI_API_KEY || "").trim();
   const baseUrl = (process.env.AI_API_BASE_URL || "https://api.openai.com/v1").replace(/\/$/, "");
@@ -70,6 +71,7 @@ async function runHealthCheck(probeUpstream: boolean) {
 
   return NextResponse.json({
     ok: dbConnected,
+    status: dbConnected ? "online" : "degraded",
     mode: hasApiKey ? "llm" : "local-db-engine",
     model: hasApiKey ? model : "local-db-engine",
     baseUrlHost: extractSafeHost(baseUrl),
@@ -84,10 +86,31 @@ async function runHealthCheck(probeUpstream: boolean) {
   });
 }
 
-export async function GET() {
-  return runHealthCheck(false);
+/**
+ * GET /api/ai/health：
+ * - 匿名或无 `system:settings` 权限时，仅返回最小在线状态（完全不暴露数据库统计、模型或上游配置）
+ * - 已登录且具备 `system:settings` 权限时，返回完整诊断信息供系统配置页展示
+ */
+export async function GET(req: NextRequest) {
+  const authCheck = await requireAuthAndPermission(req, ["system:settings"]);
+  if (!authCheck.ok) {
+    return NextResponse.json({
+      ok: true,
+      status: "online",
+      checkedAt: new Date().toISOString(),
+    });
+  }
+  return runAuthorizedHealthCheck(false);
 }
 
-export async function POST() {
-  return runHealthCheck(true);
+/**
+ * POST /api/ai/health：
+ * - 强制要求 `system:settings` 权限（未登录 401，无权 403，生产未配密钥 503），防止匿名触发上游探针与泄露 dbStats
+ */
+export async function POST(req: NextRequest) {
+  const authCheck = await requireAuthAndPermission(req, ["system:settings"]);
+  if (!authCheck.ok) {
+    return authCheck.response;
+  }
+  return runAuthorizedHealthCheck(true);
 }

@@ -22,6 +22,7 @@ const PUBLIC_PRODUCT_SELECT = {
 /**
  * C 端公开商品导购接口：
  * - 严格仅查询 status = "ON_SALE" 且 stock > 0 的公开在售商品
+ * - 同步排除 Category 表中状态为 HIDDEN 的隐藏分类商品
  * - 显式使用 PUBLIC_PRODUCT_SELECT，绝不查询或返回成本价、安全库存、仓库、采购或财务等内部字段
  */
 export async function POST(req: NextRequest) {
@@ -33,11 +34,22 @@ export async function POST(req: NextRequest) {
     const category: string =
       typeof body?.category === "string" ? body.category.trim().slice(0, 50) : "";
 
+    const hiddenCategories = await prisma.category.findMany({
+      where: { status: "HIDDEN" },
+      select: { name: true },
+    });
+    const hiddenCategoryNames = hiddenCategories.map((c) => c.name);
+
     const products = await prisma.product.findMany({
       where: {
         status: "ON_SALE",
         stock: { gt: 0 },
-        ...(category ? { category: { contains: category } } : {}),
+        AND: [
+          ...(hiddenCategoryNames.length > 0
+            ? [{ category: { notIn: hiddenCategoryNames } }]
+            : []),
+          ...(category ? [{ category: { contains: category } }] : []),
+        ],
         ...(Number.isFinite(maxBudget) && (maxBudget as number) > 0
           ? { price: { lte: maxBudget as number } }
           : {}),

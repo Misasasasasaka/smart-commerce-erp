@@ -19,6 +19,18 @@ const USER_PUBLIC_SELECT = {
   createdAt: true,
 } as const;
 
+function isPrismaUniqueConstraintError(err: unknown): boolean {
+  if (typeof err !== "object" || err === null) return false;
+  if ("code" in err && (err as { code?: unknown }).code === "P2002") return true;
+  if ("message" in err && typeof (err as { message?: unknown }).message === "string") {
+    const msg = (err as { message: string }).message;
+    if (msg.includes("Unique constraint failed") || msg.includes("UNIQUE constraint failed")) {
+      return true;
+    }
+  }
+  return false;
+}
+
 export async function GET(req: NextRequest) {
   const authCheck = await requireAuthAndPermission(req, ["system:user"]);
   if (!authCheck.ok) {
@@ -95,54 +107,41 @@ export async function POST(req: NextRequest) {
       return NextResponse.json({ error: "请输入有效的邮箱地址" }, { status: 400 });
     }
 
-    const txResult = await prisma.$transaction(async (tx) => {
-      const existingRoles = await tx.role.findMany({ select: { roleKey: true } });
-      const allowedRoleKeys = new Set([...existingRoles.map((r) => r.roleKey), "BUYER"]);
-      if (!allowedRoleKeys.has(role)) {
-        return { error: `无效的角色标识：${role}`, status: 400 as const };
-      }
-
-      const duplicate = await tx.user.findFirst({
-        where: { OR: [{ username }, { email }] },
-        select: { username: true, email: true },
-      });
-      if (duplicate) {
-        return {
-          error: duplicate.username === username ? "该用户名已存在" : "该邮箱已被占用",
-          status: 400 as const,
-        };
-      }
-
-      const user = await tx.user.create({
-        data: {
-          username,
-          nickname: nickname || username,
-          email,
-          role,
-          region,
-          status: "ACTIVE",
-        },
-        select: USER_PUBLIC_SELECT,
-      });
-
-      await tx.activityLog.create({
-        data: {
-          type: "SYSTEM",
-          title: "新增系统用户",
-          detail: `操作人 ${authCheck.auth.user.username} 创建账号 ${user.username}（${user.nickname}），分配角色 ${user.role}`,
-          timeLabel: "刚刚",
-        },
-      });
-
-      return { user, status: 201 as const };
-    });
-
-    if ("error" in txResult) {
-      return NextResponse.json({ error: txResult.error }, { status: txResult.status });
+    const existingRoles = await prisma.role.findMany({ select: { roleKey: true } });
+    const allowedRoleKeys = new Set([...existingRoles.map((r) => r.roleKey), "BUYER"]);
+    if (!allowedRoleKeys.has(role)) {
+      return NextResponse.json({ error: `无效的角色标识：${role}` }, { status: 400 });
     }
 
-    return NextResponse.json({ item: txResult.user }, { status: 201 });
-  } catch {
+    const user = await prisma.user.create({
+      data: {
+        username,
+        nickname: nickname || username,
+        email,
+        role,
+        region,
+        status: "ACTIVE",
+      },
+      select: USER_PUBLIC_SELECT,
+    });
+
+    await prisma.activityLog.create({
+      data: {
+        type: "SYSTEM",
+        title: "新增系统用户",
+        detail: `操作人 ${authCheck.auth.user.username} 创建账号 ${user.username}（${user.nickname}），分配角色 ${user.role}`,
+        timeLabel: "刚刚",
+      },
+    });
+
+    return NextResponse.json({ item: user }, { status: 201 });
+  } catch (err) {
+    if (isPrismaUniqueConstraintError(err)) {
+      return NextResponse.json(
+        { error: "该用户名或邮箱已被占用，请勿重复提交", code: "DUPLICATE_CONFLICT" },
+        { status: 409 }
+      );
+    }
     return NextResponse.json({ error: "新增用户失败，请检查表单内容" }, { status: 500 });
   }
 }
@@ -248,7 +247,11 @@ export async function PATCH(req: NextRequest) {
           select: { id: true },
         });
         if (conflict) {
-          return { error: "该邮箱已被其他账号使用", status: 400 as const };
+          return {
+            error: "该邮箱已被其他账号使用",
+            code: "DUPLICATE_CONFLICT",
+            status: 409 as const,
+          };
         }
       }
 
@@ -298,11 +301,20 @@ export async function PATCH(req: NextRequest) {
     });
 
     if ("error" in txResult) {
-      return NextResponse.json({ error: txResult.error }, { status: txResult.status });
+      return NextResponse.json(
+        { error: txResult.error, ...(txResult.code ? { code: txResult.code } : {}) },
+        { status: txResult.status }
+      );
     }
 
     return NextResponse.json({ item: txResult.user });
-  } catch {
+  } catch (err) {
+    if (isPrismaUniqueConstraintError(err)) {
+      return NextResponse.json(
+        { error: "该邮箱已被其他账号占用，请更换后重试", code: "DUPLICATE_CONFLICT" },
+        { status: 409 }
+      );
+    }
     return NextResponse.json({ error: "更新用户信息失败" }, { status: 500 });
   }
 }

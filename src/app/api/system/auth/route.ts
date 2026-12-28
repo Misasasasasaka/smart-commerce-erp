@@ -3,14 +3,22 @@ import { prisma } from "@/lib/prisma";
 import {
   attachSessionCookie,
   AuthConfigError,
+  checkLoginRateLimit,
+  clearLoginFailures,
   clearSessionCookie,
   createSessionToken,
   getAuthRuntimeStatus,
+  recordLoginFailure,
   requireAuthAndPermission,
   verifyPerAccountPassword,
 } from "../_lib/auth";
 
 export const dynamic = "force-dynamic";
+
+const GENERIC_LOGIN_ERROR = {
+  error: "用户名或密码错误",
+  code: "INVALID_CREDENTIALS",
+} as const;
 
 export async function GET(req: NextRequest) {
   const runtime = getAuthRuntimeStatus();
@@ -86,13 +94,32 @@ export async function POST(req: NextRequest) {
       return NextResponse.json({ error: "请输入登录用户名" }, { status: 400 });
     }
 
+    // 单实例防爆破限流检查（按 IP 与 IP+账号 滑动窗口）
+    const limitCheck = checkLoginRateLimit(req, username);
+    if (!limitCheck.allowed) {
+      return NextResponse.json(
+        {
+          error: `登录失败次数过多，请在 ${limitCheck.retryAfterSeconds} 秒后重试`,
+          code: "RATE_LIMITED",
+          retryAfterSeconds: limitCheck.retryAfterSeconds,
+        },
+        {
+          status: 429,
+          headers: {
+            "Retry-After": String(limitCheck.retryAfterSeconds),
+          },
+        }
+      );
+    }
+
     if (runtime.credentialsConfigured) {
       if (!password) {
         return NextResponse.json({ error: "请输入该账号的独立密码" }, { status: 400 });
       }
       const valid = verifyPerAccountPassword(username, password);
       if (!valid) {
-        return NextResponse.json({ error: "用户名或密码错误" }, { status: 401 });
+        recordLoginFailure(req, username);
+        return NextResponse.json(GENERIC_LOGIN_ERROR, { status: 401 });
       }
     } else if (!runtime.demoLoginEnabled) {
       return NextResponse.json(
@@ -115,12 +142,10 @@ export async function POST(req: NextRequest) {
       },
     });
 
-    if (!user) {
-      return NextResponse.json({ error: "用户名或密码错误" }, { status: 401 });
-    }
-
-    if (user.status !== "ACTIVE") {
-      return NextResponse.json({ error: "该账号已停用，无法登录" }, { status: 403 });
+    // 统一返回模糊 401，防止通过登录响应枚举账号是否存在或是否停用
+    if (!user || user.status !== "ACTIVE") {
+      recordLoginFailure(req, username);
+      return NextResponse.json(GENERIC_LOGIN_ERROR, { status: 401 });
     }
 
     const roleRecord = await prisma.role.findUnique({
@@ -137,6 +162,7 @@ export async function POST(req: NextRequest) {
         : [];
 
     const token = createSessionToken(user.id);
+    clearLoginFailures(req, username);
 
     await prisma.activityLog.create({
       data: {

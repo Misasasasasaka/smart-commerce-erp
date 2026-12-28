@@ -2,10 +2,30 @@ import { createHash, createHmac, randomBytes, scryptSync, timingSafeEqual } from
 import { NextRequest, NextResponse } from "next/server";
 import { prisma } from "@/lib/prisma";
 
+/**
+ * Agent 6 独占目录内的临时服务端认证适配层：
+ * - 主审已启动共享认证基础分支 `feat/shared-auth-foundation`（将统一 `src/lib/auth.ts`、
+ *   `User.passwordHash`、全局 `/login` 与 `src/middleware.ts`）。
+ * - 本模块不作为第二套永久认证体系；待共享认证基础 PR 合入 `main` 后，
+ *   Agent 6 所有路由仅需将本文件中的 `requireAuthAndPermission` / `hasAnyRequiredPermission` /
+ *   `signPayloadToken` / `verifyPayloadToken` 切换为调用共享 `src/lib/auth.ts` 契约即可。
+ */
+
 export const SESSION_COOKIE_NAME = "sc_session";
-const SESSION_TTL_SECONDS = 8 * 60 * 60; // 8 hours
+export const SESSION_TTL_SECONDS = 8 * 60 * 60; // 8 hours
 const MIN_PRODUCTION_SESSION_SECRET_LEN = 32;
 const MIN_DEV_SESSION_SECRET_LEN = 16;
+
+// 单实例登录防爆破限流参数（滑动窗口）
+const LOGIN_WINDOW_MS = 15 * 60 * 1000; // 15 minutes
+const MAX_FAILURES_PER_ACCOUNT = 5;
+const MAX_FAILURES_PER_IP = 15;
+const MAX_RATE_LIMIT_ENTRIES = 5000;
+
+interface RateLimitBucket {
+  failures: number[];
+  lockedUntil: number;
+}
 
 export class AuthConfigError extends Error {
   readonly code = "AUTH_NOT_CONFIGURED";
@@ -15,12 +35,97 @@ export class AuthConfigError extends Error {
   }
 }
 
-const globalForSecret = globalThis as unknown as {
+const globalForAuth = globalThis as unknown as {
   __smartCommerceDevOnlySessionSecret?: Buffer;
+  __smartCommerceLoginRateLimiter?: Map<string, RateLimitBucket>;
 };
+
+const loginRateLimiter =
+  globalForAuth.__smartCommerceLoginRateLimiter ?? new Map<string, RateLimitBucket>();
+if (!globalForAuth.__smartCommerceLoginRateLimiter) {
+  globalForAuth.__smartCommerceLoginRateLimiter = loginRateLimiter;
+}
 
 export function isProductionRuntime(): boolean {
   return process.env.NODE_ENV === "production";
+}
+
+function getClientIpKey(req: NextRequest): string {
+  const xff = (req.headers.get("x-forwarded-for") || "").split(",")[0]?.trim();
+  const realIp = (req.headers.get("x-real-ip") || "").trim();
+  const raw = xff || realIp || "local";
+  return raw.slice(0, 64);
+}
+
+function pruneBucket(bucket: RateLimitBucket, now: number): void {
+  const cutoff = now - LOGIN_WINDOW_MS;
+  bucket.failures = bucket.failures.filter((ts) => ts > cutoff);
+  if (bucket.lockedUntil <= now) {
+    bucket.lockedUntil = 0;
+  }
+}
+
+function pruneRateLimiterIfNeeded(now: number): void {
+  if (loginRateLimiter.size <= MAX_RATE_LIMIT_ENTRIES) return;
+  for (const [k, b] of Array.from(loginRateLimiter.entries())) {
+    pruneBucket(b, now);
+    if (b.failures.length === 0 && b.lockedUntil === 0) {
+      loginRateLimiter.delete(k);
+    }
+  }
+}
+
+export function checkLoginRateLimit(
+  req: NextRequest,
+  username: string
+): { allowed: true } | { allowed: false; retryAfterSeconds: number } {
+  const now = Date.now();
+  const ip = getClientIpKey(req);
+  const keys = [`ip:${ip}`, `acct:${ip}:${username.toLowerCase()}`];
+
+  let maxRetryMs = 0;
+  for (const key of keys) {
+    const bucket = loginRateLimiter.get(key);
+    if (!bucket) continue;
+    pruneBucket(bucket, now);
+    if (bucket.lockedUntil > now) {
+      maxRetryMs = Math.max(maxRetryMs, bucket.lockedUntil - now);
+    }
+  }
+
+  if (maxRetryMs > 0) {
+    return {
+      allowed: false,
+      retryAfterSeconds: Math.max(1, Math.ceil(maxRetryMs / 1000)),
+    };
+  }
+  return { allowed: true };
+}
+
+export function recordLoginFailure(req: NextRequest, username: string): void {
+  const now = Date.now();
+  pruneRateLimiterIfNeeded(now);
+  const ip = getClientIpKey(req);
+
+  const targets: Array<{ key: string; limit: number }> = [
+    { key: `ip:${ip}`, limit: MAX_FAILURES_PER_IP },
+    { key: `acct:${ip}:${username.toLowerCase()}`, limit: MAX_FAILURES_PER_ACCOUNT },
+  ];
+
+  for (const { key, limit } of targets) {
+    const bucket = loginRateLimiter.get(key) ?? { failures: [], lockedUntil: 0 };
+    pruneBucket(bucket, now);
+    bucket.failures.push(now);
+    if (bucket.failures.length >= limit) {
+      bucket.lockedUntil = now + LOGIN_WINDOW_MS;
+    }
+    loginRateLimiter.set(key, bucket);
+  }
+}
+
+export function clearLoginFailures(req: NextRequest, username: string): void {
+  const ip = getClientIpKey(req);
+  loginRateLimiter.delete(`acct:${ip}:${username.toLowerCase()}`);
 }
 
 /**
@@ -44,10 +149,10 @@ export function getServerSigningSecret(): Buffer {
     return createHash("sha256").update(envSecret, "utf8").digest();
   }
 
-  if (!globalForSecret.__smartCommerceDevOnlySessionSecret) {
-    globalForSecret.__smartCommerceDevOnlySessionSecret = randomBytes(32);
+  if (!globalForAuth.__smartCommerceDevOnlySessionSecret) {
+    globalForAuth.__smartCommerceDevOnlySessionSecret = randomBytes(32);
   }
-  return globalForSecret.__smartCommerceDevOnlySessionSecret;
+  return globalForAuth.__smartCommerceDevOnlySessionSecret;
 }
 
 export function isSessionSecretReady(): boolean {
@@ -132,11 +237,6 @@ export function loadPerAccountCredentials(): {
   }
 }
 
-/**
- * 演示登录门禁（严格 fail-closed）：
- * - 生产环境（NODE_ENV === "production"，含 next start）永远禁止无凭据演示登录
- * - 非生产环境仅在未配置按账号凭据且显式设置 ALLOW_DEMO_LOGIN="true" 时才允许
- */
 export function isDemoLoginEnabled(): boolean {
   if (isProductionRuntime()) return false;
   const creds = loadPerAccountCredentials();
@@ -213,7 +313,7 @@ const DUMMY_SCRYPT_SALT = "00112233445566778899aabbccddeeff";
 const DUMMY_SCRYPT_HASH = Buffer.alloc(64, 0);
 
 /**
- * 校验单账号独立凭据（抗时序攻击、防跨账号冒充）：
+ * 校验单账号独立凭据（抗时序攻击、防账号枚举与跨账号冒充）：
  * - 仅匹配该 username 绑定的独立 scrypt 哈希，不允许共享口令切换任意角色
  */
 export function verifyPerAccountPassword(username: string, password: string): boolean {
@@ -221,7 +321,6 @@ export function verifyPerAccountPassword(username: string, password: string): bo
   if (!creds.configured) return false;
   const entry = creds.validEntries.get(username);
   if (!entry) {
-    // 恒定时间假校验，避免通过耗时枚举存在哪些凭据账号
     const dummy = scryptSync(password || "", DUMMY_SCRYPT_SALT, 64);
     timingSafeEqual(dummy, DUMMY_SCRYPT_HASH);
     return false;
@@ -334,9 +433,8 @@ export function hasAnyRequiredPermission(
  * 服务端严格身份与 RBAC 权限校验（Fail-Closed）：
  * - 生产环境 SESSION_SECRET 缺失或长度不足 -> 503 AUTH_NOT_CONFIGURED
  * - 仅信任服务端 HMAC 签名 HttpOnly Cookie（绝不信任客户端自定义 Header 或前端传参角色）
+ * - 严格校验签发时间 iat 与过期时间 exp，过期会话立即返回 401 SESSION_INVALID
  * - 每次请求实时回查 Prisma User 与 Role 表，停用或权限变更立即生效
- * - 未登录/签名无效/会话过期 -> 401
- * - 账号已停用/角色停用/缺少权限点 -> 403
  */
 export async function requireAuthAndPermission(
   req: NextRequest,
@@ -386,7 +484,15 @@ export async function requireAuthAndPermission(
   }
 
   const now = Math.floor(Date.now() / 1000);
-  if (!payload || !payload.uid || typeof payload.exp !== "number" || payload.exp <= now) {
+  if (
+    !payload ||
+    !payload.uid ||
+    typeof payload.iat !== "number" ||
+    typeof payload.exp !== "number" ||
+    payload.iat > now + 60 ||
+    payload.exp <= now ||
+    payload.exp - payload.iat > SESSION_TTL_SECONDS + 60
+  ) {
     return {
       ok: false,
       response: NextResponse.json(

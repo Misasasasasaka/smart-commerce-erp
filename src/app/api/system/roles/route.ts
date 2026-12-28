@@ -81,6 +81,18 @@ const PERMISSION_CATALOG: PermissionGroup[] = [
 
 const ROLE_KEY_REGEX = /^[A-Z][A-Z0-9_]{1,31}$/;
 
+function isPrismaUniqueConstraintError(err: unknown): boolean {
+  if (typeof err !== "object" || err === null) return false;
+  if ("code" in err && (err as { code?: unknown }).code === "P2002") return true;
+  if ("message" in err && typeof (err as { message?: unknown }).message === "string") {
+    const msg = (err as { message: string }).message;
+    if (msg.includes("Unique constraint failed") || msg.includes("UNIQUE constraint failed")) {
+      return true;
+    }
+  }
+  return false;
+}
+
 function normalizePermissions(input: unknown): string {
   const list = Array.isArray(input)
     ? input.filter((p): p is string => typeof p === "string")
@@ -160,47 +172,42 @@ export async function POST(req: NextRequest) {
       return NextResponse.json({ error: "请至少为该角色勾选一个权限点" }, { status: 400 });
     }
 
-    const txResult = await prisma.$transaction(async (tx) => {
-      const exists = await tx.role.findUnique({ where: { roleKey } });
-      if (exists) {
-        return { error: `角色标识 ${roleKey} 已存在`, status: 400 as const };
-      }
-
-      const role = await tx.role.create({
-        data: {
-          roleName,
-          roleKey,
-          description,
-          permissions,
-          status: "ACTIVE",
-        },
-      });
-      await tx.activityLog.create({
-        data: {
-          type: "SYSTEM",
-          title: "新增 RBAC 角色",
-          detail: `操作人 ${authCheck.auth.user.username} 创建角色 ${role.roleName}（${role.roleKey}），权限数 ${permissions.split(",").length} 项`,
-          timeLabel: "刚刚",
-        },
-      });
-      return { role, status: 201 as const };
+    const role = await prisma.role.create({
+      data: {
+        roleName,
+        roleKey,
+        description,
+        permissions,
+        status: "ACTIVE",
+      },
     });
 
-    if ("error" in txResult) {
-      return NextResponse.json({ error: txResult.error }, { status: txResult.status });
-    }
+    await prisma.activityLog.create({
+      data: {
+        type: "SYSTEM",
+        title: "新增 RBAC 角色",
+        detail: `操作人 ${authCheck.auth.user.username} 创建角色 ${role.roleName}（${role.roleKey}），权限数 ${permissions.split(",").length} 项`,
+        timeLabel: "刚刚",
+      },
+    });
 
     return NextResponse.json(
       {
         item: {
-          ...txResult.role,
-          permissionList: txResult.role.permissions.split(",").filter(Boolean),
+          ...role,
+          permissionList: role.permissions.split(",").filter(Boolean),
           userCount: 0,
         },
       },
       { status: 201 }
     );
-  } catch {
+  } catch (err) {
+    if (isPrismaUniqueConstraintError(err)) {
+      return NextResponse.json(
+        { error: "该角色标识已存在，请勿重复创建", code: "DUPLICATE_CONFLICT" },
+        { status: 409 }
+      );
+    }
     return NextResponse.json({ error: "新增角色失败" }, { status: 500 });
   }
 }
@@ -306,7 +313,13 @@ export async function PATCH(req: NextRequest) {
         userCount: txResult.userCount,
       },
     });
-  } catch {
+  } catch (err) {
+    if (isPrismaUniqueConstraintError(err)) {
+      return NextResponse.json(
+        { error: "角色唯一标识冲突，请刷新后重试", code: "DUPLICATE_CONFLICT" },
+        { status: 409 }
+      );
+    }
     return NextResponse.json({ error: "更新角色权限失败" }, { status: 500 });
   }
 }

@@ -133,6 +133,24 @@ export interface ChatPermissionRequirement {
 
 const DRAFT_TTL_MS = 30 * 60 * 1000; // 30 minutes
 
+/**
+ * 严格校验金额精度（精确到分，最多两位小数），拒绝 <= 0、非有限值或小数分（如 10.123），绝不静默四舍五入。
+ */
+export function parseExactCents(value: unknown): number | null {
+  if (typeof value !== "number" || !Number.isFinite(value) || value <= 0) return null;
+  const text = String(value);
+  if (/e/i.test(text)) return null;
+  const dotIdx = text.indexOf(".");
+  if (dotIdx !== -1 && text.length - dotIdx - 1 > 2) {
+    return null;
+  }
+  const cents = Math.round(value * 100);
+  if (!Number.isSafeInteger(cents) || cents <= 0) return null;
+  if (Math.abs(cents / 100 - value) > 1e-9) return null;
+  return cents;
+}
+
+
 export function getQuickPromptsByPageContext(pageContext: string): string[] {
   const ctx = (pageContext || "").toLowerCase();
 
@@ -407,7 +425,7 @@ export async function collectScopedBusinessSnapshot(
           stock: p.stock,
           safetyStock: p.safetyStock,
           suggestedRestock: Math.max(p.safetyStock * 2 - p.stock, 100),
-          costPrice: p.costPrice > 0 ? p.costPrice : Math.round(p.price * 0.52),
+          costPrice: p.costPrice,
           price: p.price,
           unit: p.unit || "件",
           warehouse: p.warehouse,
@@ -525,11 +543,14 @@ export function buildRestockDraftAction(
   }
 
   const expectedDate = getExpectedDeliveryDate(7);
-  const items: PurchaseOrderDraftItem[] = snapshot.lowStockProducts.slice(0, 6).map((p) => {
+  const items: PurchaseOrderDraftItem[] = [];
+  for (const p of snapshot.lowStockProducts.slice(0, 6)) {
+    const unitCostCents = parseExactCents(p.costPrice);
+    if (unitCostCents === null) continue;
+    const totalCents = unitCostCents * p.suggestedRestock;
+    if (!Number.isSafeInteger(totalCents) || totalCents <= 0) continue;
     const supplier = matchSupplierForCategory(p.category, snapshot.suppliers) || snapshot.suppliers[0];
-    const unitCost = p.costPrice > 0 ? p.costPrice : Math.round(p.price * 0.52);
-    const estimatedAmount = Math.round(unitCost * p.suggestedRestock);
-    return {
+    items.push({
       skuCode: p.skuCode,
       productName: p.name,
       category: p.category,
@@ -538,13 +559,14 @@ export function buildRestockDraftAction(
       safetyStock: p.safetyStock,
       quantity: p.suggestedRestock,
       unit: p.unit || "件",
-      unitCost,
-      estimatedAmount,
+      unitCost: unitCostCents / 100,
+      estimatedAmount: totalCents / 100,
       supplierId: supplier.id,
       supplierName: supplier.name,
       expectedDate,
-    };
-  });
+    });
+  }
+  if (items.length === 0) return null;
 
   const totalQuantity = items.reduce((sum, i) => sum + i.quantity, 0);
   const totalAmount = items.reduce((sum, i) => sum + i.estimatedAmount, 0);

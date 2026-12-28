@@ -2,7 +2,7 @@ import { randomBytes } from "crypto";
 import { NextRequest, NextResponse } from "next/server";
 import { prisma } from "@/lib/prisma";
 import { formatCurrency } from "@/lib/format";
-import { SignedPurchaseDraftPayload } from "@/lib/ai-tools";
+import { parseExactCents, SignedPurchaseDraftPayload } from "@/lib/ai-tools";
 import {
   AuthConfigError,
   requireAuthAndPermission,
@@ -11,13 +11,15 @@ import {
 
 export const dynamic = "force-dynamic";
 
-const MAX_SINGLE_ACTION_TOTAL_AMOUNT = 50_000_000;
+const MAX_SINGLE_ACTION_TOTAL_CENTS = 50_000_000 * 100; // 50,000,000.00 CNY in exact cents
 const MAX_DAYS_AHEAD = 365;
 
 interface DraftItemOverrideInput {
   skuCode?: unknown;
   quantity?: unknown;
   expectedDate?: unknown;
+  unitCost?: unknown;
+  estimatedAmount?: unknown;
 }
 
 interface NormalizedPurchaseOrderItem {
@@ -132,7 +134,7 @@ export async function POST(req: NextRequest) {
       return NextResponse.json({ error: "服务端草稿明细无效" }, { status: 400 });
     }
 
-    // 校验客户端传入明细（若传入，必须与服务端草稿 SKU 严格一致，且数量/日期严格校验，严禁四舍五入）
+    // 校验客户端传入明细（若传入，必须与服务端草稿 SKU 严格一致，数量/日期/价格精度均严格校验，严禁静默四舍五入）
     const overrideMap = new Map<string, DraftItemOverrideInput>();
     if (rawItems !== undefined) {
       if (rawItems.length !== signedDraft.items.length) {
@@ -145,6 +147,25 @@ export async function POST(req: NextRequest) {
         const skuCode = typeof item?.skuCode === "string" ? item.skuCode.trim() : "";
         if (!skuCode || overrideMap.has(skuCode)) {
           return NextResponse.json({ error: "提交明细包含无效或重复的 SKU 编码" }, { status: 400 });
+        }
+        // 若客户端附带价格字段，必须先通过精确到分的精度校验（拒绝小数分/非法精度，不静默四舍五入），随后仍以数据库成本重算为准
+        if (item.unitCost !== undefined && parseExactCents(item.unitCost) === null) {
+          return NextResponse.json(
+            {
+              error: `SKU ${skuCode} 的单价精度非法（仅接受大于 0 且最多两位小数的金额，拒绝小数分）`,
+              code: "INVALID_PRICE_PRECISION",
+            },
+            { status: 400 }
+          );
+        }
+        if (item.estimatedAmount !== undefined && parseExactCents(item.estimatedAmount) === null) {
+          return NextResponse.json(
+            {
+              error: `SKU ${skuCode} 的金额精度非法（仅接受大于 0 且最多两位小数的金额，拒绝小数分）`,
+              code: "INVALID_PRICE_PRECISION",
+            },
+            { status: 400 }
+          );
         }
         overrideMap.set(skuCode, item);
       }
@@ -167,7 +188,7 @@ export async function POST(req: NextRequest) {
     acquiredActionId = actionId;
     acquiredLock = true;
 
-    // 4. 从真实数据库回查商品与供应商并由服务端重算金额（绝不信任客户端传入的金额/单价）
+    // 4. 从真实数据库回查商品与供应商并按精确整数分重算金额（绝不信任客户端金额，绝不静默四舍五入小数分）
     const skuCodes = signedDraft.items.map((i) => i.skuCode);
     const supplierIds = Array.from(new Set(signedDraft.items.map((i) => i.supplierId)));
 
@@ -180,7 +201,7 @@ export async function POST(req: NextRequest) {
     const supplierMap = new Map(suppliers.map((s) => [s.id, s]));
 
     const normalizedItems: NormalizedPurchaseOrderItem[] = [];
-    let grandTotalAmount = 0;
+    let grandTotalCents = 0;
 
     for (const signedItem of signedDraft.items) {
       const product = productMap.get(signedItem.skuCode);
@@ -228,31 +249,43 @@ export async function POST(req: NextRequest) {
         );
       }
 
-      const authoritativeUnitCost =
-        product.costPrice > 0 ? product.costPrice : Math.round(product.price * 0.52);
-      const authoritativeAmount = Math.round(authoritativeUnitCost * targetQuantity);
-      if (!Number.isFinite(authoritativeAmount) || authoritativeAmount <= 0) {
+      // 严格校验数据库采购成本价为合法精确分（拒绝 <=0 或小数分，绝不 silently round）
+      const unitCostCents = parseExactCents(product.costPrice);
+      if (unitCostCents === null) {
         return NextResponse.json(
-          { error: `商品「${product.name}」服务端成本重算异常` },
+          {
+            error: `商品「${product.name}」采购成本价非法（需大于 0 且最多两位小数，拒绝小数分或静默四舍五入）`,
+            code: "INVALID_PRICE_PRECISION",
+          },
           { status: 400 }
         );
       }
 
-      grandTotalAmount += authoritativeAmount;
+      const authoritativeCents = unitCostCents * targetQuantity;
+      if (!Number.isSafeInteger(authoritativeCents) || authoritativeCents <= 0) {
+        return NextResponse.json(
+          { error: `商品「${product.name}」服务端金额计算溢出或异常`, code: "INVALID_PRICE_PRECISION" },
+          { status: 400 }
+        );
+      }
+
+      grandTotalCents += authoritativeCents;
       normalizedItems.push({
         materialName: `${product.name} (${product.skuCode} 补货)`,
         category: product.category || supplier.category,
         quantity: targetQuantity,
         unit: product.unit || "件",
-        amount: authoritativeAmount,
+        amount: authoritativeCents / 100,
         supplierId: supplier.id,
         expectedDate: targetDate,
       });
     }
 
-    if (grandTotalAmount > MAX_SINGLE_ACTION_TOTAL_AMOUNT) {
+    if (!Number.isSafeInteger(grandTotalCents) || grandTotalCents > MAX_SINGLE_ACTION_TOTAL_CENTS) {
       return NextResponse.json(
-        { error: `单次 AI 确认采购总额超出安全限额（上限 ${formatCurrency(MAX_SINGLE_ACTION_TOTAL_AMOUNT)}）` },
+        {
+          error: `单次 AI 确认采购总额超出安全限额（上限 ${formatCurrency(MAX_SINGLE_ACTION_TOTAL_CENTS / 100)}）`,
+        },
         { status: 400 }
       );
     }
@@ -295,7 +328,7 @@ export async function POST(req: NextRequest) {
         createdOrders.push(created);
       }
 
-      const totalAmount = createdOrders.reduce((sum, po) => sum + po.amount, 0);
+      const totalAmount = grandTotalCents / 100;
       const poNos = createdOrders.map((po) => po.poNo).join("、");
 
       await tx.activityLog.create({
@@ -322,7 +355,7 @@ export async function POST(req: NextRequest) {
       );
     }
 
-    const totalAmount = result.createdOrders.reduce((sum, po) => sum + po.amount, 0);
+    const totalAmount = grandTotalCents / 100;
 
     return NextResponse.json(
       {
