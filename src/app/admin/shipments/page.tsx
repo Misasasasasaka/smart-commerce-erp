@@ -33,6 +33,7 @@ interface ShipmentOrder {
   isMissingTracking: boolean;
   isPendingShip: boolean;
   isBlocked: boolean;
+  deductionEvidence: "LEDGER_CONFIRMED" | "LEGACY_CHECKOUT_EVIDENCE" | "UNVERIFIED_MISSING_LEDGER";
   items: Array<{
     id: string;
     productName: string;
@@ -90,6 +91,7 @@ export default function AdminShipmentsPage() {
   const [shippingOrder, setShippingOrder] = useState<ShipmentOrder | null>(null);
   const [carrier, setCarrier] = useState("顺丰速运");
   const [trackingNo, setTrackingNo] = useState("");
+  const [reconciliationDecision, setReconciliationDecision] = useState<"" | "DEDUCT_NOW" | "ALREADY_DEDUCTED">("");
   const [shipSubmitting, setShipSubmitting] = useState(false);
   const [shipError, setShipError] = useState<string | null>(null);
 
@@ -123,7 +125,12 @@ export default function AdminShipmentsPage() {
       if (data.summary) setSummary(data.summary);
       setSelectedIds((prev) =>
         prev.filter((id) =>
-          nextItems.some((o) => o.id === id && (o.isPendingShip || o.isMissingTracking))
+          nextItems.some(
+            (o) =>
+              o.id === id &&
+              (o.isMissingTracking ||
+                (o.isPendingShip && o.deductionEvidence !== "UNVERIFIED_MISSING_LEDGER"))
+          )
         )
       );
       setDetailOrder((prev) => (prev ? nextItems.find((o) => o.id === prev.id) || prev : null));
@@ -141,7 +148,11 @@ export default function AdminShipmentsPage() {
     return () => clearTimeout(timer);
   }, [load]);
 
-  const actionableOrders = orders.filter((o) => o.isPendingShip || o.isMissingTracking);
+  const actionableOrders = orders.filter(
+    (o) =>
+      o.isMissingTracking ||
+      (o.isPendingShip && o.deductionEvidence !== "UNVERIFIED_MISSING_LEDGER")
+  );
   const allActionableSelected =
     actionableOrders.length > 0 && actionableOrders.every((o) => selectedIds.includes(o.id));
 
@@ -172,6 +183,7 @@ export default function AdminShipmentsPage() {
           id: shippingOrder.id,
           carrier,
           trackingNo: trackingNo.trim() || undefined,
+          reconciliationDecision: reconciliationDecision || undefined,
         }),
       });
       const data = await res.json();
@@ -183,8 +195,12 @@ export default function AdminShipmentsPage() {
         data.mode === "BACKFILL_TRACKING"
           ? "已补录运单（历史已完成订单未重复扣库存）"
           : data.mode === "SHIPPED_REUSED_ORDER_DEDUCT"
-            ? "已确认发货（复用下单扣减流水，未重复扣库存）"
-            : "已出库发货并同步记录出库流水";
+            ? "已确认发货（复用 ORDER_DEDUCT 预扣，未重复扣库存）"
+            : data.mode === "SHIPPED_REUSED_LEGACY_DEDUCT"
+              ? "已确认发货（识别旧版商城下单已扣库存，未二次扣减）"
+              : data.mode === "SHIPPED_MANUAL_CONFIRMED_DEDUCTED"
+                ? "已确认发货（人工核对历史已扣库存，仅写运单）"
+                : "已出库发货并同步记录出库流水";
       showToast(
         "success",
         `订单 ${shippingOrder.orderNo} ${modeHint}（${data.item.carrier} ${data.item.trackingNo}）`
@@ -417,7 +433,7 @@ export default function AdminShipmentsPage() {
                   const badgeCls =
                     ORDER_BADGE_CLASS[o.status] ||
                     "bg-slate-500/15 text-slate-500 border-slate-500/30";
-                  const canAction = o.isPendingShip || o.isMissingTracking;
+                  const canAction = o.isMissingTracking || (o.isPendingShip && o.deductionEvidence !== "UNVERIFIED_MISSING_LEDGER");
 
                   return (
                     <tr key={o.id} className="hover:bg-[var(--el-fill-color-light)] transition">
@@ -470,15 +486,26 @@ export default function AdminShipmentsPage() {
                         {!o.fullRefunded && o.hasPendingAfterSale && (
                           <div className="text-[10px] text-amber-500">有待审售后</div>
                         )}
+                        {o.isPendingShip && o.deductionEvidence === "LEDGER_CONFIRMED" && (
+                          <div className="text-[10px] text-emerald-500">已写预扣流水</div>
+                        )}
+                        {o.isPendingShip && o.deductionEvidence === "LEGACY_CHECKOUT_EVIDENCE" && (
+                          <div className="text-[10px] text-sky-500">旧商城下单已预扣</div>
+                        )}
+                        {o.isPendingShip && o.deductionEvidence === "UNVERIFIED_MISSING_LEDGER" && (
+                          <div className="text-[10px] text-amber-500 font-medium">缺预扣流水·需人工核对</div>
+                        )}
                       </td>
                       <td className="p-3 text-right whitespace-nowrap space-x-2">
                         {o.isPendingShip && (
                           <button
                             type="button"
                             onClick={() => {
+                              setDetailOrder(null);
                               setShippingOrder(o);
                               setCarrier("顺丰速运");
                               setTrackingNo("");
+                              setReconciliationDecision("");
                               setShipError(null);
                             }}
                             className="text-[#409eff] font-medium hover:underline"
@@ -490,9 +517,11 @@ export default function AdminShipmentsPage() {
                           <button
                             type="button"
                             onClick={() => {
+                              setDetailOrder(null);
                               setShippingOrder(o);
                               setCarrier("顺丰速运");
                               setTrackingNo("");
+                              setReconciliationDecision("");
                               setShipError(null);
                             }}
                             className="text-amber-500 font-medium hover:underline"
@@ -520,7 +549,7 @@ export default function AdminShipmentsPage() {
 
       {/* 单笔发货 / 补录运单弹窗 */}
       {shippingOrder && (
-        <div className="fixed inset-0 z-50 bg-black/50 flex items-center justify-center p-4">
+        <div className="fixed inset-0 z-[60] bg-black/50 flex items-center justify-center p-4">
           <form
             onSubmit={handleSingleShip}
             className="saas-card max-w-md w-full p-6 space-y-4 shadow-xl"
@@ -546,6 +575,42 @@ export default function AdminShipmentsPage() {
                 </span>
               </div>
             )}
+
+            {shippingOrder.isPendingShip &&
+              shippingOrder.deductionEvidence === "UNVERIFIED_MISSING_LEDGER" && (
+                <div className="p-3 rounded-lg bg-amber-500/15 border border-amber-500/30 text-xs space-y-2">
+                  <div className="flex items-start gap-2 text-amber-500 font-medium">
+                    <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5" />
+                    <span>
+                      该订单缺少逐 SKU 的 ORDER_DEDUCT 预扣流水，且无旧版商城下单扣减证据。为防止重复扣减或漏扣，请人工核对后选择处理方式：
+                    </span>
+                  </div>
+                  <div className="space-y-1.5 pl-6">
+                    <label className="flex items-start gap-2 cursor-pointer text-[var(--el-text-color-primary)]">
+                      <input
+                        type="radio"
+                        name="reconciliationDecision"
+                        value="DEDUCT_NOW"
+                        checked={reconciliationDecision === "DEDUCT_NOW"}
+                        onChange={() => setReconciliationDecision("DEDUCT_NOW")}
+                        className="mt-0.5"
+                      />
+                      <span>确认下单未扣库存 → 本次发货扣减库存并写入 OUTBOUND 流水</span>
+                    </label>
+                    <label className="flex items-start gap-2 cursor-pointer text-[var(--el-text-color-primary)]">
+                      <input
+                        type="radio"
+                        name="reconciliationDecision"
+                        value="ALREADY_DEDUCTED"
+                        checked={reconciliationDecision === "ALREADY_DEDUCTED"}
+                        onChange={() => setReconciliationDecision("ALREADY_DEDUCTED")}
+                        className="mt-0.5"
+                      />
+                      <span>确认历史已扣库存 → 仅发货写运单，不重复扣减库存</span>
+                    </label>
+                  </div>
+                </div>
+              )}
 
             <div className="p-3 rounded-lg bg-[var(--el-fill-color-light)] border border-[var(--el-border-color-light)] text-xs space-y-1">
               <div className="flex justify-between">
@@ -609,7 +674,12 @@ export default function AdminShipmentsPage() {
               </button>
               <button
                 type="submit"
-                disabled={shipSubmitting}
+                disabled={
+                  shipSubmitting ||
+                  (shippingOrder.isPendingShip &&
+                    shippingOrder.deductionEvidence === "UNVERIFIED_MISSING_LEDGER" &&
+                    !reconciliationDecision)
+                }
                 className="px-4 py-2 rounded-lg bg-[#409eff] hover:bg-[#1677ff] disabled:opacity-60 text-white text-xs font-medium"
               >
                 {shipSubmitting

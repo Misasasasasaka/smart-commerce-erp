@@ -145,6 +145,7 @@ export default function AdminSuppliersPage() {
   }, [load]);
 
   function openCreateModal() {
+    setDetailSupplier(null);
     setForm(EMPTY_FORM);
     setEditingId(null);
     setFormError(null);
@@ -152,6 +153,7 @@ export default function AdminSuppliersPage() {
   }
 
   function openEditModal(s: SupplierRow) {
+    setDetailSupplier(null);
     setForm({
       name: s.name,
       category: s.category,
@@ -424,7 +426,7 @@ export default function AdminSuppliersPage() {
 
       {/* 新增 / 编辑供应商弹窗 */}
       {modalMode && (
-        <div className="fixed inset-0 z-50 bg-black/50 flex items-center justify-center p-4">
+        <div className="fixed inset-0 z-[60] bg-black/50 flex items-center justify-center p-4">
           <form
             onSubmit={handleSubmit}
             className="saas-card max-w-md w-full p-6 space-y-4 shadow-xl"
