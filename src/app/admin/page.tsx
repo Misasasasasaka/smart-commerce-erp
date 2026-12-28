@@ -1,25 +1,46 @@
 "use client";
 
-import React, { useEffect, useState } from "react";
+import React, { useCallback, useEffect, useMemo, useState } from "react";
 import Link from "next/link";
 import {
   AlertTriangle,
   ArrowUpRight,
   Box,
+  ChevronRight,
   ClipboardList,
   CloudSun,
   CreditCard,
   FileText,
   Package,
+  RefreshCw,
   ShoppingCart,
   Users,
   Wallet,
 } from "lucide-react";
 import { AiAssistantCard } from "@/components/admin/AiAssistantCard";
 import { ComboBarLineChart, DonutChart } from "@/components/admin/MiniCharts";
-import { formatCurrency, ORDER_STATUS_LABEL } from "@/lib/format";
+import { formatCurrency, formatDateTime } from "@/lib/format";
+
+type TimeRange = "7d" | "month" | "6m";
+type PendingTab = "all" | "procurement" | "sales" | "afterSale" | "inventory";
+
+interface PendingBusinessItem {
+  id: string;
+  category: "procurement" | "sales" | "afterSale" | "inventory";
+  categoryLabel: string;
+  code: string;
+  title: string;
+  subtitle: string;
+  amount: number | null;
+  badge: string;
+  badgeTone: "amber" | "blue" | "rose" | "indigo" | "emerald";
+  href: string;
+  createdAt: string;
+}
 
 interface DashboardData {
+  range: TimeRange;
+  updatedAt: string;
   kpis: {
     totalSales: number;
     totalPurchase: number;
@@ -27,7 +48,15 @@ interface DashboardData {
     receivable: number;
     totalOrders: number;
     totalRefund: number;
+    grossMargin: number;
+    netSales: number;
   };
+  salesTrend: Array<{
+    label: string;
+    bar: number;
+    line: number;
+    orderCount: number;
+  }>;
   stockAlerts: {
     highStockCount: number;
     lowStockCount: number;
@@ -46,14 +75,14 @@ interface DashboardData {
     afterSalesPending: number;
     ordersToAudit: number;
   };
-  recentOrders: Array<{
-    id: string;
-    orderNo: string;
-    customerName: string;
-    totalAmount: number;
-    status: string;
-    salesRep: string;
-  }>;
+  pendingItems: PendingBusinessItem[];
+  pendingCounts: {
+    all: number;
+    procurement: number;
+    sales: number;
+    afterSale: number;
+    inventory: number;
+  };
   activities: Array<{
     id: string;
     type: string;
@@ -63,100 +92,223 @@ interface DashboardData {
   }>;
 }
 
-const SALES_TREND = [
-  { label: "2026-07", bar: 520, line: 24 },
-  { label: "2026-08", bar: 780, line: 32 },
-  { label: "2026-09", bar: 660, line: 27 },
-  { label: "2026-10", bar: 890, line: 35 },
-  { label: "2026-11", bar: 1050, line: 33 },
-  { label: "2026-12", bar: 1260, line: 41 },
+const RANGE_OPTIONS: Array<{ value: TimeRange; label: string }> = [
+  { value: "7d", label: "近7天" },
+  { value: "month", label: "本月" },
+  { value: "6m", label: "近6个月" },
+];
+
+const PENDING_TABS: Array<{ key: PendingTab; label: string }> = [
+  { key: "all", label: "全部" },
+  { key: "procurement", label: "采购" },
+  { key: "sales", label: "销售" },
+  { key: "afterSale", label: "售后" },
+  { key: "inventory", label: "库存" },
 ];
 
 const QUICK_LINKS = [
-  { label: "新增销售订单", href: "/admin/orders", icon: ClipboardList, bg: "bg-blue-50 text-blue-600" },
-  { label: "新增采购订单", href: "/admin/procurement", icon: ShoppingCart, bg: "bg-emerald-50 text-emerald-600" },
-  { label: "商品资料", href: "/admin/products", icon: Package, bg: "bg-amber-50 text-amber-600" },
-  { label: "售后审核", href: "/admin/after-sales", icon: FileText, bg: "bg-rose-50 text-rose-600" },
-  { label: "库存查询", href: "/admin/inventory", icon: Box, bg: "bg-teal-50 text-teal-600" },
-  { label: "应收应付", href: "/admin/finance", icon: CreditCard, bg: "bg-indigo-50 text-indigo-600" },
-  { label: "营销评价", href: "/admin/marketing", icon: Users, bg: "bg-purple-50 text-purple-600" },
-  { label: "AI 配置", href: "/admin/settings", icon: Wallet, bg: "bg-sky-50 text-sky-600" },
+  { label: "新增销售订单", href: "/admin/orders", icon: ClipboardList, bg: "bg-blue-50 text-blue-600 dark:bg-blue-950/60 dark:text-blue-400" },
+  { label: "新增采购订单", href: "/admin/procurement", icon: ShoppingCart, bg: "bg-emerald-50 text-emerald-600 dark:bg-emerald-950/60 dark:text-emerald-400" },
+  { label: "商品资料", href: "/admin/products", icon: Package, bg: "bg-amber-50 text-amber-600 dark:bg-amber-950/60 dark:text-amber-400" },
+  { label: "售后审核", href: "/admin/after-sales", icon: FileText, bg: "bg-rose-50 text-rose-600 dark:bg-rose-950/60 dark:text-rose-400" },
+  { label: "库存查询", href: "/admin/inventory", icon: Box, bg: "bg-teal-50 text-teal-600 dark:bg-teal-950/60 dark:text-teal-400" },
+  { label: "应收应付", href: "/admin/finance", icon: CreditCard, bg: "bg-indigo-50 text-indigo-600 dark:bg-indigo-950/60 dark:text-indigo-400" },
+  { label: "营销评价", href: "/admin/marketing", icon: Users, bg: "bg-purple-50 text-purple-600 dark:bg-purple-950/60 dark:text-purple-400" },
+  { label: "AI 配置", href: "/admin/settings", icon: Wallet, bg: "bg-sky-50 text-sky-600 dark:bg-sky-950/60 dark:text-sky-400" },
 ];
 
+const BADGE_STYLES: Record<PendingBusinessItem["badgeTone"], string> = {
+  amber: "bg-amber-50 text-amber-700 border-amber-200 dark:bg-amber-950/50 dark:text-amber-300 dark:border-amber-800/60",
+  blue: "bg-blue-50 text-blue-700 border-blue-200 dark:bg-blue-950/50 dark:text-blue-300 dark:border-blue-800/60",
+  rose: "bg-rose-50 text-rose-700 border-rose-200 dark:bg-rose-950/50 dark:text-rose-300 dark:border-rose-800/60",
+  indigo: "bg-indigo-50 text-indigo-700 border-indigo-200 dark:bg-indigo-950/50 dark:text-indigo-300 dark:border-indigo-800/60",
+  emerald: "bg-emerald-50 text-emerald-700 border-emerald-200 dark:bg-emerald-950/50 dark:text-emerald-300 dark:border-emerald-800/60",
+};
+
+const CATEGORY_PILL: Record<PendingBusinessItem["category"], string> = {
+  procurement: "bg-emerald-500/15 text-emerald-600 dark:text-emerald-400",
+  sales: "bg-blue-500/15 text-blue-600 dark:text-blue-400",
+  afterSale: "bg-rose-500/15 text-rose-600 dark:text-rose-400",
+  inventory: "bg-amber-500/15 text-amber-600 dark:text-amber-400",
+};
+
 export default function AdminDashboardPage() {
+  const [range, setRange] = useState<TimeRange>("month");
+  const [activeTab, setActiveTab] = useState<PendingTab>("all");
   const [data, setData] = useState<DashboardData | null>(null);
+  const [loading, setLoading] = useState(true);
+  const [refreshing, setRefreshing] = useState(false);
+  const [errorMsg, setErrorMsg] = useState<string | null>(null);
+
+  const loadDashboard = useCallback(async (selectedRange: TimeRange, isManualRefresh = false) => {
+    if (isManualRefresh) {
+      setRefreshing(true);
+    } else {
+      setLoading(true);
+    }
+    setErrorMsg(null);
+    try {
+      const res = await fetch(`/api/dashboard?range=${selectedRange}`, { cache: "no-store" });
+      const json = await res.json();
+      if (!res.ok) {
+        throw new Error(json?.error || "工作台数据加载失败");
+      }
+      setData(json);
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : "网络异常，请重试");
+    } finally {
+      setLoading(false);
+      setRefreshing(false);
+    }
+  }, []);
 
   useEffect(() => {
-    fetch("/api/dashboard")
-      .then((r) => r.json())
-      .then(setData)
-      .catch(() => {});
-  }, []);
+    loadDashboard(range, false);
+  }, [range, loadDashboard]);
 
   const openAi = () => window.dispatchEvent(new CustomEvent("open-ai-assistant"));
 
+  const rangeLabel = RANGE_OPTIONS.find((r) => r.value === range)?.label || "本月";
+
   const kpiCards = [
     {
-      title: "销售金额 (实时累计)",
-      value: data ? formatCurrency(data.kpis.totalSales) : "¥ 272,075.00",
-      trend: "较上月 ↑ 12.45%",
-      trendUp: true,
+      title: `销售金额 (${rangeLabel})`,
+      value: data ? formatCurrency(data.kpis.totalSales) : "—",
+      subtext: data ? `综合毛利率 ${data.kpis.grossMargin.toFixed(1)}% · 共 ${data.kpis.totalOrders} 笔` : "加载中...",
+      subTone: "text-emerald-600 dark:text-emerald-400",
       iconBg: "bg-[#1677ff]",
       icon: ShoppingCart,
     },
     {
-      title: "采购金额 (本月)",
-      value: data ? formatCurrency(data.kpis.totalPurchase) : "¥ 318,600.00",
-      trend: "较上月 ↓ 4.32%",
-      trendUp: false,
+      title: `采购金额 (${rangeLabel})`,
+      value: data ? formatCurrency(data.kpis.totalPurchase) : "—",
+      subtext: data ? `待到货采购单 ${data.pendingTasks.poToArrive} 笔` : "加载中...",
+      subTone: "text-[var(--el-text-color-secondary)]",
       iconBg: "bg-emerald-500",
       icon: Package,
     },
     {
-      title: "库存资产估值",
-      value: data ? formatCurrency(data.kpis.inventoryAsset) : "¥ 512,480.00",
-      trend: "较上月 ↑ 7.89%",
-      trendUp: true,
+      title: "库存资产估值 (实时)",
+      value: data ? formatCurrency(data.kpis.inventoryAsset) : "—",
+      subtext: data
+        ? `低库存 ${data.stockAlerts.lowStockCount} · 缺货 ${data.stockAlerts.outOfStockCount}`
+        : "加载中...",
+      subTone:
+        data && data.stockAlerts.outOfStockCount > 0
+          ? "text-rose-500 dark:text-rose-400"
+          : "text-amber-600 dark:text-amber-400",
       iconBg: "bg-amber-500",
       icon: Box,
     },
     {
-      title: "应收账款",
-      value: "¥ 2,345.67 万",
-      trend: "较上月 ↑ 8.15%",
-      trendUp: true,
+      title: "待核销应收账款",
+      value: data ? formatCurrency(data.kpis.receivable) : "—",
+      subtext: data ? `本期退款 ${formatCurrency(data.kpis.totalRefund)}` : "加载中...",
+      subTone: "text-blue-600 dark:text-blue-400",
       iconBg: "bg-blue-500",
       icon: Wallet,
     },
   ];
 
   const orderSegments = [
-    { label: "已完成", value: data?.orderStatusCounts.COMPLETED ?? 2, color: "#3b82f6" },
-    { label: "执行中", value: data?.orderStatusCounts.IN_PROGRESS ?? 2, color: "#10b981" },
-    { label: "待发货", value: data?.orderStatusCounts.PENDING_SHIP ?? 2, color: "#f59e0b" },
+    { label: "已完成", value: data?.orderStatusCounts.COMPLETED ?? 0, color: "#3b82f6" },
+    { label: "执行中", value: data?.orderStatusCounts.IN_PROGRESS ?? 0, color: "#10b981" },
+    { label: "待发货", value: data?.orderStatusCounts.PENDING_SHIP ?? 0, color: "#f59e0b" },
     { label: "已关闭", value: data?.orderStatusCounts.CLOSED ?? 0, color: "#94a3b8" },
   ];
+
+  const filteredPending = useMemo(() => {
+    const items = data?.pendingItems || [];
+    if (activeTab === "all") return items;
+    return items.filter((item) => item.category === activeTab);
+  }, [data?.pendingItems, activeTab]);
 
   return (
     <div className="grid grid-cols-1 xl:grid-cols-12 gap-5">
       {/* 左侧主内容区 (9 cols) */}
       <div className="xl:col-span-9 space-y-5">
-        {/* 问候语 */}
+        {/* 顶部问候与时间维度控制栏 */}
         <div className="flex flex-wrap items-center justify-between gap-3">
           <div>
-            <h2 className="text-xl font-bold text-slate-900">随心系，欢迎回来！</h2>
-            <p className="text-xs text-slate-500 mt-1">
-              实时掌握 C 端商城交易、供应链采购、库存与财务数据，点击右侧智能助手可随时自然语言查数。
+            <h2 className="text-xl font-bold text-[var(--el-text-color-primary)]">随心系，欢迎回来！</h2>
+            <p className="text-xs text-[var(--el-text-color-secondary)] mt-1">
+              实时掌握 C 端商城交易、供应链采购、库存与财务数据
+              {data?.updatedAt ? ` · 最近同步 ${formatDateTime(data.updatedAt)}` : ""}
             </p>
           </div>
-          <Link
-            href="/store"
-            className="inline-flex items-center gap-1.5 text-xs px-3 py-2 rounded-lg bg-white border border-slate-200 hover:border-[#1677ff] text-slate-700 hover:text-[#1677ff] font-medium transition"
-          >
-            前往 C 端商城测试下单
-            <ArrowUpRight className="w-3.5 h-3.5" />
-          </Link>
+
+          <div className="flex flex-wrap items-center gap-2">
+            {/* 时间范围切换 */}
+            <div
+              className="inline-flex items-center p-0.5 rounded-lg border"
+              style={{
+                backgroundColor: "var(--el-fill-color-light)",
+                borderColor: "var(--el-border-color-light)",
+              }}
+            >
+              {RANGE_OPTIONS.map((opt) => {
+                const active = range === opt.value;
+                return (
+                  <button
+                    key={opt.value}
+                    type="button"
+                    onClick={() => setRange(opt.value)}
+                    className={`px-3 py-1.5 text-xs rounded-md font-medium transition ${
+                      active
+                        ? "bg-[#1677ff] text-white shadow-sm"
+                        : "text-[var(--el-text-color-regular)] hover:text-[var(--el-text-color-primary)]"
+                    }`}
+                  >
+                    {opt.label}
+                  </button>
+                );
+              })}
+            </div>
+
+            {/* 一键刷新 */}
+            <button
+              type="button"
+              onClick={() => loadDashboard(range, true)}
+              disabled={refreshing}
+              className="inline-flex items-center gap-1.5 text-xs px-3 py-2 rounded-lg border font-medium transition hover:border-[#1677ff] hover:text-[#1677ff] disabled:opacity-60"
+              style={{
+                backgroundColor: "var(--el-bg-color)",
+                borderColor: "var(--el-border-color-light)",
+                color: "var(--el-text-color-regular)",
+              }}
+            >
+              <RefreshCw className={`w-3.5 h-3.5 ${refreshing ? "animate-spin" : ""}`} />
+              刷新
+            </button>
+
+            <Link
+              href="/store"
+              className="inline-flex items-center gap-1.5 text-xs px-3 py-2 rounded-lg border font-medium transition hover:border-[#1677ff] hover:text-[#1677ff]"
+              style={{
+                backgroundColor: "var(--el-bg-color)",
+                borderColor: "var(--el-border-color-light)",
+                color: "var(--el-text-color-regular)",
+              }}
+            >
+              前往 C 端商城
+              <ArrowUpRight className="w-3.5 h-3.5" />
+            </Link>
+          </div>
         </div>
+
+        {/* 错误提示条 */}
+        {errorMsg && (
+          <div className="saas-card p-3 border-rose-300 dark:border-rose-800 flex items-center justify-between gap-3 text-xs text-rose-600 dark:text-rose-400">
+            <span>{errorMsg}</span>
+            <button
+              type="button"
+              onClick={() => loadDashboard(range, true)}
+              className="px-2.5 py-1 rounded bg-rose-500 text-white hover:bg-rose-600 transition"
+            >
+              重试
+            </button>
+          </div>
+        )}
 
         {/* 4 大 KPI 卡片 */}
         <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
@@ -164,16 +316,16 @@ export default function AdminDashboardPage() {
             const Icon = c.icon;
             return (
               <div key={c.title} className="saas-card p-4 flex items-center justify-between gap-3">
-                <div className="min-w-0">
-                  <div className="text-xs text-slate-500 truncate">{c.title}</div>
-                  <div className="text-lg font-bold text-slate-900 mt-1.5 truncate">{c.value}</div>
-                  <div
-                    className={`text-[11px] mt-1 font-medium ${
-                      c.trendUp ? "text-rose-500" : "text-emerald-600"
-                    }`}
-                  >
-                    {c.trend}
-                  </div>
+                <div className="min-w-0 flex-1">
+                  <div className="text-xs text-[var(--el-text-color-secondary)] truncate">{c.title}</div>
+                  {loading && !data ? (
+                    <div className="h-6 w-28 mt-2 rounded bg-[var(--el-fill-color-light)] animate-pulse" />
+                  ) : (
+                    <div className="text-lg font-bold text-[var(--el-text-color-primary)] mt-1.5 truncate">
+                      {c.value}
+                    </div>
+                  )}
+                  <div className={`text-[11px] mt-1 font-medium truncate ${c.subTone}`}>{c.subtext}</div>
                 </div>
                 <div
                   className={`w-11 h-11 rounded-full ${c.iconBg} text-white flex items-center justify-center shrink-0 shadow-sm`}
@@ -189,15 +341,25 @@ export default function AdminDashboardPage() {
         <div className="grid grid-cols-1 lg:grid-cols-12 gap-4">
           <div className="saas-card p-5 lg:col-span-5">
             <div className="flex items-center justify-between mb-3">
-              <h3 className="text-sm font-semibold text-slate-800">销售趋势 (近6个月)</h3>
-              <span className="text-[11px] text-slate-400">柱: 销售额(万) · 线: 毛利率(%)</span>
+              <h3 className="text-sm font-semibold text-[var(--el-text-color-primary)]">
+                销售趋势 ({rangeLabel})
+              </h3>
+              <Link href="/admin/finance" className="text-xs text-[#1677ff] hover:underline">
+                财务详情
+              </Link>
             </div>
-            <ComboBarLineChart data={SALES_TREND} />
+            <ComboBarLineChart
+              data={data?.salesTrend || []}
+              barLabel="销售额"
+              lineLabel="毛利率"
+              barFormatter={(v) => formatCurrency(v, false)}
+              lineFormatter={(v) => `${v.toFixed(1)}%`}
+            />
           </div>
 
           <div className="saas-card p-5 lg:col-span-4">
             <div className="flex items-center justify-between mb-3">
-              <h3 className="text-sm font-semibold text-slate-800">订单执行概况</h3>
+              <h3 className="text-sm font-semibold text-[var(--el-text-color-primary)]">订单执行概况</h3>
               <Link href="/admin/orders" className="text-xs text-[#1677ff] hover:underline">
                 详情
               </Link>
@@ -205,119 +367,189 @@ export default function AdminDashboardPage() {
             <DonutChart
               segments={orderSegments}
               centerLabel="订单总数"
-              centerValue={`${data?.kpis.totalOrders ?? 6} 笔`}
+              centerValue={`${data?.kpis.totalOrders ?? 0} 笔`}
+              valueFormatter={(v) => `${v} 笔`}
             />
           </div>
 
           <div className="saas-card p-5 lg:col-span-3 flex flex-col justify-between">
             <div className="flex items-center justify-between mb-3">
-              <h3 className="text-sm font-semibold text-slate-800">库存预警</h3>
+              <h3 className="text-sm font-semibold text-[var(--el-text-color-primary)]">库存预警</h3>
               <Link href="/admin/inventory" className="text-xs text-[#1677ff] hover:underline">
                 更多
               </Link>
             </div>
             <div className="space-y-3 text-sm">
-              <div className="flex items-center justify-between">
-                <span className="text-slate-600">高库存商品</span>
-                <span className="font-bold text-rose-500">{data?.stockAlerts.highStockCount ?? 2} 个</span>
-              </div>
-              <div className="flex items-center justify-between">
-                <span className="text-slate-600">低库存预警</span>
-                <span className="font-bold text-amber-500">{data?.stockAlerts.lowStockCount ?? 4} 个</span>
-              </div>
-              <div className="flex items-center justify-between">
-                <span className="text-slate-600 flex items-center gap-1">
+              <Link href="/admin/inventory" className="flex items-center justify-between hover:opacity-80">
+                <span className="text-[var(--el-text-color-regular)]">高库存商品</span>
+                <span className="font-bold text-rose-500">{data?.stockAlerts.highStockCount ?? 0} 个</span>
+              </Link>
+              <Link href="/admin/inventory" className="flex items-center justify-between hover:opacity-80">
+                <span className="text-[var(--el-text-color-regular)]">低库存预警</span>
+                <span className="font-bold text-amber-500">{data?.stockAlerts.lowStockCount ?? 0} 个</span>
+              </Link>
+              <Link href="/admin/inventory" className="flex items-center justify-between hover:opacity-80">
+                <span className="text-[var(--el-text-color-regular)] flex items-center gap-1">
                   <AlertTriangle className="w-3.5 h-3.5 text-rose-500" />
                   缺货商品
                 </span>
-                <span className="font-bold text-rose-600">{data?.stockAlerts.outOfStockCount ?? 1} 个</span>
-              </div>
-              <div className="flex items-center justify-between">
-                <span className="text-slate-600">临期/滞销关注</span>
-                <span className="font-bold text-blue-600">{data?.stockAlerts.expiringCount ?? 5} 个</span>
-              </div>
+                <span className="font-bold text-rose-600 dark:text-rose-400">
+                  {data?.stockAlerts.outOfStockCount ?? 0} 个
+                </span>
+              </Link>
+              <Link href="/admin/inventory" className="flex items-center justify-between hover:opacity-80">
+                <span className="text-[var(--el-text-color-regular)]">临期/滞销关注</span>
+                <span className="font-bold text-blue-600 dark:text-blue-400">
+                  {data?.stockAlerts.expiringCount ?? 0} 个
+                </span>
+              </Link>
             </div>
           </div>
         </div>
 
-        {/* 底部行：待处理订单 + 最近业务动态 */}
+        {/* 底部行：待处理业务多 Tab + 最近业务动态 */}
         <div className="grid grid-cols-1 lg:grid-cols-12 gap-4">
           <div className="saas-card p-5 lg:col-span-7">
-            <div className="flex items-center justify-between mb-4">
-              <h3 className="text-sm font-semibold text-slate-800">最新业务订单（含 C 端实时订单）</h3>
-              <Link href="/admin/orders" className="text-xs text-[#1677ff] hover:underline">
-                查看全部订单 &gt;
-              </Link>
+            <div className="flex flex-wrap items-center justify-between gap-2 mb-3">
+              <h3 className="text-sm font-semibold text-[var(--el-text-color-primary)]">待处理业务</h3>
+              <div className="flex flex-wrap items-center gap-1">
+                {PENDING_TABS.map((tab) => {
+                  const count = data?.pendingCounts[tab.key] ?? 0;
+                  const active = activeTab === tab.key;
+                  return (
+                    <button
+                      key={tab.key}
+                      type="button"
+                      onClick={() => setActiveTab(tab.key)}
+                      className={`px-2.5 py-1 rounded-md text-xs font-medium transition inline-flex items-center gap-1 ${
+                        active
+                          ? "bg-[#1677ff] text-white"
+                          : "bg-[var(--el-fill-color-light)] text-[var(--el-text-color-regular)] hover:text-[var(--el-text-color-primary)]"
+                      }`}
+                    >
+                      <span>{tab.label}</span>
+                      <span
+                        className={`text-[10px] px-1.5 py-0.2 rounded-full ${
+                          active
+                            ? "bg-white/20 text-white"
+                            : "bg-[var(--el-bg-color)] text-[var(--el-text-color-secondary)]"
+                        }`}
+                      >
+                        {count}
+                      </span>
+                    </button>
+                  );
+                })}
+              </div>
             </div>
-            <div className="overflow-x-auto">
-              <table className="w-full text-xs text-left">
-                <thead className="text-slate-400 border-b border-slate-100">
-                  <tr>
-                    <th className="py-2 font-medium">订单编号</th>
-                    <th className="py-2 font-medium">客户 / 买家</th>
-                    <th className="py-2 font-medium">金额</th>
-                    <th className="py-2 font-medium">状态</th>
-                    <th className="py-2 font-medium">归属</th>
-                  </tr>
-                </thead>
-                <tbody className="divide-y divide-slate-100">
-                  {(data?.recentOrders || []).map((o) => {
-                    const st = ORDER_STATUS_LABEL[o.status] || {
-                      label: o.status,
-                      color: "bg-slate-100 text-slate-600",
-                    };
-                    return (
-                      <tr key={o.id} className="hover:bg-slate-50/70">
-                        <td className="py-2.5 font-mono text-[#1677ff]">{o.orderNo}</td>
-                        <td className="py-2.5 text-slate-700">{o.customerName}</td>
-                        <td className="py-2.5 font-semibold text-slate-900">
-                          {formatCurrency(o.totalAmount)}
-                        </td>
-                        <td className="py-2.5">
-                          <span className={`px-2 py-0.5 rounded border text-[11px] ${st.color}`}>
-                            {st.label}
-                          </span>
-                        </td>
-                        <td className="py-2.5 text-slate-500">{o.salesRep}</td>
-                      </tr>
-                    );
-                  })}
-                </tbody>
-              </table>
-            </div>
+
+            {loading && !data ? (
+              <div className="space-y-2.5 py-4">
+                {[1, 2, 3, 4].map((n) => (
+                  <div key={n} className="h-11 rounded-lg bg-[var(--el-fill-color-light)] animate-pulse" />
+                ))}
+              </div>
+            ) : filteredPending.length === 0 ? (
+              <div className="py-10 text-center text-xs text-[var(--el-text-color-secondary)]">
+                当前分类暂无待处理事项，业务运转顺畅。
+              </div>
+            ) : (
+              <div className="divide-y divide-[var(--el-border-color-light)]">
+                {filteredPending.slice(0, 7).map((item) => (
+                  <Link
+                    key={item.id}
+                    href={item.href}
+                    className="flex items-center justify-between gap-3 py-2.5 px-2 -mx-2 rounded-lg hover:bg-[var(--el-fill-color-light)] transition group"
+                  >
+                    <div className="min-w-0 flex-1">
+                      <div className="flex items-center gap-2">
+                        <span
+                          className={`text-[10px] px-1.5 py-0.5 rounded font-medium shrink-0 ${
+                            CATEGORY_PILL[item.category]
+                          }`}
+                        >
+                          {item.categoryLabel}
+                        </span>
+                        <span className="font-mono text-xs text-[#1677ff] shrink-0">{item.code}</span>
+                        <span className="text-xs font-medium text-[var(--el-text-color-primary)] truncate">
+                          {item.title}
+                        </span>
+                      </div>
+                      <div className="text-[11px] text-[var(--el-text-color-secondary)] truncate mt-0.5">
+                        {item.subtitle}
+                      </div>
+                    </div>
+
+                    <div className="flex items-center gap-2.5 shrink-0">
+                      {item.amount !== null && (
+                        <span className="text-xs font-semibold text-[var(--el-text-color-primary)] hidden sm:inline">
+                          {formatCurrency(item.amount)}
+                        </span>
+                      )}
+                      <span
+                        className={`px-2 py-0.5 rounded border text-[11px] font-medium ${
+                          BADGE_STYLES[item.badgeTone]
+                        }`}
+                      >
+                        {item.badge}
+                      </span>
+                      <ChevronRight className="w-3.5 h-3.5 text-[var(--el-text-color-secondary)] group-hover:text-[#1677ff] transition" />
+                    </div>
+                  </Link>
+                ))}
+              </div>
+            )}
           </div>
 
           <div className="saas-card p-5 lg:col-span-5">
             <div className="flex items-center justify-between mb-4">
-              <h3 className="text-sm font-semibold text-slate-800">最近业务动态</h3>
-              <span className="text-xs text-slate-400">实时同步</span>
+              <h3 className="text-sm font-semibold text-[var(--el-text-color-primary)]">最近业务动态</h3>
+              <span className="text-xs text-[var(--el-text-color-secondary)]">实时同步</span>
             </div>
-            <div className="space-y-3.5">
-              {(data?.activities || []).slice(0, 5).map((act) => (
-                <div key={act.id} className="flex items-start justify-between gap-3">
-                  <div className="flex items-start gap-2.5 min-w-0">
-                    <span className="w-2 h-2 rounded-full bg-[#1677ff] mt-1.5 shrink-0" />
-                    <div className="min-w-0">
-                      <div className="text-xs font-semibold text-slate-800 truncate">{act.title}</div>
-                      <div className="text-[11px] text-slate-500 truncate mt-0.5">{act.detail}</div>
+            {loading && !data ? (
+              <div className="space-y-3">
+                {[1, 2, 3, 4].map((n) => (
+                  <div key={n} className="h-10 rounded bg-[var(--el-fill-color-light)] animate-pulse" />
+                ))}
+              </div>
+            ) : (data?.activities || []).length === 0 ? (
+              <div className="py-10 text-center text-xs text-[var(--el-text-color-secondary)]">
+                暂无业务动态记录
+              </div>
+            ) : (
+              <div className="space-y-3.5">
+                {(data?.activities || []).slice(0, 6).map((act) => (
+                  <div key={act.id} className="flex items-start justify-between gap-3">
+                    <div className="flex items-start gap-2.5 min-w-0">
+                      <span className="w-2 h-2 rounded-full bg-[#1677ff] mt-1.5 shrink-0" />
+                      <div className="min-w-0">
+                        <div className="text-xs font-semibold text-[var(--el-text-color-primary)] truncate">
+                          {act.title}
+                        </div>
+                        <div className="text-[11px] text-[var(--el-text-color-secondary)] truncate mt-0.5">
+                          {act.detail}
+                        </div>
+                      </div>
                     </div>
+                    <span className="text-[11px] text-[var(--el-text-color-secondary)] shrink-0">
+                      {act.timeLabel}
+                    </span>
                   </div>
-                  <span className="text-[11px] text-slate-400 shrink-0">{act.timeLabel}</span>
-                </div>
-              ))}
-            </div>
+                ))}
+              </div>
+            )}
           </div>
         </div>
       </div>
 
-      {/* 右侧固定功能栏 (3 cols) —— 1:1 对齐参考图 */}
+      {/* 右侧固定功能栏 (3 cols) */}
       <div className="xl:col-span-3 space-y-5">
         <AiAssistantCard userName="随心系" onAskClick={openAi} />
 
         {/* 快捷入口 */}
         <div className="saas-card p-5">
           <div className="flex items-center justify-between mb-3.5">
-            <span className="text-sm font-semibold text-slate-800">快捷入口</span>
+            <span className="text-sm font-semibold text-[var(--el-text-color-primary)]">快捷入口</span>
             <Link href="/admin/settings" className="text-xs text-[#1677ff]">
               编辑
             </Link>
@@ -336,7 +568,9 @@ export default function AdminDashboardPage() {
                   >
                     <Icon className="w-4 h-4" />
                   </div>
-                  <span className="text-[11px] text-slate-600 mt-1.5 leading-tight">{item.label}</span>
+                  <span className="text-[11px] text-[var(--el-text-color-regular)] mt-1.5 leading-tight">
+                    {item.label}
+                  </span>
                 </Link>
               );
             })}
@@ -346,34 +580,34 @@ export default function AdminDashboardPage() {
         {/* 任务提醒 */}
         <div className="saas-card p-5">
           <div className="flex items-center justify-between mb-3">
-            <span className="text-sm font-semibold text-slate-800">任务提醒</span>
+            <span className="text-sm font-semibold text-[var(--el-text-color-primary)]">任务提醒</span>
             <Link href="/admin/orders" className="text-xs text-[#1677ff]">
               更多 &gt;
             </Link>
           </div>
           <div className="space-y-2.5 text-xs">
             <Link href="/admin/orders" className="flex items-center justify-between py-1 hover:text-[#1677ff]">
-              <span className="text-slate-600">销售订单待发货</span>
-              <span className="px-2 py-0.5 rounded-full bg-rose-50 text-rose-600 font-semibold">
-                {data?.pendingTasks.ordersToShip ?? 2}
+              <span className="text-[var(--el-text-color-regular)]">销售订单待发货</span>
+              <span className="px-2 py-0.5 rounded-full bg-rose-50 text-rose-600 dark:bg-rose-950/60 dark:text-rose-300 font-semibold">
+                {data?.pendingTasks.ordersToShip ?? 0}
               </span>
             </Link>
             <Link href="/admin/after-sales" className="flex items-center justify-between py-1 hover:text-[#1677ff]">
-              <span className="text-slate-600">售后退款待审核</span>
-              <span className="px-2 py-0.5 rounded-full bg-amber-50 text-amber-600 font-semibold">
-                {data?.pendingTasks.afterSalesPending ?? 2}
+              <span className="text-[var(--el-text-color-regular)]">售后退款待审核</span>
+              <span className="px-2 py-0.5 rounded-full bg-amber-50 text-amber-600 dark:bg-amber-950/60 dark:text-amber-300 font-semibold">
+                {data?.pendingTasks.afterSalesPending ?? 0}
               </span>
             </Link>
             <Link href="/admin/procurement" className="flex items-center justify-between py-1 hover:text-[#1677ff]">
-              <span className="text-slate-600">采购订单待到货</span>
-              <span className="px-2 py-0.5 rounded-full bg-blue-50 text-blue-600 font-semibold">
-                {data?.pendingTasks.poToArrive ?? 1}
+              <span className="text-[var(--el-text-color-regular)]">采购订单待到货</span>
+              <span className="px-2 py-0.5 rounded-full bg-blue-50 text-blue-600 dark:bg-blue-950/60 dark:text-blue-300 font-semibold">
+                {data?.pendingTasks.poToArrive ?? 0}
               </span>
             </Link>
             <Link href="/admin/orders" className="flex items-center justify-between py-1 hover:text-[#1677ff]">
-              <span className="text-slate-600">销售大单待审核</span>
-              <span className="px-2 py-0.5 rounded-full bg-purple-50 text-purple-600 font-semibold">
-                {data?.pendingTasks.ordersToAudit ?? 1}
+              <span className="text-[var(--el-text-color-regular)]">销售大单待审核</span>
+              <span className="px-2 py-0.5 rounded-full bg-purple-50 text-purple-600 dark:bg-purple-950/60 dark:text-purple-300 font-semibold">
+                {data?.pendingTasks.ordersToAudit ?? 0}
               </span>
             </Link>
           </div>
@@ -382,18 +616,18 @@ export default function AdminDashboardPage() {
         {/* 今日信息 */}
         <div className="saas-card p-5">
           <div className="flex items-center justify-between mb-3">
-            <span className="text-sm font-semibold text-slate-800">今日信息</span>
-            <span className="text-xs text-slate-400">运营日历</span>
+            <span className="text-sm font-semibold text-[var(--el-text-color-primary)]">今日信息</span>
+            <span className="text-xs text-[var(--el-text-color-secondary)]">运营日历</span>
           </div>
           <div className="flex items-center justify-between">
             <div className="flex items-center gap-3">
               <CloudSun className="w-10 h-10 text-amber-400" />
               <div>
-                <div className="text-xl font-bold text-slate-800">22°C</div>
-                <div className="text-xs text-slate-500">多云转晴</div>
+                <div className="text-xl font-bold text-[var(--el-text-color-primary)]">22°C</div>
+                <div className="text-xs text-[var(--el-text-color-secondary)]">多云转晴</div>
               </div>
             </div>
-            <div className="text-xs text-slate-500 space-y-1 text-right">
+            <div className="text-xs text-[var(--el-text-color-secondary)] space-y-1 text-right">
               <div>空气质量：良</div>
               <div>湿度：58%</div>
               <div>风向：东南风 2级</div>
