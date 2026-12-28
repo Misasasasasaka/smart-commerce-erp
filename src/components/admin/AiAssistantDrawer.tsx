@@ -541,6 +541,15 @@ export function AiAssistantDrawer({ open, onClose, pageContext }: AiAssistantDra
     }
   }, [messages, loading, open]);
 
+  useEffect(() => {
+    if (!open) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") onClose();
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [open, onClose]);
+
   if (!open) return null;
 
   function handleClearHistory() {
@@ -761,7 +770,15 @@ export function AiAssistantDrawer({ open, onClose, pageContext }: AiAssistantDra
   }
 
   return (
-    <div className="fixed inset-0 z-50 flex justify-end bg-slate-950/45 backdrop-blur-[1px]">
+    <div
+      className="fixed inset-0 z-50 flex justify-end bg-slate-950/45 backdrop-blur-[1px]"
+      role="dialog"
+      aria-modal="true"
+      aria-label="AI 智能助手"
+      onClick={(e) => {
+        if (e.target === e.currentTarget) onClose();
+      }}
+    >
       <div
         className="w-full max-w-lg h-full shadow-2xl flex flex-col border-l"
         style={{

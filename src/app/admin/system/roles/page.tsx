@@ -55,7 +55,7 @@ export default function AdminSystemRolesPage() {
     try {
       const res = await fetch("/api/system/auth");
       const data = await res.json();
-      setPasscodeRequired(Boolean(data?.passcodeRequired));
+      setPasscodeRequired(Boolean(data?.passwordRequired ?? data?.passcodeRequired));
       if (res.ok && data?.authenticated) {
         setCurrentUser(data.user || null);
       } else {
@@ -100,6 +100,17 @@ export default function AdminSystemRolesPage() {
     loadSession();
     load();
   }, [loadSession, load]);
+
+  useEffect(() => {
+    if (!modalMode) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape" && !submitting) {
+        setModalMode(null);
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [modalMode, submitting]);
 
   function handleAuthChanged() {
     loadSession();

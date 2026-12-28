@@ -74,7 +74,7 @@ export default function AdminSystemUsersPage() {
     try {
       const res = await fetch("/api/system/auth");
       const data = await res.json();
-      setPasscodeRequired(Boolean(data?.passcodeRequired));
+      setPasscodeRequired(Boolean(data?.passwordRequired ?? data?.passcodeRequired));
       if (res.ok && data?.authenticated) {
         setCurrentUser(data.user || null);
       } else {
@@ -124,6 +124,18 @@ export default function AdminSystemUsersPage() {
     loadSession();
     load();
   }, [loadSession, load]);
+
+  useEffect(() => {
+    if (!modalMode && !resetTarget) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape" && !submitting && !resetLoading) {
+        setModalMode(null);
+        setResetTarget(null);
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [modalMode, resetTarget, submitting, resetLoading]);
 
   function handleAuthChanged() {
     loadSession();
@@ -607,7 +619,7 @@ export default function AdminSystemUsersPage() {
                 />
               </div>
 
-              <div className="grid grid-cols-2 gap-3">
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                 <div>
                   <label className="block text-xs mb-1" style={{ color: "var(--el-text-color-secondary)" }}>
                     分配角色

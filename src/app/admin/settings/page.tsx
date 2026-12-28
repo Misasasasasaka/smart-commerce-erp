@@ -78,7 +78,7 @@ export default function AdminSettingsPage() {
     try {
       const authRes = await fetch("/api/system/auth");
       const authData = await authRes.json();
-      setPasscodeRequired(Boolean(authData?.passcodeRequired));
+      setPasscodeRequired(Boolean(authData?.passwordRequired ?? authData?.passcodeRequired));
       if (authRes.ok && authData?.authenticated) {
         setCurrentUser(authData.user || null);
       } else {
