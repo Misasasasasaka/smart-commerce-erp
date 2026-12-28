@@ -139,9 +139,18 @@ export default function AdminStockLedgerPage() {
             <AlertCircle className="w-4 h-4 shrink-0" />
             {error}
           </span>
-          <button type="button" onClick={() => setError(null)} aria-label="关闭错误">
-            <X className="w-3.5 h-3.5" />
-          </button>
+          <div className="flex items-center gap-2 shrink-0">
+            <button
+              type="button"
+              onClick={load}
+              className="px-2 py-0.5 rounded border border-rose-500/40 hover:bg-rose-500/20 transition"
+            >
+              重试
+            </button>
+            <button type="button" onClick={() => setError(null)} aria-label="关闭错误">
+              <X className="w-3.5 h-3.5" />
+            </button>
+          </div>
         </div>
       )}
 
@@ -277,6 +286,21 @@ export default function AdminStockLedgerPage() {
                 <tr>
                   <td colSpan={9} className="p-8 text-center text-[var(--el-text-color-secondary)]">
                     正在加载库存流水...
+                  </td>
+                </tr>
+              ) : error ? (
+                <tr>
+                  <td colSpan={9} className="p-8 text-center">
+                    <div className="flex flex-col items-center gap-2 text-rose-500">
+                      <span>库存流水加载失败：{error}</span>
+                      <button
+                        type="button"
+                        onClick={load}
+                        className="px-3 py-1 rounded-lg border border-rose-500/40 hover:bg-rose-500/15 text-xs font-medium transition"
+                      >
+                        重新加载
+                      </button>
+                    </div>
                   </td>
                 </tr>
               ) : items.length === 0 ? (
