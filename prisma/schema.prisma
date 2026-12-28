@@ -13,8 +13,9 @@ model User {
   username  String   @unique
   nickname  String
   email     String   @unique
-  role      String   @default("BUYER") // BUYER | OPERATOR | ADMIN
+  role      String   @default("BUYER") // BUYER | OPERATOR | WAREHOUSE | SERVICE | ADMIN
   region    String   @default("华东区")
+  status    String   @default("ACTIVE") // ACTIVE | DISABLED
   avatar    String?
   createdAt DateTime @default(now())
 
@@ -23,13 +24,47 @@ model User {
   reviews    Review[]
 }
 
+// 角色管理（RBAC）
+model Role {
+  id          String   @id @default(cuid())
+  roleName    String
+  roleKey     String   @unique
+  description String
+  permissions String   // 逗号分隔权限标识
+  status      String   @default("ACTIVE")
+  createdAt   DateTime @default(now())
+}
+
+// 商品分类
+model Category {
+  id          String   @id @default(cuid())
+  name        String   @unique
+  code        String   @unique
+  parentName  String   @default("顶级分类")
+  sortOrder   Int      @default(1)
+  status      String   @default("ACTIVE") // ACTIVE | HIDDEN
+  createdAt   DateTime @default(now())
+}
+
+// 品牌管理
+model Brand {
+  id          String   @id @default(cuid())
+  name        String   @unique
+  logoEmoji   String   @default("🏷️")
+  origin      String   @default("中国")
+  description String   @default("")
+  status      String   @default("ACTIVE")
+  createdAt   DateTime @default(now())
+}
+
 // 商品（C 端展示 + B 端商品管理 + 库存关联）
 model Product {
   id            String   @id @default(cuid())
   skuCode       String   @unique
   name          String
   category      String
-  spec          String   // 例：白色/40码、米白/L码
+  brand         String   @default("智联自营")
+  spec          String
   warehouse     String   @default("主仓库")
   price         Float
   originalPrice Float
@@ -48,7 +83,7 @@ model Product {
   reviews    Review[]
 }
 
-// 销售订单（C 端下单 -> B 端履约）
+// 销售订单（C 端下单 -> B 端履约与发货）
 model Order {
   id             String   @id @default(cuid())
   orderNo        String   @unique
@@ -56,12 +91,13 @@ model Order {
   user           User     @relation(fields: [userId], references: [id])
   customerName   String
   region         String   @default("华东区")
-  channel        String   @default("线上商城") // 线上商城 | 移动端 | 线下门店 | 合作渠道
-  paymentMethod  String   @default("微信支付") // 微信支付 | 支付宝 | 银行卡
+  channel        String   @default("线上商城")
+  paymentMethod  String   @default("微信支付")
   totalAmount    Float
   status         String   @default("PENDING_SHIP") // PENDING_AUDIT | PENDING_CONFIRM | PENDING_SHIP | PARTIAL_SHIPPED | COMPLETED | CLOSED
   salesRep       String   @default("线上自营")
   shippingAddr   String   @default("上海市浦东新区张江高科技园区")
+  carrier        String?  // 顺丰速运 | 中通快递 | 京东物流
   trackingNo     String?
   createdAt      DateTime @default(now())
   updatedAt      DateTime @updatedAt
@@ -128,7 +164,7 @@ model PurchaseOrder {
   unit         String   @default("pcs")
   amount       Float
   expectedDate String
-  status       String   @default("PENDING_AUDIT") // PENDING_AUDIT | PENDING_ORDER | PURCHASING | ARRIVED | COMPLETED | CLOSED
+  status       String   @default("PENDING_AUDIT")
   createdAt    DateTime @default(now())
 }
 
@@ -136,24 +172,39 @@ model PurchaseOrder {
 model WarehouseBin {
   id          String @id @default(cuid())
   warehouse   String @default("主仓库")
-  zone        String // A区 | B区 | C区 | D区 | E区
-  slot        Int    // 1..10
-  utilization Int    // 0..100 百分比
+  zone        String
+  slot        Int
+  utilization Int
   skuCount    Int    @default(0)
 
   @@unique([warehouse, zone, slot])
 }
 
+// 库存流水（记录每次出入库与订单扣减）
+model StockLedger {
+  id           String   @id @default(cuid())
+  ledgerNo     String   @unique
+  skuCode      String
+  productName  String
+  warehouse    String   @default("主仓库")
+  changeType   String   // INBOUND | OUTBOUND | ORDER_DEDUCT | ADJUST
+  delta        Int
+  balanceAfter Int
+  refNo        String
+  operator     String   @default("随心系")
+  createdAt    DateTime @default(now())
+}
+
 // 仓储出入库与盘点任务
 model WarehouseTask {
-  id            String   @id @default(cuid())
-  taskNo        String   @unique
-  type          String   // OUTBOUND | INBOUND | STOCKTAKE
-  partnerName   String
-  priority      String   @default("中") // 高 | 中 | 低
-  status        String   @default("待分拣")
-  plannedTime   String
-  createdAt     DateTime @default(now())
+  id          String   @id @default(cuid())
+  taskNo      String   @unique
+  type        String   // OUTBOUND | INBOUND | STOCKTAKE
+  partnerName String
+  priority    String   @default("中")
+  status      String   @default("待分拣")
+  plannedTime String
+  createdAt   DateTime @default(now())
 }
 
 // 财务预算执行科目
@@ -161,19 +212,19 @@ model BudgetItem {
   id         String @id @default(cuid())
   period     String @default("2026-12")
   subject    String
-  budgetAmt  Float  // 万元
-  actualAmt  Float  // 万元
+  budgetAmt  Float
+  actualAmt  Float
   yoyPercent Float
   momPercent Float
 }
 
-// 营销活动与业务进展
+// 内容运营与营销活动
 model Campaign {
   id        String @id @default(cuid())
   name      String
   dateRange String
   progress  Int    @default(0)
-  status    String @default("进行中") // 进行中 | 已完成
+  status    String @default("进行中")
   budget    Float  @default(0)
 }
 
@@ -193,7 +244,7 @@ model Review {
 // 平台公告与业务动态
 model ActivityLog {
   id        String   @id @default(cuid())
-  type      String   // ORDER | PURCHASE | STOCK | FINANCE | SYSTEM
+  type      String
   title     String
   detail    String
   timeLabel String

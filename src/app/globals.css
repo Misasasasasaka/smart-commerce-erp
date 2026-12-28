@@ -2,12 +2,149 @@
 @tailwind components;
 @tailwind utilities;
 
-body {
-  background-color: #f5f7fa;
-  color: #1e293b;
-  font-family: -apple-system, BlinkMacSystemFont, "PingFang SC", "Microsoft YaHei", "Segoe UI", Roboto, sans-serif;
+:root {
+  --el-bg-color: #ffffff;
+  --el-bg-color-page: #f2f3f5;
+  --el-fill-color-blank: #ffffff;
+  --el-fill-color-light: #f5f7fa;
+  --el-border-color-light: #e4e7ed;
+  --el-text-color-primary: #303133;
+  --el-text-color-regular: #606266;
+  --el-text-color-secondary: #909399;
+  --el-color-primary: #409eff;
+  --el-color-primary-light-5: #a0cfff;
+  --el-color-primary-light-9: #ecf5ff;
+  --el-color-danger: #f56c6c;
+  --bg-animation-color: #ffffff;
 }
 
+html.dark {
+  --el-bg-color: #141414;
+  --el-bg-color-page: #0a0a0a;
+  --el-fill-color-blank: #141414;
+  --el-fill-color-light: #1d1e1f;
+  --el-border-color-light: #303030;
+  --el-text-color-primary: #e5eaf3;
+  --el-text-color-regular: #cfd3dc;
+  --el-text-color-secondary: #a3a6ad;
+  --el-color-primary: #409eff;
+  --el-color-primary-light-5: #2a598a;
+  --el-color-primary-light-9: #18222c;
+  --el-color-danger: #f56c6c;
+  --bg-animation-color: #0b0f17;
+}
+
+* {
+  box-sizing: border-box;
+}
+
+body {
+  background-color: var(--bg-animation-color);
+  color: var(--el-text-color-primary);
+  font-family: "Helvetica Neue", Helvetica, "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", Arial, sans-serif;
+}
+
+/* 卡片样式同时兼容浅色与暗黑主题 */
 .saas-card {
-  @apply bg-white rounded-xl border border-slate-200/80 shadow-[0_1px_3px_rgba(15,23,42,0.04)];
+  background-color: var(--el-bg-color);
+  border: 1px solid var(--el-border-color-light);
+  border-radius: 10px;
+  box-shadow: 0 1px 3px rgba(15, 23, 42, 0.04);
+}
+
+html.dark .saas-card {
+  box-shadow: 0 1px 4px rgba(0, 0, 0, 0.35);
+}
+
+html.dark .text-slate-900,
+html.dark .text-slate-800 {
+  color: var(--el-text-color-primary);
+}
+
+html.dark .text-slate-700,
+html.dark .text-slate-600 {
+  color: var(--el-text-color-regular);
+}
+
+html.dark .text-slate-500,
+html.dark .text-slate-400 {
+  color: var(--el-text-color-secondary);
+}
+
+html.dark .bg-slate-50,
+html.dark .bg-slate-50\/60,
+html.dark .bg-slate-50\/70,
+html.dark .bg-slate-100 {
+  background-color: var(--el-fill-color-light);
+}
+
+html.dark .border-slate-100,
+html.dark .border-slate-200,
+html.dark .divide-slate-100 > :not([hidden]) ~ :not([hidden]) {
+  border-color: var(--el-border-color-light);
+}
+
+/* 隐藏 TagsBar 横向滚动条 */
+.no-scrollbar {
+  scrollbar-width: none;
+}
+.no-scrollbar::-webkit-scrollbar {
+  display: none;
+}
+
+/* ============================================================================
+ * 主题切换圆形扩散动画（View Transition API，对齐 uni-admin-web）
+ * ============================================================================ */
+html::view-transition-old(*) {
+  animation: none;
+}
+
+html::view-transition-new(*) {
+  animation: theme-clip 0.5s ease-in both;
+}
+
+html::view-transition-old(root) {
+  z-index: 1;
+}
+
+html::view-transition-new(root) {
+  z-index: 9999;
+}
+
+html.dark::view-transition-old(*) {
+  animation: theme-clip 0.5s ease-in reverse both;
+}
+
+html.dark::view-transition-new(*) {
+  animation: none;
+}
+
+html.dark::view-transition-old(root) {
+  z-index: 9999;
+}
+
+html.dark::view-transition-new(root) {
+  z-index: 1;
+}
+
+@keyframes theme-clip {
+  from {
+    clip-path: circle(0% at var(--x) var(--y));
+  }
+  to {
+    clip-path: circle(var(--r) at var(--x) var(--y));
+  }
+}
+
+html.theme-change,
+html.theme-change * {
+  transition: none !important;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  html::view-transition-group(*),
+  html::view-transition-old(*),
+  html::view-transition-new(*) {
+    animation: none !important;
+  }
 }

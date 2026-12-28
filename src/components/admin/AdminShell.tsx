@@ -1,206 +1,347 @@
 "use client";
 
-import React, { useState } from "react";
+import React, { useEffect, useMemo, useRef, useState } from "react";
 import Link from "next/link";
-import { usePathname } from "next/navigation";
+import { usePathname, useRouter } from "next/navigation";
 import {
   BarChart3,
-  Bell,
   Bot,
   Box,
-  ChevronLeft,
-  ChevronRight,
+  Building2,
+  ChevronDown,
   ClipboardList,
   CreditCard,
-  Home,
-  Mail,
+  FileSpreadsheet,
+  FolderTree,
+  ListChecks,
   Megaphone,
+  Menu as MenuIconGlyph,
+  MessageSquareText,
+  Moon,
   Package,
+  PanelLeftClose,
+  PanelLeftOpen,
   RotateCcw,
-  Search,
   Settings,
+  Shield,
   ShoppingBag,
   ShoppingCart,
   Store,
+  Sun,
+  Tag,
+  Truck,
+  UserCog,
+  Users,
 } from "lucide-react";
+import { ADMIN_MENU_TREE, AdminMenuItem, findMenuTrailByPath } from "@/lib/admin-menu";
+import { initThemeTransition, ThemeMode, toggleThemeWithRipple } from "@/lib/theme-animation";
 import { AiAssistantDrawer } from "./AiAssistantDrawer";
+import { TagsBar } from "./TagsBar";
 
-const NAV_ITEMS = [
-  { href: "/admin", label: "首页总览", icon: Home },
-  { href: "/admin/products", label: "商品管理", icon: Package },
-  { href: "/admin/orders", label: "销售管理", icon: ClipboardList },
-  { href: "/admin/after-sales", label: "售后管理", icon: RotateCcw },
-  { href: "/admin/procurement", label: "采购管理", icon: ShoppingCart },
-  { href: "/admin/inventory", label: "库存管理", icon: Box },
-  { href: "/admin/finance", label: "财务管理", icon: CreditCard },
-  { href: "/admin/marketing", label: "营销与评价", icon: Megaphone },
-  { href: "/admin/settings", label: "系统与 AI", icon: Settings },
-];
+function MenuIcon({ name, className = "w-[17px] h-[17px]" }: { name: AdminMenuItem["icon"]; className?: string }) {
+  switch (name) {
+    case "dashboard":
+      return <BarChart3 className={className} />;
+    case "catalog":
+    case "product":
+      return <Package className={className} />;
+    case "category":
+      return <FolderTree className={className} />;
+    case "brand":
+      return <Tag className={className} />;
+    case "procurement":
+      return <ShoppingBag className={className} />;
+    case "supplier":
+      return <Building2 className={className} />;
+    case "purchase":
+      return <FileSpreadsheet className={className} />;
+    case "warehouse":
+    case "stock":
+      return <Box className={className} />;
+    case "shipment":
+      return <Truck className={className} />;
+    case "ledger":
+      return <ListChecks className={className} />;
+    case "trade":
+      return <ShoppingCart className={className} />;
+    case "member":
+      return <Users className={className} />;
+    case "order":
+      return <ClipboardList className={className} />;
+    case "aftersale":
+      return <RotateCcw className={className} />;
+    case "review":
+      return <MessageSquareText className={className} />;
+    case "content":
+      return <Megaphone className={className} />;
+    case "finance":
+      return <CreditCard className={className} />;
+    case "user":
+      return <UserCog className={className} />;
+    case "role":
+      return <Shield className={className} />;
+    case "menu":
+      return <MenuIconGlyph className={className} />;
+    case "store":
+      return <Store className={className} />;
+    case "system":
+    case "settings":
+    default:
+      return <Settings className={className} />;
+  }
+}
 
-const QUICK_REPORTS = [
-  { label: "销售订单执行表", href: "/admin/orders" },
-  { label: "采购订单执行表", href: "/admin/procurement" },
-  { label: "库存余额表", href: "/admin/inventory" },
-  { label: "应收应付明细表", href: "/admin/finance" },
-];
-
+/**
+ * 后台整体框架（1:1 复刻参考项目 Layout + AppAside + SideMenu + Header + TagsBar）
+ */
 export function AdminShell({ children }: { children: React.ReactNode }) {
   const pathname = usePathname();
-  const [collapsed, setCollapsed] = useState(false);
+  const router = useRouter();
+  const [isCollapse, setIsCollapse] = useState(false);
+  const [theme, setTheme] = useState<ThemeMode>("light");
   const [aiOpen, setAiOpen] = useState(false);
+  const [accountMenuOpen, setAccountMenuOpen] = useState(false);
+  const [openGroups, setOpenGroups] = useState<Record<string, boolean>>({
+    "catalog-group": true,
+    "procurement-group": false,
+    "warehouse-group": false,
+    "trade-group": true,
+    "content-group": false,
+    "finance-group": false,
+    "system-group": false,
+  });
+  const dropdownRef = useRef<HTMLDivElement>(null);
 
-  const currentNav = NAV_ITEMS.find((item) =>
-    item.href === "/admin" ? pathname === "/admin" : pathname.startsWith(item.href)
-  );
-  const pageTitle = currentNav?.label || "首页总览";
+  useEffect(() => {
+    const initial = initThemeTransition();
+    setTheme(initial);
+  }, []);
+
+  const breadcrumbTrail = useMemo(() => findMenuTrailByPath(ADMIN_MENU_TREE, pathname), [pathname]);
+  useEffect(() => {
+    if (breadcrumbTrail.length > 1) {
+      setOpenGroups((prev) => {
+        const next = { ...prev };
+        breadcrumbTrail.slice(0, -1).forEach((g) => {
+          next[g.id] = true;
+        });
+        return next;
+      });
+    }
+  }, [breadcrumbTrail]);
+
+  useEffect(() => {
+    const onDocClick = (e: MouseEvent) => {
+      if (dropdownRef.current && !dropdownRef.current.contains(e.target as Node)) {
+        setAccountMenuOpen(false);
+      }
+    };
+    document.addEventListener("mousedown", onDocClick);
+    return () => document.removeEventListener("mousedown", onDocClick);
+  }, []);
+
+  useEffect(() => {
+    const handler = () => setAiOpen(true);
+    window.addEventListener("open-ai-assistant", handler);
+    return () => window.removeEventListener("open-ai-assistant", handler);
+  }, []);
+
+  const breadcrumbNames =
+    breadcrumbTrail.length > 0 ? breadcrumbTrail.map((item) => item.label) : ["电商工作台"];
+  const pageTitle = breadcrumbNames[breadcrumbNames.length - 1];
+
+  async function handleToggleTheme(e: React.MouseEvent) {
+    const next = await toggleThemeWithRipple(e);
+    setTheme(next);
+  }
+
+  function toggleGroup(id: string) {
+    if (isCollapse) {
+      setIsCollapse(false);
+      setOpenGroups((prev) => ({ ...prev, [id]: true }));
+      return;
+    }
+    setOpenGroups((prev) => ({ ...prev, [id]: !prev[id] }));
+  }
 
   return (
-    <div className="min-h-screen flex bg-[#f5f7fa]">
-      {/* Left Sidebar */}
+    <div className="h-screen w-full overflow-hidden flex" style={{ backgroundColor: "var(--el-bg-color-page)" }}>
+      {/* 左侧导航栏（210px 展开 / 64px 收起） */}
       <aside
-        className={`${
-          collapsed ? "w-16" : "w-56"
-        } bg-white border-r border-slate-200/80 flex flex-col justify-between transition-all duration-200 shrink-0 sticky top-0 h-screen`}
+        className="flex flex-col h-full shrink-0 border-r overflow-hidden"
+        style={{
+          width: isCollapse ? "64px" : "210px",
+          transition: "width 0.25s ease",
+          backgroundColor: "var(--el-bg-color)",
+          borderColor: "var(--el-border-color-light)",
+        }}
       >
-        <div>
-          {/* Logo */}
-          <div className="h-16 px-4 flex items-center gap-2.5 border-b border-slate-100">
-            <div className="w-8 h-8 rounded-lg bg-[#1677ff] text-white flex items-center justify-center shrink-0 shadow-sm">
-              <ShoppingBag className="w-4 h-4" />
-            </div>
-            {!collapsed && (
-              <div className="min-w-0">
-                <div className="text-[15px] font-bold text-[#1677ff] leading-tight truncate">
-                  智联云 ERP
-                </div>
-                <div className="text-[11px] text-slate-400 truncate">电商与企业数字化平台</div>
-              </div>
-            )}
-          </div>
-
-          {/* Nav Menu */}
-          <nav className="p-2.5 space-y-1">
-            {NAV_ITEMS.map((item) => {
-              const Icon = item.icon;
-              const active =
-                item.href === "/admin" ? pathname === "/admin" : pathname.startsWith(item.href);
-              return (
-                <Link
-                  key={item.href}
-                  href={item.href}
-                  className={`flex items-center gap-3 px-3 py-2.5 rounded-lg text-sm font-medium transition ${
-                    active
-                      ? "bg-blue-50 text-[#1677ff]"
-                      : "text-slate-600 hover:bg-slate-50 hover:text-slate-900"
-                  }`}
-                >
-                  <Icon className={`w-4 h-4 shrink-0 ${active ? "text-[#1677ff]" : "text-slate-400"}`} />
-                  {!collapsed && <span className="truncate">{item.label}</span>}
-                </Link>
-              );
-            })}
-          </nav>
-
-          {/* 常用报表 */}
-          {!collapsed && (
-            <div className="mt-4 px-4 pt-4 border-t border-slate-100">
-              <div className="text-xs font-semibold text-slate-400 mb-2 flex items-center justify-between">
-                <span>常用报表</span>
-                <BarChart3 className="w-3.5 h-3.5" />
-              </div>
-              <div className="space-y-1.5">
-                {QUICK_REPORTS.map((r) => (
-                  <Link
-                    key={r.label}
-                    href={r.href}
-                    className="block text-xs text-slate-500 hover:text-[#1677ff] py-1 truncate"
-                  >
-                    • {r.label}
-                  </Link>
-                ))}
-              </div>
-            </div>
-          )}
-        </div>
-
-        {/* Collapse footer */}
-        <button
-          type="button"
-          onClick={() => setCollapsed((c) => !c)}
-          className="h-11 px-4 border-t border-slate-100 flex items-center gap-2 text-xs text-slate-500 hover:text-slate-800 hover:bg-slate-50"
+        <Link
+          href="/admin"
+          className="flex items-center gap-[10px] h-[60px] px-[18px] shrink-0 overflow-hidden"
         >
-          {collapsed ? <ChevronRight className="w-4 h-4" /> : <ChevronLeft className="w-4 h-4" />}
-          {!collapsed && <span>收起菜单</span>}
-        </button>
+          <div className="w-[28px] h-[28px] rounded-lg bg-[#409eff] text-white flex items-center justify-center shrink-0 shadow-sm">
+            <ShoppingBag className="w-4 h-4" />
+          </div>
+          {!isCollapse && (
+            <span
+              className="text-[16px] font-semibold whitespace-nowrap truncate"
+              style={{ color: "var(--el-text-color-primary)" }}
+            >
+              优选商城 ERP
+            </span>
+          )}
+        </Link>
+
+        <nav className="flex-1 min-h-0 overflow-y-auto no-scrollbar py-1">
+          {ADMIN_MENU_TREE.map((item) => (
+            <SideMenuNode
+              key={item.id}
+              item={item}
+              pathname={pathname}
+              isCollapse={isCollapse}
+              openGroups={openGroups}
+              onToggleGroup={toggleGroup}
+            />
+          ))}
+        </nav>
       </aside>
 
-      {/* Main Column */}
-      <div className="flex-1 flex flex-col min-w-0">
-        {/* Top Header */}
-        <header className="h-16 bg-white border-b border-slate-200/80 px-6 flex items-center justify-between gap-4 sticky top-0 z-30">
-          <div className="flex items-center gap-3">
-            <h1 className="text-base font-semibold text-slate-800">{pageTitle}</h1>
-            <Link
-              href="/store"
-              className="inline-flex items-center gap-1.5 text-xs px-2.5 py-1 rounded-full bg-blue-50 text-[#1677ff] hover:bg-blue-100 font-medium transition"
+      {/* 右侧主体容器 */}
+      <div className="flex-1 flex flex-col min-w-0 h-full">
+        <header
+          className="flex items-center justify-between h-[60px] shrink-0 px-4"
+          style={{ backgroundColor: "var(--el-bg-color)" }}
+        >
+          <div className="flex items-center gap-4 min-w-0">
+            <button
+              type="button"
+              title={isCollapse ? "展开菜单" : "收起菜单"}
+              onClick={() => setIsCollapse((c) => !c)}
+              className="p-1 rounded hover:text-[#409eff] transition-colors"
+              style={{ color: "var(--el-text-color-regular)" }}
             >
-              <Store className="w-3.5 h-3.5" />
-              访问 C 端买家商城
-            </Link>
+              {isCollapse ? (
+                <PanelLeftOpen className="w-[18px] h-[18px]" />
+              ) : (
+                <PanelLeftClose className="w-[18px] h-[18px]" />
+              )}
+            </button>
+
+            <ol className="flex items-center gap-2 text-[14px] truncate">
+              {breadcrumbNames.map((name, idx) => {
+                const isLast = idx === breadcrumbNames.length - 1;
+                return (
+                  <li key={`${name}-${idx}`} className="flex items-center gap-2">
+                    {idx > 0 && <span style={{ color: "var(--el-text-color-secondary)" }}>/</span>}
+                    <span
+                      className={isLast ? "font-medium" : ""}
+                      style={{
+                        color: isLast
+                          ? "var(--el-text-color-primary)"
+                          : "var(--el-text-color-secondary)",
+                      }}
+                    >
+                      {name}
+                    </span>
+                  </li>
+                );
+              })}
+            </ol>
           </div>
 
-          <div className="hidden md:flex items-center flex-1 max-w-md relative">
-            <Search className="w-4 h-4 text-slate-400 absolute left-3" />
-            <input
-              type="text"
-              placeholder="搜索菜单、商品、订单号或报表数据..."
-              className="w-full pl-9 pr-4 py-1.5 text-sm bg-slate-50 border border-slate-200 rounded-full focus:outline-none focus:border-[#1677ff] focus:bg-white"
-            />
-          </div>
-
-          <div className="flex items-center gap-3">
+          <div className="flex items-center gap-3 shrink-0">
             <button
               type="button"
               onClick={() => setAiOpen(true)}
-              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-blue-50 hover:bg-blue-100 text-[#1677ff] text-xs font-medium transition"
+              className="inline-flex items-center gap-1.5 h-8 px-3 rounded-lg text-xs font-medium transition-colors"
+              style={{
+                backgroundColor: "var(--el-color-primary-light-9)",
+                color: "var(--el-color-primary)",
+              }}
             >
               <Bot className="w-4 h-4" />
-              AI 助手
+              <span>AI 助手</span>
             </button>
 
-            <button type="button" className="relative p-2 text-slate-500 hover:text-slate-800">
-              <Bell className="w-4 h-4" />
-              <span className="absolute top-1 right-1 w-4 h-4 rounded-full bg-rose-500 text-white text-[10px] flex items-center justify-center">
-                8
-              </span>
-            </button>
-            <button type="button" className="relative p-2 text-slate-500 hover:text-slate-800">
-              <Mail className="w-4 h-4" />
-              <span className="absolute top-1 right-1 w-4 h-4 rounded-full bg-rose-500 text-white text-[10px] flex items-center justify-center">
-                5
-              </span>
+            <button
+              type="button"
+              title="切换主题"
+              aria-label="切换主题"
+              onClick={handleToggleTheme}
+              className="inline-flex items-center justify-center w-8 h-8 rounded-lg hover:text-[#409eff] transition-colors"
+              style={{ color: "var(--el-text-color-regular)" }}
+            >
+              {theme === "dark" ? <Moon className="w-[18px] h-[18px]" /> : <Sun className="w-[18px] h-[18px]" />}
             </button>
 
-            <div className="flex items-center gap-2 pl-2 border-l border-slate-200">
-              <div className="w-8 h-8 rounded-full bg-[#1677ff] text-white text-xs font-bold flex items-center justify-center">
-                随
-              </div>
-              <span className="text-sm font-medium text-slate-700 hidden sm:inline">随心系</span>
+            <div className="relative" ref={dropdownRef}>
+              <button
+                type="button"
+                onClick={() => setAccountMenuOpen((o) => !o)}
+                className="flex items-center gap-2 text-[12px] outline-none"
+                style={{ color: "var(--el-text-color-regular)" }}
+              >
+                <div className="w-[30px] h-[30px] rounded-full bg-[#409eff] text-white text-xs font-semibold flex items-center justify-center">
+                  随
+                </div>
+                <span className="hidden sm:inline">随心系</span>
+                <span style={{ color: "var(--el-text-color-secondary)" }}>⌄</span>
+              </button>
+
+              {accountMenuOpen && (
+                <div
+                  className="absolute right-0 mt-2 w-40 rounded-lg border shadow-lg py-1 z-40 text-xs"
+                  style={{
+                    backgroundColor: "var(--el-bg-color)",
+                    borderColor: "var(--el-border-color-light)",
+                  }}
+                >
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setAccountMenuOpen(false);
+                      router.push("/admin");
+                    }}
+                    className="w-full text-left px-3.5 py-2 hover:bg-blue-50/70 hover:text-[#409eff]"
+                  >
+                    返回电商工作台
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setAccountMenuOpen(false);
+                      router.push("/store");
+                    }}
+                    className="w-full text-left px-3.5 py-2 hover:bg-blue-50/70 hover:text-[#409eff]"
+                  >
+                    访问 C 端买家商城
+                  </button>
+                  <div className="my-1 border-t" style={{ borderColor: "var(--el-border-color-light)" }} />
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setAccountMenuOpen(false);
+                      setAiOpen(true);
+                    }}
+                    className="w-full text-left px-3.5 py-2 hover:bg-blue-50/70 hover:text-[#409eff]"
+                  >
+                    打开 AI 智能助手
+                  </button>
+                </div>
+              )}
             </div>
           </div>
         </header>
 
-        {/* Page Content */}
-        <main className="flex-1 p-5 lg:p-6">
-          {/* Allow dashboard page to open drawer via custom event */}
-          <AiTriggerListener onOpen={() => setAiOpen(true)} />
+        <TagsBar />
+
+        <main
+          className="flex-1 min-h-0 p-4 overflow-auto"
+          style={{ backgroundColor: "var(--el-bg-color-page)" }}
+        >
           {children}
         </main>
-
-        <footer className="px-6 py-3 text-xs text-slate-400 flex items-center justify-between border-t border-slate-200/60 bg-white/60">
-          <span>© 2026 Smart Commerce ERP · 智联云电商与数字化管理平台</span>
-          <span>当前版本: V3.2.1</span>
-        </footer>
       </div>
 
       <AiAssistantDrawer open={aiOpen} onClose={() => setAiOpen(false)} pageContext={pageTitle} />
@@ -208,11 +349,95 @@ export function AdminShell({ children }: { children: React.ReactNode }) {
   );
 }
 
-function AiTriggerListener({ onOpen }: { onOpen: () => void }) {
-  React.useEffect(() => {
-    const handler = () => onOpen();
-    window.addEventListener("open-ai-assistant", handler);
-    return () => window.removeEventListener("open-ai-assistant", handler);
-  }, [onOpen]);
-  return null;
+function SideMenuNode({
+  item,
+  pathname,
+  isCollapse,
+  openGroups,
+  onToggleGroup,
+  depth = 0,
+}: {
+  item: AdminMenuItem;
+  pathname: string;
+  isCollapse: boolean;
+  openGroups: Record<string, boolean>;
+  onToggleGroup: (id: string) => void;
+  depth?: number;
+}) {
+  const hasChildren = Boolean(item.children && item.children.length > 0);
+  const isOpen = Boolean(openGroups[item.id]);
+  const isActive = item.href ? pathname === item.href : false;
+  const hasActiveChild = hasChildren && item.children!.some((c) => c.href === pathname);
+
+  const paddingLeft = isCollapse ? "22px" : `${20 + depth * 20}px`;
+
+  if (hasChildren) {
+    return (
+      <div>
+        <button
+          type="button"
+          title={isCollapse ? item.label : undefined}
+          onClick={() => onToggleGroup(item.id)}
+          className="w-full flex items-center justify-between h-[48px] pr-4 text-[14px] transition-colors hover:bg-blue-50/50 dark:hover:bg-white/5"
+          style={{
+            paddingLeft,
+            color: hasActiveChild ? "var(--el-color-primary)" : "var(--el-text-color-primary)",
+          }}
+        >
+          <span className="flex items-center gap-[10px] min-w-0">
+            <MenuIcon name={item.icon} />
+            {!isCollapse && <span className="truncate">{item.label}</span>}
+          </span>
+          {!isCollapse && (
+            <ChevronDown
+              className={`w-3.5 h-3.5 shrink-0 transition-transform duration-200 ${
+                isOpen ? "rotate-180" : ""
+              }`}
+              style={{ color: "var(--el-text-color-secondary)" }}
+            />
+          )}
+        </button>
+
+        {!isCollapse && isOpen && (
+          <div>
+            {item.children!.map((child) => (
+              <SideMenuNode
+                key={child.id}
+                item={child}
+                pathname={pathname}
+                isCollapse={isCollapse}
+                openGroups={openGroups}
+                onToggleGroup={onToggleGroup}
+                depth={depth + 1}
+              />
+            ))}
+          </div>
+        )}
+      </div>
+    );
+  }
+
+  return (
+    <Link
+      href={item.href || "/admin"}
+      title={isCollapse ? item.label : undefined}
+      className="flex items-center justify-between h-[46px] pr-4 text-[14px] transition-colors hover:bg-blue-50/50 dark:hover:bg-white/5"
+      style={{
+        paddingLeft,
+        color: isActive ? "var(--el-color-primary)" : "var(--el-text-color-primary)",
+        backgroundColor: isActive ? "var(--el-color-primary-light-9)" : "transparent",
+        fontWeight: isActive ? 500 : 400,
+      }}
+    >
+      <span className="flex items-center gap-[10px] min-w-0">
+        <MenuIcon name={item.icon} />
+        {!isCollapse && <span className="truncate">{item.label}</span>}
+      </span>
+      {!isCollapse && item.badge && (
+        <span className="ml-2 px-[5px] text-[10px] leading-[16px] rounded-[8px] bg-[#f56c6c] text-white">
+          {item.badge}
+        </span>
+      )}
+    </Link>
+  );
 }
