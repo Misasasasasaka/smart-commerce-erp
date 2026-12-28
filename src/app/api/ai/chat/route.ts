@@ -6,6 +6,8 @@ import {
   detectRestockActionIntent,
 } from "@/lib/ai-tools";
 
+export const dynamic = "force-dynamic";
+
 interface IncomingHistoryItem {
   role?: string;
   content?: string;

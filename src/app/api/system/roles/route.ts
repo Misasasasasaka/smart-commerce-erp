@@ -1,5 +1,8 @@
 import { NextRequest, NextResponse } from "next/server";
 import { prisma } from "@/lib/prisma";
+import { requireAuthAndPermission } from "../_lib/auth";
+
+export const dynamic = "force-dynamic";
 
 export interface PermissionGroup {
   groupKey: string;
@@ -95,7 +98,12 @@ function normalizePermissions(input: unknown): string {
   return cleaned.join(",");
 }
 
-export async function GET() {
+export async function GET(req: NextRequest) {
+  const authCheck = await requireAuthAndPermission(req, ["system:role"]);
+  if (!authCheck.ok) {
+    return authCheck.response;
+  }
+
   try {
     const [roles, users] = await Promise.all([
       prisma.role.findMany({ orderBy: { createdAt: "asc" } }),
@@ -124,6 +132,11 @@ export async function GET() {
 }
 
 export async function POST(req: NextRequest) {
+  const authCheck = await requireAuthAndPermission(req, ["system:role"]);
+  if (!authCheck.ok) {
+    return authCheck.response;
+  }
+
   try {
     const body = await req.json();
     const roleName = typeof body?.roleName === "string" ? body.roleName.trim() : "";
@@ -147,12 +160,12 @@ export async function POST(req: NextRequest) {
       return NextResponse.json({ error: "请至少为该角色勾选一个权限点" }, { status: 400 });
     }
 
-    const exists = await prisma.role.findUnique({ where: { roleKey } });
-    if (exists) {
-      return NextResponse.json({ error: `角色标识 ${roleKey} 已存在` }, { status: 400 });
-    }
+    const txResult = await prisma.$transaction(async (tx) => {
+      const exists = await tx.role.findUnique({ where: { roleKey } });
+      if (exists) {
+        return { error: `角色标识 ${roleKey} 已存在`, status: 400 as const };
+      }
 
-    const created = await prisma.$transaction(async (tx) => {
       const role = await tx.role.create({
         data: {
           roleName,
@@ -166,18 +179,22 @@ export async function POST(req: NextRequest) {
         data: {
           type: "SYSTEM",
           title: "新增 RBAC 角色",
-          detail: `创建角色 ${role.roleName}（${role.roleKey}），权限数 ${permissions.split(",").length} 项`,
+          detail: `操作人 ${authCheck.auth.user.username} 创建角色 ${role.roleName}（${role.roleKey}），权限数 ${permissions.split(",").length} 项`,
           timeLabel: "刚刚",
         },
       });
-      return role;
+      return { role, status: 201 as const };
     });
+
+    if ("error" in txResult) {
+      return NextResponse.json({ error: txResult.error }, { status: txResult.status });
+    }
 
     return NextResponse.json(
       {
         item: {
-          ...created,
-          permissionList: created.permissions.split(",").filter(Boolean),
+          ...txResult.role,
+          permissionList: txResult.role.permissions.split(",").filter(Boolean),
           userCount: 0,
         },
       },
@@ -189,17 +206,17 @@ export async function POST(req: NextRequest) {
 }
 
 export async function PATCH(req: NextRequest) {
+  const authCheck = await requireAuthAndPermission(req, ["system:role"]);
+  if (!authCheck.ok) {
+    return authCheck.response;
+  }
+
   try {
     const body = await req.json();
     const id = typeof body?.id === "string" ? body.id.trim() : "";
 
     if (!id) {
       return NextResponse.json({ error: "缺少角色 ID" }, { status: 400 });
-    }
-
-    const existing = await prisma.role.findUnique({ where: { id } });
-    if (!existing) {
-      return NextResponse.json({ error: "目标角色不存在" }, { status: 404 });
     }
 
     const updateData: {
@@ -226,12 +243,6 @@ export async function PATCH(req: NextRequest) {
       if (!normalized) {
         return NextResponse.json({ error: "角色至少需保留一个权限点" }, { status: 400 });
       }
-      if (existing.roleKey === "ADMIN" && !normalized.split(",").includes("all:*")) {
-        return NextResponse.json(
-          { error: "超级管理员（ADMIN）必须保留 all:* 全局权限以防系统锁死" },
-          { status: 400 }
-        );
-      }
       updateData.permissions = normalized;
     }
 
@@ -240,9 +251,6 @@ export async function PATCH(req: NextRequest) {
       if (nextStatus !== "ACTIVE" && nextStatus !== "DISABLED") {
         return NextResponse.json({ error: "无效的角色状态" }, { status: 400 });
       }
-      if (existing.roleKey === "ADMIN" && nextStatus === "DISABLED") {
-        return NextResponse.json({ error: "禁止停用超级管理员（ADMIN）角色" }, { status: 400 });
-      }
       updateData.status = nextStatus;
     }
 
@@ -250,7 +258,27 @@ export async function PATCH(req: NextRequest) {
       return NextResponse.json({ error: "未提供需要更新的字段" }, { status: 400 });
     }
 
-    const updated = await prisma.$transaction(async (tx) => {
+    const txResult = await prisma.$transaction(async (tx) => {
+      const existing = await tx.role.findUnique({ where: { id } });
+      if (!existing) {
+        return { error: "目标角色不存在", status: 404 as const };
+      }
+
+      if (
+        existing.roleKey === "ADMIN" &&
+        updateData.permissions !== undefined &&
+        !updateData.permissions.split(",").includes("all:*")
+      ) {
+        return {
+          error: "超级管理员（ADMIN）必须保留 all:* 全局权限以防系统锁死",
+          status: 400 as const,
+        };
+      }
+
+      if (existing.roleKey === "ADMIN" && updateData.status === "DISABLED") {
+        return { error: "禁止停用超级管理员（ADMIN）角色", status: 400 as const };
+      }
+
       const role = await tx.role.update({
         where: { id },
         data: updateData,
@@ -259,20 +287,23 @@ export async function PATCH(req: NextRequest) {
         data: {
           type: "SYSTEM",
           title: "更新角色权限配置",
-          detail: `已持久化更新角色 ${role.roleName}（${role.roleKey}）权限配置`,
+          detail: `操作人 ${authCheck.auth.user.username} 已持久化更新角色 ${role.roleName}（${role.roleKey}）权限配置`,
           timeLabel: "刚刚",
         },
       });
-      return role;
+      const userCount = await tx.user.count({ where: { role: role.roleKey } });
+      return { role, userCount, status: 200 as const };
     });
 
-    const userCount = await prisma.user.count({ where: { role: updated.roleKey } });
+    if ("error" in txResult) {
+      return NextResponse.json({ error: txResult.error }, { status: txResult.status });
+    }
 
     return NextResponse.json({
       item: {
-        ...updated,
-        permissionList: updated.permissions.split(",").filter(Boolean),
-        userCount,
+        ...txResult.role,
+        permissionList: txResult.role.permissions.split(",").filter(Boolean),
+        userCount: txResult.userCount,
       },
     });
   } catch {

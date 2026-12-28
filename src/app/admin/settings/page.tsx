@@ -13,6 +13,7 @@ import {
   ShieldCheck,
   Sparkles,
 } from "lucide-react";
+import { SessionUser, SystemAuthPanel } from "../system/_components/SystemAuthPanel";
 
 interface AiHealthPayload {
   ok: boolean;
@@ -46,6 +47,9 @@ interface RoleItem {
 export default function AdminSettingsPage() {
   const [health, setHealth] = useState<AiHealthPayload | null>(null);
   const [roles, setRoles] = useState<RoleItem[]>([]);
+  const [rolesNotice, setRolesNotice] = useState("");
+  const [currentUser, setCurrentUser] = useState<SessionUser | null>(null);
+  const [passcodeRequired, setPasscodeRequired] = useState(false);
   const [checking, setChecking] = useState(false);
   const [checkError, setCheckError] = useState("");
 
@@ -69,15 +73,40 @@ export default function AdminSettingsPage() {
     }
   }, []);
 
+  const fetchAuthAndRoles = useCallback(async () => {
+    try {
+      const authRes = await fetch("/api/system/auth");
+      const authData = await authRes.json();
+      setPasscodeRequired(Boolean(authData?.passcodeRequired));
+      if (authRes.ok && authData?.authenticated) {
+        setCurrentUser(authData.user || null);
+      } else {
+        setCurrentUser(null);
+      }
+    } catch {
+      setCurrentUser(null);
+    }
+
+    try {
+      const rolesRes = await fetch("/api/system/roles");
+      const rolesData = await rolesRes.json();
+      if (rolesRes.ok && Array.isArray(rolesData?.items)) {
+        setRoles(rolesData.items);
+        setRolesNotice("");
+      } else {
+        setRoles([]);
+        setRolesNotice(rolesData?.error || "需具备角色管理权限后方可查看实时 RBAC 详情");
+      }
+    } catch {
+      setRoles([]);
+      setRolesNotice("暂时无法加载实时角色概览");
+    }
+  }, []);
+
   useEffect(() => {
     fetchStatus(false);
-    fetch("/api/system/roles")
-      .then((res) => (res.ok ? res.json() : null))
-      .then((data) => {
-        if (data?.items) setRoles(data.items);
-      })
-      .catch(() => {});
-  }, [fetchStatus]);
+    fetchAuthAndRoles();
+  }, [fetchStatus, fetchAuthAndRoles]);
 
   function openAiDrawer() {
     window.dispatchEvent(new CustomEvent("open-ai-assistant"));
@@ -85,6 +114,15 @@ export default function AdminSettingsPage() {
 
   return (
     <div className="max-w-4xl space-y-5">
+      {/* Server-Side Auth Session Bar */}
+      <SystemAuthPanel
+        status={currentUser ? "authenticated" : "unauthenticated"}
+        currentUser={currentUser}
+        passcodeRequired={passcodeRequired}
+        errorMessage="在此建立服务端签名 HttpOnly 会话后，即可在系统管理页面与 AI 确认式采购写库接口中通过 RBAC 权限校验。"
+        onAuthChanged={fetchAuthAndRoles}
+      />
+
       {/* AI Service Configuration & Connectivity Check */}
       <div className="saas-card p-6 space-y-4">
         <div className="flex flex-wrap items-center justify-between gap-3">
@@ -287,26 +325,32 @@ AI_MODEL="gpt-4o-mini"`}
           </Link>
         </div>
 
-        <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 text-xs pt-1">
-          {roles.map((r) => (
-            <div
-              key={r.id}
-              className="p-3.5 rounded-lg border space-y-1"
-              style={{
-                backgroundColor: "var(--el-fill-color-light)",
-                borderColor: "var(--el-border-color-light)",
-              }}
-            >
-              <div className="flex items-center justify-between">
-                <span className="font-semibold" style={{ color: "var(--el-text-color-primary)" }}>
-                  {r.roleName} ({r.roleKey})
-                </span>
-                <span style={{ color: "var(--el-text-color-secondary)" }}>{r.userCount} 人</span>
+        {roles.length > 0 ? (
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 text-xs pt-1">
+            {roles.map((r) => (
+              <div
+                key={r.id}
+                className="p-3.5 rounded-lg border space-y-1"
+                style={{
+                  backgroundColor: "var(--el-fill-color-light)",
+                  borderColor: "var(--el-border-color-light)",
+                }}
+              >
+                <div className="flex items-center justify-between">
+                  <span className="font-semibold" style={{ color: "var(--el-text-color-primary)" }}>
+                    {r.roleName} ({r.roleKey})
+                  </span>
+                  <span style={{ color: "var(--el-text-color-secondary)" }}>{r.userCount} 人</span>
+                </div>
+                <div style={{ color: "var(--el-text-color-secondary)" }}>{r.description}</div>
               </div>
-              <div style={{ color: "var(--el-text-color-secondary)" }}>{r.description}</div>
-            </div>
-          ))}
-        </div>
+            ))}
+          </div>
+        ) : (
+          <p className="text-xs" style={{ color: "var(--el-text-color-secondary)" }}>
+            {rolesNotice || "暂无角色数据"}
+          </p>
+        )}
       </div>
     </div>
   );

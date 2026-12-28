@@ -2,17 +2,18 @@ import { randomBytes } from "crypto";
 import { NextRequest, NextResponse } from "next/server";
 import { prisma } from "@/lib/prisma";
 import { formatCurrency } from "@/lib/format";
+import { SignedPurchaseDraftPayload } from "@/lib/ai-tools";
+import { requireAuthAndPermission, verifyPayloadToken } from "@/app/api/system/_lib/auth";
 
-interface DraftItemInput {
-  skuCode?: string;
-  productName?: string;
-  category?: string;
-  quantity?: number;
-  unit?: string;
-  unitCost?: number;
-  estimatedAmount?: number;
-  supplierId?: string;
-  expectedDate?: string;
+export const dynamic = "force-dynamic";
+
+const MAX_SINGLE_ACTION_TOTAL_AMOUNT = 50_000_000;
+const MAX_DAYS_AHEAD = 365;
+
+interface DraftItemOverrideInput {
+  skuCode?: unknown;
+  quantity?: unknown;
+  expectedDate?: unknown;
 }
 
 interface NormalizedPurchaseOrderItem {
@@ -34,18 +35,56 @@ if (!globalForAiActionLock.aiActionInFlight) {
   globalForAiActionLock.aiActionInFlight = inFlightActions;
 }
 
-function isValidDateString(value: string): boolean {
-  return /^\d{4}-\d{2}-\d{2}$/.test(value);
+function isValidRealCalendarDate(value: string): boolean {
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(value)) return false;
+  const [yStr, mStr, dStr] = value.split("-");
+  const year = Number(yStr);
+  const month = Number(mStr);
+  const day = Number(dStr);
+  const parsed = new Date(Date.UTC(year, month - 1, day));
+  if (
+    parsed.getUTCFullYear() !== year ||
+    parsed.getUTCMonth() !== month - 1 ||
+    parsed.getUTCDate() !== day
+  ) {
+    return false;
+  }
+
+  const now = new Date();
+  const todayUtc = Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate());
+  const targetUtc = parsed.getTime();
+  const maxUtc = todayUtc + MAX_DAYS_AHEAD * 24 * 60 * 60 * 1000;
+  return targetUtc >= todayUtc && targetUtc <= maxUtc;
+}
+
+function isStrictPositiveInteger(value: unknown, min: number, max: number): value is number {
+  return (
+    typeof value === "number" &&
+    Number.isFinite(value) &&
+    Number.isSafeInteger(value) &&
+    value >= min &&
+    value <= max
+  );
 }
 
 export async function POST(req: NextRequest) {
-  let actionId = "";
+  // 1. 服务端严格身份与 RBAC 权限门禁（未登录 401，无权 403）
+  const authCheck = await requireAuthAndPermission(req, ["ai:action", "procurement:order"]);
+  if (!authCheck.ok) {
+    return authCheck.response;
+  }
+
+  let acquiredActionId = "";
+  let acquiredLock = false;
 
   try {
     const body = await req.json();
     const type = typeof body?.type === "string" ? body.type.trim() : "";
-    actionId = typeof body?.actionId === "string" ? body.actionId.trim() : "";
-    const rawItems: DraftItemInput[] = Array.isArray(body?.items) ? body.items : [];
+    const actionId = typeof body?.actionId === "string" ? body.actionId.trim() : "";
+    const draftToken = typeof body?.draftToken === "string" ? body.draftToken.trim() : "";
+    const rawItems: DraftItemOverrideInput[] | undefined = Array.isArray(body?.items)
+      ? body.items
+      : undefined;
 
     if (type !== "CREATE_PURCHASE_ORDERS") {
       return NextResponse.json({ error: "不支持的 AI 确认操作类型" }, { status: 400 });
@@ -55,74 +94,152 @@ export async function POST(req: NextRequest) {
       return NextResponse.json({ error: "缺少合法的操作幂等标识 actionId" }, { status: 400 });
     }
 
-    if (rawItems.length === 0 || rawItems.length > 20) {
-      return NextResponse.json({ error: "采购草稿明细为空或超出单次创建上限（最多 20 条）" }, { status: 400 });
+    // 2. 强制校验服务端签发草稿令牌与有效期，禁止客户端伪造任意草稿/金额
+    const signedDraft = verifyPayloadToken<SignedPurchaseDraftPayload>(draftToken, "ai-po-draft");
+    if (!signedDraft || signedDraft.type !== "CREATE_PURCHASE_ORDERS" || signedDraft.actionId !== actionId) {
+      return NextResponse.json(
+        { error: "草稿签名无效或与操作标识不匹配，请通过 AI 助手重新生成采购补货草稿" },
+        { status: 400 }
+      );
     }
 
+    if (typeof signedDraft.exp !== "number" || signedDraft.exp <= Date.now()) {
+      return NextResponse.json(
+        { error: "该采购补货草稿已超过 30 分钟有效期，请重新生成最新库存草稿" },
+        { status: 400 }
+      );
+    }
+
+    if (!Array.isArray(signedDraft.items) || signedDraft.items.length === 0 || signedDraft.items.length > 20) {
+      return NextResponse.json({ error: "服务端草稿明细无效" }, { status: 400 });
+    }
+
+    // 校验客户端传入明细（若传入，必须与服务端草稿 SKU 严格一致，且数量/日期严格校验，严禁四舍五入）
+    const overrideMap = new Map<string, DraftItemOverrideInput>();
+    if (rawItems !== undefined) {
+      if (rawItems.length !== signedDraft.items.length) {
+        return NextResponse.json(
+          { error: "提交明细条数与服务端签发草稿不一致，拒绝执行" },
+          { status: 400 }
+        );
+      }
+      for (const item of rawItems) {
+        const skuCode = typeof item?.skuCode === "string" ? item.skuCode.trim() : "";
+        if (!skuCode || overrideMap.has(skuCode)) {
+          return NextResponse.json({ error: "提交明细包含无效或重复的 SKU 编码" }, { status: 400 });
+        }
+        overrideMap.set(skuCode, item);
+      }
+    }
+
+    // 3. 严格持有锁检查：仅当本请求成功获取锁时才允许在 finally 中释放
     if (inFlightActions.has(actionId)) {
       return NextResponse.json(
-        { error: "该采购草稿正在提交处理中，请勿重复点击", duplicate: true },
+        {
+          error: "该采购草稿正在提交处理中，请稍候刷新查看结果",
+          inProgress: true,
+          alreadyCompleted: false,
+          duplicate: false,
+        },
         { status: 409 }
       );
     }
 
     inFlightActions.add(actionId);
+    acquiredActionId = actionId;
+    acquiredLock = true;
 
-    const actionMarker = `[actionId:${actionId}]`;
+    // 4. 从真实数据库回查商品与供应商并由服务端重算金额（绝不信任客户端传入的金额/单价）
+    const skuCodes = signedDraft.items.map((i) => i.skuCode);
+    const supplierIds = Array.from(new Set(signedDraft.items.map((i) => i.supplierId)));
 
-    const allSuppliers = await prisma.supplier.findMany({ orderBy: { rating: "desc" } });
-    if (allSuppliers.length === 0) {
-      return NextResponse.json({ error: "系统中尚无可用供应商，请先维护供应商资料" }, { status: 400 });
-    }
-    const supplierMap = new Map(allSuppliers.map((s) => [s.id, s]));
-    const fallbackSupplier = allSuppliers[0];
+    const [products, suppliers] = await Promise.all([
+      prisma.product.findMany({ where: { skuCode: { in: skuCodes } } }),
+      prisma.supplier.findMany({ where: { id: { in: supplierIds } } }),
+    ]);
+
+    const productMap = new Map(products.map((p) => [p.skuCode, p]));
+    const supplierMap = new Map(suppliers.map((s) => [s.id, s]));
 
     const normalizedItems: NormalizedPurchaseOrderItem[] = [];
-    for (const item of rawItems) {
-      const productName = typeof item.productName === "string" ? item.productName.trim() : "";
-      const skuCode = typeof item.skuCode === "string" ? item.skuCode.trim() : "";
-      const quantity = Math.round(Number(item.quantity));
-      const unitCost = Number(item.unitCost);
-      const amount =
-        Number.isFinite(Number(item.estimatedAmount)) && Number(item.estimatedAmount) > 0
-          ? Math.round(Number(item.estimatedAmount))
-          : Math.round(quantity * (Number.isFinite(unitCost) && unitCost > 0 ? unitCost : 50));
+    let grandTotalAmount = 0;
 
-      if (!productName) {
-        return NextResponse.json({ error: "采购明细缺少商品名称" }, { status: 400 });
-      }
-      if (!Number.isInteger(quantity) || quantity <= 0 || quantity > 100000) {
+    for (const signedItem of signedDraft.items) {
+      const product = productMap.get(signedItem.skuCode);
+      if (!product) {
         return NextResponse.json(
-          { error: `商品「${productName}」补货数量不合法（需为 1-100000 的整数）` },
+          { error: `草稿中的商品 ${signedItem.skuCode} 在数据库中已不存在，请重新生成草稿` },
           { status: 400 }
         );
       }
-      if (!Number.isFinite(amount) || amount <= 0 || amount > 100000000) {
-        return NextResponse.json({ error: `商品「${productName}」预估采购金额不合法` }, { status: 400 });
+
+      const supplier = supplierMap.get(signedItem.supplierId);
+      if (!supplier) {
+        return NextResponse.json(
+          { error: `商品「${product.name}」绑定的供应商已不存在，请重新生成草稿` },
+          { status: 400 }
+        );
       }
 
-      const supplier =
-        (typeof item.supplierId === "string" && supplierMap.get(item.supplierId)) ||
-        fallbackSupplier;
+      const override = overrideMap.get(signedItem.skuCode);
+      if (rawItems !== undefined && !override) {
+        return NextResponse.json(
+          { error: `提交明细缺少草稿商品 ${signedItem.skuCode}，禁止篡改草稿内容` },
+          { status: 400 }
+        );
+      }
 
-      const expectedDate =
-        typeof item.expectedDate === "string" && isValidDateString(item.expectedDate)
-          ? item.expectedDate
-          : new Date(Date.now() + 7 * 24 * 60 * 60 * 1000).toISOString().slice(0, 10);
+      const targetQuantity = override?.quantity !== undefined ? override.quantity : signedItem.quantity;
+      if (!isStrictPositiveInteger(targetQuantity, 1, signedItem.maxQuantity)) {
+        return NextResponse.json(
+          {
+            error: `商品「${product.name}」补货数量必须为 1 至 ${signedItem.maxQuantity} 的严格正整数（不接受小数或超额数量）`,
+          },
+          { status: 400 }
+        );
+      }
 
+      const targetDate =
+        override?.expectedDate !== undefined ? override.expectedDate : signedItem.expectedDate;
+      if (typeof targetDate !== "string" || !isValidRealCalendarDate(targetDate)) {
+        return NextResponse.json(
+          {
+            error: `商品「${product.name}」预计到货日期无效（需为今天起 365 天内的真实 YYYY-MM-DD 日期）`,
+          },
+          { status: 400 }
+        );
+      }
+
+      const authoritativeUnitCost =
+        product.costPrice > 0 ? product.costPrice : Math.round(product.price * 0.52);
+      const authoritativeAmount = Math.round(authoritativeUnitCost * targetQuantity);
+      if (!Number.isFinite(authoritativeAmount) || authoritativeAmount <= 0) {
+        return NextResponse.json(
+          { error: `商品「${product.name}」服务端成本重算异常` },
+          { status: 400 }
+        );
+      }
+
+      grandTotalAmount += authoritativeAmount;
       normalizedItems.push({
-        materialName: skuCode ? `${productName} (${skuCode} 补货)` : `${productName} 补货`,
-        category:
-          typeof item.category === "string" && item.category.trim()
-            ? item.category.trim()
-            : supplier.category,
-        quantity,
-        unit: typeof item.unit === "string" && item.unit.trim() ? item.unit.trim() : "件",
-        amount,
+        materialName: `${product.name} (${product.skuCode} 补货)`,
+        category: product.category || supplier.category,
+        quantity: targetQuantity,
+        unit: product.unit || "件",
+        amount: authoritativeAmount,
         supplierId: supplier.id,
-        expectedDate,
+        expectedDate: targetDate,
       });
     }
+
+    if (grandTotalAmount > MAX_SINGLE_ACTION_TOTAL_AMOUNT) {
+      return NextResponse.json(
+        { error: `单次 AI 确认采购总额超出安全限额（上限 ${formatCurrency(MAX_SINGLE_ACTION_TOTAL_AMOUNT)}）` },
+        { status: 400 }
+      );
+    }
+
+    const actionMarker = `[actionId:${actionId}]`;
 
     const result = await prisma.$transaction(async (tx) => {
       const existingLog = await tx.activityLog.findFirst({
@@ -167,7 +284,7 @@ export async function POST(req: NextRequest) {
         data: {
           type: "AI_ACTION",
           title: "AI 确认创建采购补货单",
-          detail: `通过 AI 助手确认生成 ${createdOrders.length} 张采购单（${poNos}），总金额 ${formatCurrency(totalAmount)} ${actionMarker}`,
+          detail: `操作人 ${authCheck.auth.user.username} 通过 AI 助手确认生成 ${createdOrders.length} 张采购单（${poNos}），服务端核定总金额 ${formatCurrency(totalAmount)} ${actionMarker}`,
           timeLabel: "刚刚",
         },
       });
@@ -177,7 +294,12 @@ export async function POST(req: NextRequest) {
 
     if (result.duplicate) {
       return NextResponse.json(
-        { error: "该采购补货草稿已确认创建，请勿重复提交", duplicate: true },
+        {
+          error: "该采购补货草稿已确认创建，请勿重复提交",
+          inProgress: false,
+          alreadyCompleted: true,
+          duplicate: true,
+        },
         { status: 409 }
       );
     }
@@ -187,6 +309,7 @@ export async function POST(req: NextRequest) {
     return NextResponse.json(
       {
         actionId,
+        operator: authCheck.auth.user.username,
         count: result.createdOrders.length,
         totalAmount,
         createdOrders: result.createdOrders.map((po) => ({
@@ -206,8 +329,8 @@ export async function POST(req: NextRequest) {
   } catch {
     return NextResponse.json({ error: "确认创建采购单失败，请检查参数后重试" }, { status: 500 });
   } finally {
-    if (actionId) {
-      inFlightActions.delete(actionId);
+    if (acquiredLock && acquiredActionId) {
+      inFlightActions.delete(acquiredActionId);
     }
   }
 }

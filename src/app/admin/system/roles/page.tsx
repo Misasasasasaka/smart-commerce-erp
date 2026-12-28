@@ -10,6 +10,7 @@ import {
   Shield,
   X,
 } from "lucide-react";
+import { SessionUser, SystemAuthPanel } from "../_components/SystemAuthPanel";
 
 interface RoleRow {
   id: string;
@@ -32,6 +33,11 @@ export default function AdminSystemRolesPage() {
   const [roles, setRoles] = useState<RoleRow[]>([]);
   const [catalog, setCatalog] = useState<PermissionGroup[]>([]);
   const [loading, setLoading] = useState(true);
+  const [authState, setAuthState] = useState<"authenticated" | "unauthenticated" | "forbidden">("authenticated");
+  const [authError, setAuthError] = useState("");
+  const [currentUser, setCurrentUser] = useState<SessionUser | null>(null);
+  const [passcodeRequired, setPasscodeRequired] = useState(false);
+
   const [search, setSearch] = useState("");
   const [feedback, setFeedback] = useState<{ type: "success" | "error"; text: string } | null>(null);
 
@@ -45,12 +51,39 @@ export default function AdminSystemRolesPage() {
   const [description, setDescription] = useState("");
   const [selectedPerms, setSelectedPerms] = useState<string[]>([]);
 
+  const loadSession = useCallback(async () => {
+    try {
+      const res = await fetch("/api/system/auth");
+      const data = await res.json();
+      setPasscodeRequired(Boolean(data?.passcodeRequired));
+      if (res.ok && data?.authenticated) {
+        setCurrentUser(data.user || null);
+      } else {
+        setCurrentUser(null);
+      }
+    } catch {
+      setCurrentUser(null);
+    }
+  }, []);
+
   const load = useCallback(async () => {
     setLoading(true);
     try {
       const res = await fetch("/api/system/roles");
       const data = await res.json();
+      if (res.status === 401) {
+        setAuthState("unauthenticated");
+        setAuthError(data.error || "请先完成服务端身份认证");
+        return;
+      }
+      if (res.status === 403) {
+        setAuthState("forbidden");
+        setAuthError(data.error || "当前角色无权访问角色权限管理");
+        return;
+      }
       if (res.ok) {
+        setAuthState("authenticated");
+        setAuthError("");
         setRoles(data.items || []);
         setCatalog(data.permissionCatalog || []);
       } else {
@@ -64,8 +97,14 @@ export default function AdminSystemRolesPage() {
   }, []);
 
   useEffect(() => {
+    loadSession();
     load();
-  }, [load]);
+  }, [loadSession, load]);
+
+  function handleAuthChanged() {
+    loadSession();
+    load();
+  }
 
   function openCreateModal() {
     setModalMode("create");
@@ -156,6 +195,20 @@ export default function AdminSystemRolesPage() {
     }
   }
 
+  if (authState !== "authenticated") {
+    return (
+      <div className="py-6">
+        <SystemAuthPanel
+          status={authState}
+          errorMessage={authError}
+          currentUser={currentUser}
+          passcodeRequired={passcodeRequired}
+          onAuthChanged={handleAuthChanged}
+        />
+      </div>
+    );
+  }
+
   const filteredRoles = roles.filter((r) => {
     if (!search.trim()) return true;
     const kw = search.trim().toLowerCase();
@@ -171,6 +224,13 @@ export default function AdminSystemRolesPage() {
 
   return (
     <div className="space-y-4">
+      <SystemAuthPanel
+        status="authenticated"
+        currentUser={currentUser}
+        passcodeRequired={passcodeRequired}
+        onAuthChanged={handleAuthChanged}
+      />
+
       {/* KPI */}
       <div className="grid grid-cols-2 md:grid-cols-3 gap-3">
         <div className="saas-card p-4">
@@ -224,7 +284,7 @@ export default function AdminSystemRolesPage() {
                 角色与权限管理（RBAC）
               </h2>
               <p className="text-xs" style={{ color: "var(--el-text-color-secondary)" }}>
-                新增岗位角色并按模块细粒度勾选权限点，实时持久化写入 Prisma Role 表
+                新增岗位角色并按模块细粒度勾选权限点，实时持久化写入 Prisma Role 表并即时生效于服务端接口门禁
               </p>
             </div>
           </div>

@@ -1,11 +1,30 @@
 import { NextRequest, NextResponse } from "next/server";
 import { prisma } from "@/lib/prisma";
+import { requireAuthAndPermission } from "../_lib/auth";
+
+export const dynamic = "force-dynamic";
 
 const VALID_STATUSES = new Set(["ACTIVE", "DISABLED"]);
 const EMAIL_REGEX = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 const USERNAME_REGEX = /^[a-zA-Z0-9_.-]{3,32}$/;
 
+const USER_PUBLIC_SELECT = {
+  id: true,
+  username: true,
+  nickname: true,
+  email: true,
+  role: true,
+  region: true,
+  status: true,
+  createdAt: true,
+} as const;
+
 export async function GET(req: NextRequest) {
+  const authCheck = await requireAuthAndPermission(req, ["system:user"]);
+  if (!authCheck.ok) {
+    return authCheck.response;
+  }
+
   try {
     const { searchParams } = new URL(req.url);
     const search = (searchParams.get("search") || "").trim().toLowerCase();
@@ -13,8 +32,14 @@ export async function GET(req: NextRequest) {
     const status = (searchParams.get("status") || "").trim().toUpperCase();
 
     const [allUsers, roles] = await Promise.all([
-      prisma.user.findMany({ orderBy: { createdAt: "desc" } }),
-      prisma.role.findMany({ orderBy: { createdAt: "asc" } }),
+      prisma.user.findMany({
+        select: USER_PUBLIC_SELECT,
+        orderBy: { createdAt: "desc" },
+      }),
+      prisma.role.findMany({
+        select: { roleKey: true, roleName: true, status: true },
+        orderBy: { createdAt: "asc" },
+      }),
     ]);
 
     const filtered = allUsers.filter((u) => {
@@ -36,7 +61,7 @@ export async function GET(req: NextRequest) {
 
     return NextResponse.json({
       items: filtered,
-      roles: roles.map((r) => ({ roleKey: r.roleKey, roleName: r.roleName, status: r.status })),
+      roles,
       summary,
     });
   } catch {
@@ -45,6 +70,11 @@ export async function GET(req: NextRequest) {
 }
 
 export async function POST(req: NextRequest) {
+  const authCheck = await requireAuthAndPermission(req, ["system:user"]);
+  if (!authCheck.ok) {
+    return authCheck.response;
+  }
+
   try {
     const body = await req.json();
     const username = typeof body?.username === "string" ? body.username.trim() : "";
@@ -65,24 +95,24 @@ export async function POST(req: NextRequest) {
       return NextResponse.json({ error: "请输入有效的邮箱地址" }, { status: 400 });
     }
 
-    const existingRoles = await prisma.role.findMany({ select: { roleKey: true } });
-    const allowedRoleKeys = new Set([...existingRoles.map((r) => r.roleKey), "BUYER"]);
-    if (!allowedRoleKeys.has(role)) {
-      return NextResponse.json({ error: `无效的角色标识：${role}` }, { status: 400 });
-    }
+    const txResult = await prisma.$transaction(async (tx) => {
+      const existingRoles = await tx.role.findMany({ select: { roleKey: true } });
+      const allowedRoleKeys = new Set([...existingRoles.map((r) => r.roleKey), "BUYER"]);
+      if (!allowedRoleKeys.has(role)) {
+        return { error: `无效的角色标识：${role}`, status: 400 as const };
+      }
 
-    const duplicate = await prisma.user.findFirst({
-      where: { OR: [{ username }, { email }] },
-      select: { username: true, email: true },
-    });
-    if (duplicate) {
-      return NextResponse.json(
-        { error: duplicate.username === username ? "该用户名已存在" : "该邮箱已被占用" },
-        { status: 400 }
-      );
-    }
+      const duplicate = await tx.user.findFirst({
+        where: { OR: [{ username }, { email }] },
+        select: { username: true, email: true },
+      });
+      if (duplicate) {
+        return {
+          error: duplicate.username === username ? "该用户名已存在" : "该邮箱已被占用",
+          status: 400 as const,
+        };
+      }
 
-    const created = await prisma.$transaction(async (tx) => {
       const user = await tx.user.create({
         data: {
           username,
@@ -92,25 +122,37 @@ export async function POST(req: NextRequest) {
           region,
           status: "ACTIVE",
         },
+        select: USER_PUBLIC_SELECT,
       });
+
       await tx.activityLog.create({
         data: {
           type: "SYSTEM",
           title: "新增系统用户",
-          detail: `创建账号 ${user.username}（${user.nickname}），分配角色 ${user.role}`,
+          detail: `操作人 ${authCheck.auth.user.username} 创建账号 ${user.username}（${user.nickname}），分配角色 ${user.role}`,
           timeLabel: "刚刚",
         },
       });
-      return user;
+
+      return { user, status: 201 as const };
     });
 
-    return NextResponse.json({ item: created }, { status: 201 });
+    if ("error" in txResult) {
+      return NextResponse.json({ error: txResult.error }, { status: txResult.status });
+    }
+
+    return NextResponse.json({ item: txResult.user }, { status: 201 });
   } catch {
     return NextResponse.json({ error: "新增用户失败，请检查表单内容" }, { status: 500 });
   }
 }
 
 export async function PATCH(req: NextRequest) {
+  const authCheck = await requireAuthAndPermission(req, ["system:user"]);
+  if (!authCheck.ok) {
+    return authCheck.response;
+  }
+
   try {
     const body = await req.json();
     const id = typeof body?.id === "string" ? body.id.trim() : "";
@@ -120,25 +162,29 @@ export async function PATCH(req: NextRequest) {
       return NextResponse.json({ error: "缺少用户 ID" }, { status: 400 });
     }
 
-    const existing = await prisma.user.findUnique({ where: { id } });
-    if (!existing) {
-      return NextResponse.json({ error: "目标用户不存在" }, { status: 404 });
-    }
-
-    // 重置密码提示（记录安全审计日志，不返回或明文存储密码）
+    // 密码重置请求：仅记录审计日志，如实说明未发送邮件、尚未实现邮件与密码存储服务
     if (action === "reset_password") {
+      const existing = await prisma.user.findUnique({
+        where: { id },
+        select: USER_PUBLIC_SELECT,
+      });
+      if (!existing) {
+        return NextResponse.json({ error: "目标用户不存在" }, { status: 404 });
+      }
+
       await prisma.activityLog.create({
         data: {
           type: "SYSTEM",
-          title: "触发密码重置流程",
-          detail: `管理员为账号 ${existing.username}（${existing.nickname}）生成了安全重置引导`,
+          title: "记录密码重置请求（未发送邮件）",
+          detail: `操作人 ${authCheck.auth.user.username} 为账号 ${existing.username}（${existing.nickname}）提交了密码重置请求（仅记录请求，当前尚未实现邮件发送服务）`,
           timeLabel: "刚刚",
         },
       });
 
       return NextResponse.json({
         item: existing,
-        resetNotice: `已为账号 ${existing.username} 记录密码重置审计日志，并向绑定邮箱 ${existing.email} 发送一次性重置引导（演示环境不存储明文密码）。`,
+        emailSent: false,
+        resetNotice: `仅记录账号 ${existing.username} 的密码重置请求至系统审计日志，未发送任何邮件（当前系统尚未实现邮件发送与密码存储功能）。`,
       });
     }
 
@@ -163,23 +209,11 @@ export async function PATCH(req: NextRequest) {
       if (!EMAIL_REGEX.test(trimmed)) {
         return NextResponse.json({ error: "请输入有效的邮箱地址" }, { status: 400 });
       }
-      if (trimmed !== existing.email) {
-        const conflict = await prisma.user.findUnique({ where: { email: trimmed } });
-        if (conflict) {
-          return NextResponse.json({ error: "该邮箱已被其他账号使用" }, { status: 400 });
-        }
-      }
       updateData.email = trimmed;
     }
 
     if (typeof body?.role === "string") {
-      const nextRole = body.role.trim().toUpperCase();
-      const existingRoles = await prisma.role.findMany({ select: { roleKey: true } });
-      const allowedRoleKeys = new Set([...existingRoles.map((r) => r.roleKey), "BUYER"]);
-      if (!allowedRoleKeys.has(nextRole)) {
-        return NextResponse.json({ error: `无效的角色标识：${nextRole}` }, { status: 400 });
-      }
-      updateData.role = nextRole;
+      updateData.role = body.role.trim().toUpperCase();
     }
 
     if (typeof body?.region === "string" && body.region.trim()) {
@@ -194,45 +228,80 @@ export async function PATCH(req: NextRequest) {
       updateData.status = nextStatus;
     }
 
-    // 保护机制：禁止停用或降级最后一个处于 ACTIVE 状态的超级管理员
-    const willLeaveAdminRole =
-      existing.role === "ADMIN" &&
-      ((updateData.status && updateData.status !== "ACTIVE") ||
-        (updateData.role && updateData.role !== "ADMIN"));
-
-    if (willLeaveAdminRole) {
-      const activeAdmins = await prisma.user.count({
-        where: { role: "ADMIN", status: "ACTIVE" },
-      });
-      if (activeAdmins <= 1) {
-        return NextResponse.json(
-          { error: "系统至少需保留一名处于启用状态的超级管理员（ADMIN）" },
-          { status: 400 }
-        );
-      }
-    }
-
     if (Object.keys(updateData).length === 0) {
       return NextResponse.json({ error: "未提供需要更新的字段" }, { status: 400 });
     }
 
-    const updated = await prisma.$transaction(async (tx) => {
-      const user = await tx.user.update({
+    // 所有校验（含最后一个活跃 ADMIN 防护）放入同一事务内执行
+    const txResult = await prisma.$transaction(async (tx) => {
+      const existing = await tx.user.findUnique({
+        where: { id },
+        select: USER_PUBLIC_SELECT,
+      });
+      if (!existing) {
+        return { error: "目标用户不存在", status: 404 as const };
+      }
+
+      if (updateData.email && updateData.email !== existing.email) {
+        const conflict = await tx.user.findUnique({
+          where: { email: updateData.email },
+          select: { id: true },
+        });
+        if (conflict) {
+          return { error: "该邮箱已被其他账号使用", status: 400 as const };
+        }
+      }
+
+      if (updateData.role) {
+        const existingRoles = await tx.role.findMany({ select: { roleKey: true } });
+        const allowedRoleKeys = new Set([...existingRoles.map((r) => r.roleKey), "BUYER"]);
+        if (!allowedRoleKeys.has(updateData.role)) {
+          return { error: `无效的角色标识：${updateData.role}`, status: 400 as const };
+        }
+      }
+
+      // 仅当目标账号当前为 ACTIVE 且角色为 ADMIN 时，校验移除管理员权限后是否仍有其他活跃 ADMIN
+      const willReduceActiveAdminCount =
+        existing.role === "ADMIN" &&
+        existing.status === "ACTIVE" &&
+        ((updateData.status !== undefined && updateData.status !== "ACTIVE") ||
+          (updateData.role !== undefined && updateData.role !== "ADMIN"));
+
+      if (willReduceActiveAdminCount) {
+        const activeAdmins = await tx.user.count({
+          where: { role: "ADMIN", status: "ACTIVE" },
+        });
+        if (activeAdmins <= 1) {
+          return {
+            error: "系统至少需保留一名处于启用状态的超级管理员（ADMIN）",
+            status: 400 as const,
+          };
+        }
+      }
+
+      const updated = await tx.user.update({
         where: { id },
         data: updateData,
+        select: USER_PUBLIC_SELECT,
       });
+
       await tx.activityLog.create({
         data: {
           type: "SYSTEM",
           title: "更新系统用户信息",
-          detail: `更新账号 ${user.username}（角色：${user.role}，状态：${user.status}）`,
+          detail: `操作人 ${authCheck.auth.user.username} 更新账号 ${updated.username}（角色：${updated.role}，状态：${updated.status}）`,
           timeLabel: "刚刚",
         },
       });
-      return user;
+
+      return { user: updated, status: 200 as const };
     });
 
-    return NextResponse.json({ item: updated });
+    if ("error" in txResult) {
+      return NextResponse.json({ error: txResult.error }, { status: txResult.status });
+    }
+
+    return NextResponse.json({ item: txResult.user });
   } catch {
     return NextResponse.json({ error: "更新用户信息失败" }, { status: 500 });
   }

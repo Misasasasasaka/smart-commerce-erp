@@ -40,6 +40,8 @@ interface PurchaseOrderDraftItem {
 
 interface AiPendingAction {
   actionId: string;
+  draftToken: string;
+  expiresAt?: string;
   type: "CREATE_PURCHASE_ORDERS";
   title: string;
   summary: string;
@@ -308,7 +310,6 @@ export function AiAssistantDrawer({ open, onClose, pageContext }: AiAssistantDra
 
   const quickPrompts = useMemo(() => getContextQuickPrompts(pageContext), [pageContext]);
 
-  // 客户端恢复本地持久化会话与已确认操作状态
   useEffect(() => {
     try {
       const savedMessages = window.localStorage.getItem(STORAGE_KEY);
@@ -332,27 +333,31 @@ export function AiAssistantDrawer({ open, onClose, pageContext }: AiAssistantDra
     }
   }, []);
 
-  // 持久化对话历史
   useEffect(() => {
     if (!hydrated) return;
     try {
       window.localStorage.setItem(STORAGE_KEY, JSON.stringify(messages.slice(-40)));
     } catch {
-      // 忽略存储空间不足
+      // 忽略
     }
   }, [messages, hydrated]);
 
-  // 持久化确认操作状态（防止刷新后误重复点击）
+  // 仅持久化已最终确认完成的 action 状态，避免将临时错误或处理中状态永久锁定
   useEffect(() => {
     if (!hydrated) return;
     try {
-      window.localStorage.setItem(ACTION_STATE_KEY, JSON.stringify(actionStates));
+      const confirmedOnly: Record<string, ActionExecutionRecord> = {};
+      for (const [k, v] of Object.entries(actionStates)) {
+        if (v.status === "confirmed") {
+          confirmedOnly[k] = v;
+        }
+      }
+      window.localStorage.setItem(ACTION_STATE_KEY, JSON.stringify(confirmedOnly));
     } catch {
       // 忽略
     }
   }, [actionStates, hydrated]);
 
-  // 自动滚动到底部
   useEffect(() => {
     if (open) {
       scrollEndRef.current?.scrollIntoView({ behavior: "smooth" });
@@ -440,8 +445,13 @@ export function AiAssistantDrawer({ open, onClose, pageContext }: AiAssistantDra
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
           actionId: action.actionId,
+          draftToken: action.draftToken,
           type: action.type,
-          items: action.items,
+          items: action.items.map((item) => ({
+            skuCode: item.skuCode,
+            quantity: item.quantity,
+            expectedDate: item.expectedDate,
+          })),
         }),
       });
       const data = await res.json();
@@ -459,12 +469,29 @@ export function AiAssistantDrawer({ open, onClose, pageContext }: AiAssistantDra
             totalAmount: data.totalAmount,
           },
         }));
-      } else if (res.status === 409 && data.duplicate) {
+      } else if (res.status === 409 && data.alreadyCompleted === true) {
         setActionStates((prev) => ({
           ...prev,
           [action.actionId]: {
             status: "confirmed",
             message: data.error || "该采购草稿已确认创建，无需重复提交",
+          },
+        }));
+      } else if (res.status === 409 && data.inProgress === true) {
+        // 另一标签页或并发请求正在处理中，不得误判为已成功确认
+        setActionStates((prev) => ({
+          ...prev,
+          [action.actionId]: {
+            status: "error",
+            message: data.error || "该采购草稿正在处理中，请稍候刷新确认结果",
+          },
+        }));
+      } else if (res.status === 401 || res.status === 403) {
+        setActionStates((prev) => ({
+          ...prev,
+          [action.actionId]: {
+            status: "error",
+            message: `${data.error || "需要服务端登录并具备采购/AI操作权限"}（请前往「系统与 AI 配置」或「用户管理」完成登录）`,
           },
         }));
       } else {
@@ -708,8 +735,8 @@ export function AiAssistantDrawer({ open, onClose, pageContext }: AiAssistantDra
                       ) : (
                         <div className="space-y-2">
                           {actionRecord?.status === "error" && (
-                            <div className="flex items-center gap-1.5 text-xs text-rose-500">
-                              <AlertCircle className="w-3.5 h-3.5 shrink-0" />
+                            <div className="flex items-start gap-1.5 text-xs text-rose-500">
+                              <AlertCircle className="w-3.5 h-3.5 shrink-0 mt-0.5" />
                               <span>{actionRecord.message}</span>
                             </div>
                           )}

@@ -12,6 +12,7 @@ import {
   UserCog,
   X,
 } from "lucide-react";
+import { SessionUser, SystemAuthPanel } from "../_components/SystemAuthPanel";
 
 interface UserRow {
   id: string;
@@ -44,6 +45,11 @@ export default function AdminSystemUsersPage() {
   const [roles, setRoles] = useState<RoleOption[]>([]);
   const [summary, setSummary] = useState<UserSummary>({ total: 0, active: 0, disabled: 0, staff: 0 });
   const [loading, setLoading] = useState(true);
+  const [authState, setAuthState] = useState<"authenticated" | "unauthenticated" | "forbidden">("authenticated");
+  const [authError, setAuthError] = useState("");
+  const [currentUser, setCurrentUser] = useState<SessionUser | null>(null);
+  const [passcodeRequired, setPasscodeRequired] = useState(false);
+
   const [search, setSearch] = useState("");
   const [roleFilter, setRoleFilter] = useState("ALL");
   const [statusFilter, setStatusFilter] = useState("ALL");
@@ -64,6 +70,21 @@ export default function AdminSystemUsersPage() {
   const [resetLoading, setResetLoading] = useState(false);
   const [feedback, setFeedback] = useState<{ type: "success" | "error"; text: string } | null>(null);
 
+  const loadSession = useCallback(async () => {
+    try {
+      const res = await fetch("/api/system/auth");
+      const data = await res.json();
+      setPasscodeRequired(Boolean(data?.passcodeRequired));
+      if (res.ok && data?.authenticated) {
+        setCurrentUser(data.user || null);
+      } else {
+        setCurrentUser(null);
+      }
+    } catch {
+      setCurrentUser(null);
+    }
+  }, []);
+
   const load = useCallback(async () => {
     setLoading(true);
     try {
@@ -73,7 +94,19 @@ export default function AdminSystemUsersPage() {
       if (statusFilter !== "ALL") params.set("status", statusFilter);
       const res = await fetch(`/api/system/users?${params.toString()}`);
       const data = await res.json();
+      if (res.status === 401) {
+        setAuthState("unauthenticated");
+        setAuthError(data.error || "请先完成服务端身份认证");
+        return;
+      }
+      if (res.status === 403) {
+        setAuthState("forbidden");
+        setAuthError(data.error || "当前角色无权访问用户管理");
+        return;
+      }
       if (res.ok) {
+        setAuthState("authenticated");
+        setAuthError("");
         setUsers(data.items || []);
         setRoles(data.roles || []);
         if (data.summary) setSummary(data.summary);
@@ -88,8 +121,14 @@ export default function AdminSystemUsersPage() {
   }, [search, roleFilter, statusFilter]);
 
   useEffect(() => {
+    loadSession();
     load();
-  }, [load]);
+  }, [loadSession, load]);
+
+  function handleAuthChanged() {
+    loadSession();
+    load();
+  }
 
   function openCreateModal() {
     setModalMode("create");
@@ -189,16 +228,33 @@ export default function AdminSystemUsersPage() {
       });
       const data = await res.json();
       if (res.ok) {
-        setFeedback({ type: "success", text: data.resetNotice || "密码重置引导已发送" });
+        setFeedback({
+          type: "success",
+          text: data.resetNotice || "仅记录密码重置请求，未发送邮件（尚未实现邮件服务）",
+        });
         setResetTarget(null);
       } else {
-        setFeedback({ type: "error", text: data.error || "触发密码重置失败" });
+        setFeedback({ type: "error", text: data.error || "记录密码重置请求失败" });
       }
     } catch {
-      setFeedback({ type: "error", text: "网络异常，无法触发密码重置" });
+      setFeedback({ type: "error", text: "网络异常，无法记录密码重置请求" });
     } finally {
       setResetLoading(false);
     }
+  }
+
+  if (authState !== "authenticated") {
+    return (
+      <div className="py-6">
+        <SystemAuthPanel
+          status={authState}
+          errorMessage={authError}
+          currentUser={currentUser}
+          passcodeRequired={passcodeRequired}
+          onAuthChanged={handleAuthChanged}
+        />
+      </div>
+    );
   }
 
   const roleNameMap = roles.reduce<Record<string, string>>((acc, r) => {
@@ -209,6 +265,13 @@ export default function AdminSystemUsersPage() {
 
   return (
     <div className="space-y-4">
+      <SystemAuthPanel
+        status="authenticated"
+        currentUser={currentUser}
+        passcodeRequired={passcodeRequired}
+        onAuthChanged={handleAuthChanged}
+      />
+
       {/* KPI Summary */}
       <div className="grid grid-cols-2 lg:grid-cols-4 gap-3">
         {[
@@ -256,7 +319,7 @@ export default function AdminSystemUsersPage() {
                 系统用户管理
               </h2>
               <p className="text-xs" style={{ color: "var(--el-text-color-secondary)" }}>
-                管理后台运营、仓管、客服与前台会员账号状态、角色与安全重置
+                管理后台运营、仓管、客服与前台会员账号状态、角色与安全审计
               </p>
             </div>
           </div>
@@ -616,17 +679,17 @@ export default function AdminSystemUsersPage() {
         </div>
       )}
 
-      {/* Reset Password Guidance Modal */}
+      {/* Reset Password Request Modal */}
       {resetTarget && (
         <div className="fixed inset-0 z-50 bg-slate-950/50 flex items-center justify-center p-4">
           <div className="saas-card max-w-md w-full p-6 space-y-4 shadow-xl">
             <div className="flex items-center gap-2 text-base font-bold" style={{ color: "var(--el-text-color-primary)" }}>
               <KeyRound className="w-5 h-5 text-amber-500" />
-              重置密码安全确认
+              记录密码重置请求
             </div>
             <p className="text-xs leading-relaxed" style={{ color: "var(--el-text-color-regular)" }}>
-              即将为账号 <strong className="font-mono">{resetTarget.username}</strong>（{resetTarget.nickname}）
-              发送一次性密码重置引导至绑定邮箱 <strong className="font-mono">{resetTarget.email}</strong>，并在系统审计日志中记录本次操作。系统不会生成或展示明文密码。
+              本操作仅在系统审计日志中为账号 <strong className="font-mono">{resetTarget.username}</strong>（{resetTarget.nickname}）记录一次密码重置请求。
+              <strong>当前系统尚未实现邮件发送服务与密码字段存储，不会实际发送邮件，也不会生成明文密码。</strong>
             </p>
             <div className="flex justify-end gap-2">
               <button
@@ -646,7 +709,7 @@ export default function AdminSystemUsersPage() {
                 onClick={handleConfirmResetPassword}
                 className="px-4 py-2 rounded-lg bg-amber-500 hover:bg-amber-600 disabled:opacity-50 text-white text-xs font-medium"
               >
-                {resetLoading ? "处理中..." : "确认发送重置引导"}
+                {resetLoading ? "记录中..." : "仅记录重置请求"}
               </button>
             </div>
           </div>

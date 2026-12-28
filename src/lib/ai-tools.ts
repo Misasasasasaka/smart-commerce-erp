@@ -1,5 +1,7 @@
+import { randomBytes } from "crypto";
 import { prisma } from "./prisma";
 import { formatCurrency } from "./format";
+import { signPayloadToken } from "@/app/api/system/_lib/auth";
 
 export interface LowStockProductItem {
   id: string;
@@ -89,8 +91,23 @@ export interface PurchaseOrderDraftItem {
   expectedDate: string;
 }
 
+export interface SignedPurchaseDraftPayload {
+  actionId: string;
+  type: "CREATE_PURCHASE_ORDERS";
+  exp: number;
+  items: Array<{
+    skuCode: string;
+    supplierId: string;
+    maxQuantity: number;
+    quantity: number;
+    expectedDate: string;
+  }>;
+}
+
 export interface AiPendingAction {
   actionId: string;
+  draftToken: string;
+  expiresAt: string;
   type: "CREATE_PURCHASE_ORDERS";
   title: string;
   summary: string;
@@ -104,6 +121,8 @@ export interface AiReplyPayload {
   cards?: AiMetricCard[];
   pendingAction?: AiPendingAction;
 }
+
+const DRAFT_TTL_MS = 30 * 60 * 1000; // 30 minutes
 
 export function getQuickPromptsByPageContext(pageContext: string): string[] {
   const ctx = (pageContext || "").toLowerCase();
@@ -351,13 +370,35 @@ export function buildRestockDraftAction(snapshot: BusinessSnapshot): AiPendingAc
 
   const totalQuantity = items.reduce((sum, i) => sum + i.quantity, 0);
   const totalAmount = items.reduce((sum, i) => sum + i.estimatedAmount, 0);
-  const randomSuffix = Math.random().toString(36).slice(2, 8);
+  const randomSuffix = randomBytes(4).toString("hex");
+  const actionId = `po-draft-${Date.now()}-${randomSuffix}`;
+  const exp = Date.now() + DRAFT_TTL_MS;
+
+  const signedPayload: SignedPurchaseDraftPayload = {
+    actionId,
+    type: "CREATE_PURCHASE_ORDERS",
+    exp,
+    items: items.map((i) => ({
+      skuCode: i.skuCode,
+      supplierId: i.supplierId,
+      maxQuantity: Math.min(Math.max(i.quantity * 2, 1000), 100000),
+      quantity: i.quantity,
+      expectedDate: i.expectedDate,
+    })),
+  };
+
+  const draftToken = signPayloadToken(
+    signedPayload as unknown as Record<string, unknown>,
+    "ai-po-draft"
+  );
 
   return {
-    actionId: `po-draft-${Date.now()}-${randomSuffix}`,
+    actionId,
+    draftToken,
+    expiresAt: new Date(exp).toISOString(),
     type: "CREATE_PURCHASE_ORDERS",
     title: `低库存补货采购草稿（${items.length} 款 SKU）`,
-    summary: `基于实时安全库存水位生成，预计补货总量 ${totalQuantity} 件，预估采购总额 ${formatCurrency(totalAmount)}。确认后将正式写入采购订单表（状态：待审批）。`,
+    summary: `基于实时安全库存水位生成，预计补货总量 ${totalQuantity} 件，预估采购总额 ${formatCurrency(totalAmount)}（草稿 30 分钟内有效，确认时由服务端按数据库实时成本重算并写入待审批采购单）。`,
     totalQuantity,
     totalAmount,
     items,
@@ -389,7 +430,7 @@ export function buildLocalAiReply(
     );
 
     return {
-      answer: `已根据实时数据库低库存商品为你拟定 **${draft.items.length} 笔采购补货草稿**（尚未写入数据库）：\n\n${lines.join("\n")}\n\n请核对下方结构化采购草稿卡片，确认无误后点击 **「确认创建采购单」** 即可正式写入 \`PurchaseOrder\` 并进入审批流。`,
+      answer: `已根据实时数据库低库存商品为你拟定 **${draft.items.length} 笔采购补货草稿**（尚未写入数据库）：\n\n${lines.join("\n")}\n\n请核对下方结构化采购草稿卡片，确认无误后点击 **「确认创建采购单」** 即可由服务端验签并按数据库成本重算后正式写入 \`PurchaseOrder\`。`,
       cards: [
         {
           label: "待补货 SKU",
@@ -542,7 +583,15 @@ export function buildLocalAiReply(
     };
   }
 
-  // 8. C 端商品导购 / 推荐
+  // 8. 营销文案（优先于通用热销导购分支，确保“为热销商品生成一组高转化卖点文案”命中文案生成）
+  if (q.includes("文案") || q.includes("卖点") || q.includes("标题")) {
+    const top = snapshot.topProducts[0];
+    return {
+      answer: `基于当前热销商品 **${top?.name ?? "复古擦色小皮鞋"}** 为你生成一组高转化电商文案：\n\n- **主标题**：【手工擦色】头层软牛皮复古小皮鞋｜厚底显高防滑通勤百搭款\n- **核心卖点**：① 精选头层软牛皮，久穿不磨脚；② 轻量缓震橡胶底，全天暴走无压力；③ 经典英伦擦色质感，牛仔裤/半裙轻松驾驭\n- **促销引导语**：年终双旦限时立减 ¥80，下单享 7 天无理由退换与运费险！`,
+    };
+  }
+
+  // 9. C 端商品导购 / 推荐
   if (q.includes("推荐") || q.includes("导购") || q.includes("买什么") || q.includes("好物") || q.includes("热销")) {
     const recs = snapshot.topProducts
       .filter((p) => p.stock > 0)
@@ -560,14 +609,6 @@ export function buildLocalAiReply(
         hint: `销量 ${p.totalSales} · 库存 ${p.stock}`,
         tone: "primary",
       })),
-    };
-  }
-
-  // 9. 营销文案
-  if (q.includes("文案") || q.includes("卖点") || q.includes("标题")) {
-    const top = snapshot.topProducts[0];
-    return {
-      answer: `基于当前热销商品 **${top?.name ?? "复古擦色小皮鞋"}** 为你生成一组高转化电商文案：\n\n- **主标题**：【手工擦色】头层软牛皮复古小皮鞋｜厚底显高防滑通勤百搭款\n- **核心卖点**：① 精选头层软牛皮，久穿不磨脚；② 轻量缓震橡胶底，全天暴走无压力；③ 经典英伦擦色质感，牛仔裤/半裙轻松驾驭\n- **促销引导语**：年终双旦限时立减 ¥80，下单享 7 天无理由退换与运费险！`,
     };
   }
 
