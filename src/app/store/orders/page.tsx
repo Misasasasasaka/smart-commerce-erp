@@ -353,22 +353,26 @@ export default function StoreOrdersPage() {
     };
   }, [sessionLoading, load]);
 
+  const hasStoreModalOpen = Boolean(refundOrder || reviewTarget);
   useEffect(() => {
-    if (!refundOrder && !reviewTarget) return;
+    if (!hasStoreModalOpen) return;
     const prevOverflow = document.body.style.overflow;
     document.body.style.overflow = "hidden";
-    const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === "Escape") {
-        setRefundOrder(null);
-        setReviewTarget(null);
-      }
-    };
-    window.addEventListener("keydown", onKeyDown);
     return () => {
       document.body.style.overflow = prevOverflow;
-      window.removeEventListener("keydown", onKeyDown);
     };
-  }, [refundOrder, reviewTarget]);
+  }, [hasStoreModalOpen]);
+
+  useEffect(() => {
+    if (!hasStoreModalOpen) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key !== "Escape") return;
+      if (refundOrder && !refundSubmitting) setRefundOrder(null);
+      if (reviewTarget && !reviewSubmitting) setReviewTarget(null);
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [hasStoreModalOpen, refundOrder, reviewTarget, refundSubmitting, reviewSubmitting]);
 
   function copyTracking(no: string) {
     if (typeof navigator !== "undefined" && navigator.clipboard) {
@@ -834,7 +838,7 @@ export default function StoreOrdersPage() {
       {refundOrder && (
         <div
           className="fixed inset-0 z-50 bg-slate-950/50 backdrop-blur-[2px] flex items-center justify-center p-4"
-          onClick={() => setRefundOrder(null)}
+          onClick={() => !refundSubmitting && setRefundOrder(null)}
         >
           <form
             role="dialog"
@@ -978,7 +982,7 @@ export default function StoreOrdersPage() {
       {reviewTarget && (
         <div
           className="fixed inset-0 z-50 bg-slate-950/50 backdrop-blur-[2px] flex items-center justify-center p-4"
-          onClick={() => setReviewTarget(null)}
+          onClick={() => !reviewSubmitting && setReviewTarget(null)}
         >
           <form
             role="dialog"

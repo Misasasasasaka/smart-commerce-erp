@@ -178,6 +178,26 @@ export default function AdminOrdersPage() {
     setDetail(null);
   }, []);
 
+  useEffect(() => {
+    if (!detailOpen) return;
+    const prevOverflow = document.body.style.overflow;
+    document.body.style.overflow = "hidden";
+    return () => {
+      document.body.style.overflow = prevOverflow;
+    };
+  }, [detailOpen]);
+
+  useEffect(() => {
+    if (!detailOpen) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape" && !submitting) {
+        closeDetail();
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [detailOpen, submitting, closeDetail]);
+
   const showToast = useCallback((type: "success" | "error", text: string) => {
     setFeedback({ type, text });
     setTimeout(() => {
@@ -744,9 +764,12 @@ export default function AdminOrdersPage() {
       {detailOpen && (
         <div
           className="fixed inset-0 z-50 flex justify-end bg-slate-900/45 backdrop-blur-[1px]"
-          onClick={closeDetail}
+          onClick={() => !submitting && closeDetail()}
         >
           <div
+            role="dialog"
+            aria-modal="true"
+            aria-label="订单详情"
             className="w-full max-w-2xl h-full bg-[var(--el-bg-color)] text-[var(--el-text-color-primary)] border-l border-[var(--el-border-color-light)] shadow-2xl flex flex-col"
             onClick={(e) => e.stopPropagation()}
           >

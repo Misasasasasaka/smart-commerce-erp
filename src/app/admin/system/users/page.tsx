@@ -125,8 +125,18 @@ export default function AdminSystemUsersPage() {
     load();
   }, [loadSession, load]);
 
+  const hasUserModalOpen = Boolean(modalMode || resetTarget);
   useEffect(() => {
-    if (!modalMode && !resetTarget) return;
+    if (!hasUserModalOpen) return;
+    const prevOverflow = document.body.style.overflow;
+    document.body.style.overflow = "hidden";
+    return () => {
+      document.body.style.overflow = prevOverflow;
+    };
+  }, [hasUserModalOpen]);
+
+  useEffect(() => {
+    if (!hasUserModalOpen) return;
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === "Escape" && !submitting && !resetLoading) {
         setModalMode(null);
@@ -135,7 +145,7 @@ export default function AdminSystemUsersPage() {
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [modalMode, resetTarget, submitting, resetLoading]);
+  }, [hasUserModalOpen, submitting, resetLoading]);
 
   function handleAuthChanged() {
     loadSession();
@@ -542,8 +552,18 @@ export default function AdminSystemUsersPage() {
 
       {/* Add / Edit User Modal */}
       {modalMode && (
-        <div className="fixed inset-0 z-50 bg-slate-950/50 flex items-center justify-center p-4">
-          <form onSubmit={handleSubmitForm} className="saas-card max-w-md w-full p-6 space-y-4 shadow-xl">
+        <div
+          className="fixed inset-0 z-50 bg-slate-950/50 flex items-center justify-center p-4"
+          onClick={() => !submitting && setModalMode(null)}
+        >
+          <form
+            role="dialog"
+            aria-modal="true"
+            aria-label={modalMode === "create" ? "新增后台账号" : "编辑后台账号"}
+            onSubmit={handleSubmitForm}
+            onClick={(e) => e.stopPropagation()}
+            className="saas-card max-w-md w-full max-h-[90dvh] overflow-y-auto p-5 sm:p-6 space-y-4 shadow-xl"
+          >
             <div className="flex items-center justify-between">
               <h3 className="text-base font-bold" style={{ color: "var(--el-text-color-primary)" }}>
                 {modalMode === "create" ? "新增后台账号" : `编辑账号：${editingUser?.username}`}
@@ -693,8 +713,17 @@ export default function AdminSystemUsersPage() {
 
       {/* Reset Password Request Modal */}
       {resetTarget && (
-        <div className="fixed inset-0 z-50 bg-slate-950/50 flex items-center justify-center p-4">
-          <div className="saas-card max-w-md w-full p-6 space-y-4 shadow-xl">
+        <div
+          className="fixed inset-0 z-50 bg-slate-950/50 flex items-center justify-center p-4"
+          onClick={() => !resetLoading && setResetTarget(null)}
+        >
+          <div
+            role="dialog"
+            aria-modal="true"
+            aria-label="记录密码重置请求"
+            onClick={(e) => e.stopPropagation()}
+            className="saas-card max-w-md w-full max-h-[90dvh] overflow-y-auto p-5 sm:p-6 space-y-4 shadow-xl"
+          >
             <div className="flex items-center gap-2 text-base font-bold" style={{ color: "var(--el-text-color-primary)" }}>
               <KeyRound className="w-5 h-5 text-amber-500" />
               记录密码重置请求

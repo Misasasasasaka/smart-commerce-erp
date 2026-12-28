@@ -101,8 +101,18 @@ export default function AdminSystemRolesPage() {
     load();
   }, [loadSession, load]);
 
+  const hasRoleModalOpen = Boolean(modalMode);
   useEffect(() => {
-    if (!modalMode) return;
+    if (!hasRoleModalOpen) return;
+    const prevOverflow = document.body.style.overflow;
+    document.body.style.overflow = "hidden";
+    return () => {
+      document.body.style.overflow = prevOverflow;
+    };
+  }, [hasRoleModalOpen]);
+
+  useEffect(() => {
+    if (!hasRoleModalOpen) return;
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === "Escape" && !submitting) {
         setModalMode(null);
@@ -110,7 +120,7 @@ export default function AdminSystemRolesPage() {
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [modalMode, submitting]);
+  }, [hasRoleModalOpen, submitting]);
 
   function handleAuthChanged() {
     loadSession();
@@ -420,10 +430,17 @@ export default function AdminSystemRolesPage() {
 
       {/* Add / Edit Role & Permissions Modal */}
       {modalMode && (
-        <div className="fixed inset-0 z-50 bg-slate-950/50 flex items-center justify-center p-4">
+        <div
+          className="fixed inset-0 z-50 bg-slate-950/50 flex items-center justify-center p-4"
+          onClick={() => !submitting && setModalMode(null)}
+        >
           <form
+            role="dialog"
+            aria-modal="true"
+            aria-label={modalMode === "create" ? "新增 RBAC 角色" : "编辑角色权限"}
             onSubmit={handleSubmit}
-            className="saas-card max-w-2xl w-full max-h-[90vh] flex flex-col shadow-xl overflow-hidden"
+            onClick={(e) => e.stopPropagation()}
+            className="saas-card max-w-2xl w-full max-h-[90dvh] flex flex-col shadow-xl overflow-hidden"
           >
             <div
               className="px-6 py-4 border-b flex items-center justify-between"

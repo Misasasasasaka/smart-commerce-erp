@@ -289,6 +289,33 @@ export default function AdminProductsPage() {
     setDrawerOpen(false);
   }
 
+  const hasProductModalOpen = Boolean(drawerOpen || batchModalOpen || deleteTarget);
+  useEffect(() => {
+    if (!hasProductModalOpen) return;
+    const prevOverflow = document.body.style.overflow;
+    document.body.style.overflow = "hidden";
+    return () => {
+      document.body.style.overflow = prevOverflow;
+    };
+  }, [hasProductModalOpen]);
+
+  useEffect(() => {
+    if (!hasProductModalOpen) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key !== "Escape" || saving) return;
+      if (deleteTarget) {
+        setDeleteTarget(null);
+      } else if (batchModalOpen) {
+        setBatchModalOpen(false);
+      } else if (drawerOpen) {
+        invalidateEditorSession();
+        setDrawerOpen(false);
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [hasProductModalOpen, deleteTarget, batchModalOpen, drawerOpen, saving]);
+
   function openCreateDrawer() {
     invalidateEditorSession();
     setEditingId(null);
@@ -999,8 +1026,15 @@ export default function AdminProductsPage() {
 
       {/* Create / Edit Slide-over Drawer */}
       {drawerOpen && (
-        <div className="fixed inset-0 z-50 bg-black/50 flex justify-end">
+        <div
+          className="fixed inset-0 z-50 bg-black/50 flex justify-end"
+          onClick={() => !saving && closeDrawer()}
+        >
           <div
+            role="dialog"
+            aria-modal="true"
+            aria-label={editingId ? "编辑商品档案" : "新增商品档案"}
+            onClick={(e) => e.stopPropagation()}
             className="w-full max-w-xl h-full overflow-y-auto shadow-2xl border-l border-[var(--el-border-color-light)] flex flex-col"
             style={{ backgroundColor: "var(--el-bg-color)" }}
           >
@@ -1289,8 +1323,18 @@ export default function AdminProductsPage() {
 
       {/* Batch Price / Stock Adjust Modal */}
       {batchModalOpen && (
-        <div className="fixed inset-0 z-50 bg-black/50 flex items-center justify-center p-4">
-          <form onSubmit={handleBatchAdjustSubmit} className="saas-card max-w-md w-full max-h-[90vh] overflow-y-auto p-6 space-y-4 shadow-xl">
+        <div
+          className="fixed inset-0 z-50 bg-black/50 flex items-center justify-center p-4"
+          onClick={() => !saving && setBatchModalOpen(false)}
+        >
+          <form
+            role="dialog"
+            aria-modal="true"
+            aria-label="批量改价与改库存"
+            onSubmit={handleBatchAdjustSubmit}
+            onClick={(e) => e.stopPropagation()}
+            className="saas-card max-w-md w-full max-h-[90dvh] overflow-y-auto p-5 sm:p-6 space-y-4 shadow-xl"
+          >
             <div className="flex items-center justify-between">
               <h3 className="text-base font-bold text-[var(--el-text-color-primary)]">
                 批量改价 / 改库存（已选 {selected.length} 款）
@@ -1400,8 +1444,17 @@ export default function AdminProductsPage() {
 
       {/* Delete Confirm Modal */}
       {deleteTarget && (
-        <div className="fixed inset-0 z-50 bg-black/50 flex items-center justify-center p-4">
-          <div className="saas-card max-w-sm w-full max-h-[90vh] overflow-y-auto p-6 space-y-4 shadow-xl">
+        <div
+          className="fixed inset-0 z-50 bg-black/50 flex items-center justify-center p-4"
+          onClick={() => !saving && setDeleteTarget(null)}
+        >
+          <div
+            role="dialog"
+            aria-modal="true"
+            aria-label="确认删除商品"
+            onClick={(e) => e.stopPropagation()}
+            className="saas-card max-w-sm w-full max-h-[90dvh] overflow-y-auto p-5 sm:p-6 space-y-4 shadow-xl"
+          >
             <h3 className="text-base font-bold text-[var(--el-text-color-primary)]">确认删除商品？</h3>
             <p className="text-xs text-[var(--el-text-color-regular)] leading-relaxed">
               即将删除商品 <span className="font-semibold text-[var(--el-text-color-primary)]">【{deleteTarget.name}】</span>（{deleteTarget.skuCode}）。

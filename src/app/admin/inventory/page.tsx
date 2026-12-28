@@ -91,6 +91,27 @@ export default function AdminInventoryPage() {
 
   const [toast, setToast] = useState<{ type: "success" | "error"; text: string } | null>(null);
 
+  const hasInventoryModalOpen = Boolean(editingBin || adjustProduct);
+  useEffect(() => {
+    if (!hasInventoryModalOpen) return;
+    const prevOverflow = document.body.style.overflow;
+    document.body.style.overflow = "hidden";
+    return () => {
+      document.body.style.overflow = prevOverflow;
+    };
+  }, [hasInventoryModalOpen]);
+
+  useEffect(() => {
+    if (!hasInventoryModalOpen) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key !== "Escape") return;
+      if (editingBin && !binSubmitting) setEditingBin(null);
+      if (adjustProduct && !adjustSubmitting) setAdjustProduct(null);
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [hasInventoryModalOpen, editingBin, adjustProduct, binSubmitting, adjustSubmitting]);
+
   const showToast = useCallback((type: "success" | "error", text: string) => {
     setToast({ type, text });
     setTimeout(() => {
@@ -351,7 +372,7 @@ export default function AdminInventoryPage() {
             </div>
             <div className="flex items-center gap-1.5 text-[11px] text-[var(--el-text-color-secondary)]">
               <span>空闲</span>
-              <span className="w-3 h-3 rounded bg-[#e0f2fe]" />
+              <span className="w-3 h-3 rounded bg-[#e0f2fe] dark:bg-sky-900/70 border border-sky-200/70 dark:border-sky-700/70" />
               <span className="w-3 h-3 rounded bg-[#93c5fd]" />
               <span className="w-3 h-3 rounded bg-[#3b82f6]" />
               <span className="w-3 h-3 rounded bg-[#1d4ed8]" />
@@ -551,10 +572,17 @@ export default function AdminInventoryPage() {
 
       {/* 库位详情与利用率调整弹窗 */}
       {editingBin && (
-        <div className="fixed inset-0 z-50 bg-black/50 flex items-center justify-center p-4">
+        <div
+          className="fixed inset-0 z-50 bg-black/50 flex items-center justify-center p-4"
+          onClick={() => !binSubmitting && setEditingBin(null)}
+        >
           <form
+            role="dialog"
+            aria-modal="true"
+            aria-label="库位详情与利用率调整"
             onSubmit={handleSaveBin}
-            className="saas-card max-w-md w-full p-6 space-y-4 shadow-xl"
+            onClick={(e) => e.stopPropagation()}
+            className="saas-card max-w-md w-full max-h-[90dvh] overflow-y-auto p-5 sm:p-6 space-y-4 shadow-xl"
           >
             <div className="flex items-center justify-between">
               <div>
@@ -661,10 +689,17 @@ export default function AdminInventoryPage() {
 
       {/* 自定义入库 / 出库 / 盘点调账弹窗 */}
       {adjustProduct && (
-        <div className="fixed inset-0 z-50 bg-black/50 flex items-center justify-center p-4">
+        <div
+          className="fixed inset-0 z-50 bg-black/50 flex items-center justify-center p-4"
+          onClick={() => !adjustSubmitting && setAdjustProduct(null)}
+        >
           <form
+            role="dialog"
+            aria-modal="true"
+            aria-label="库存入库出库盘点调账"
             onSubmit={handleSubmitAdjust}
-            className="saas-card max-w-md w-full p-6 space-y-4 shadow-xl"
+            onClick={(e) => e.stopPropagation()}
+            className="saas-card max-w-md w-full max-h-[90dvh] overflow-y-auto p-5 sm:p-6 space-y-4 shadow-xl"
           >
             <div className="flex items-center justify-between">
               <div>
