@@ -1,5 +1,7 @@
 "use client";
 
+import Link from "next/link";
+
 import React, { useCallback, useEffect, useRef, useState } from "react";
 import {
   AlertCircle,
@@ -130,6 +132,7 @@ export default function AdminProductsPage() {
   const [outOfStockCount, setOutOfStockCount] = useState(0);
 
   const [loading, setLoading] = useState(true);
+  const [loadError, setLoadError] = useState<{ status?: number; message: string } | null>(null);
   const [saving, setSaving] = useState(false);
 
   // Filters
@@ -223,6 +226,7 @@ export default function AdminProductsPage() {
     const seq = ++loadSeqRef.current;
 
     setLoading(true);
+    setLoadError(null);
     try {
       const params = buildFilterParams();
       params.set("scope", "admin");
@@ -231,7 +235,9 @@ export default function AdminProductsPage() {
       if (seq !== loadSeqRef.current) return;
 
       if (!res.ok) {
-        showToast("error", data.error || "加载商品列表失败");
+        const msg = data.error || "加载商品列表失败";
+        setLoadError({ status: res.status, message: msg });
+        showToast("error", msg);
         return;
       }
       setProducts(data.products || []);
@@ -246,6 +252,7 @@ export default function AdminProductsPage() {
     } catch (error) {
       if (error instanceof DOMException && error.name === "AbortError") return;
       if (seq !== loadSeqRef.current) return;
+      setLoadError({ message: "网络异常，加载商品列表失败" });
       showToast("error", "网络异常，加载商品列表失败");
     } finally {
       if (seq === loadSeqRef.current) {
@@ -808,10 +815,54 @@ export default function AdminProductsPage() {
               <Loader2 className="w-6 h-6 animate-spin text-[#409eff]" />
               <span>正在加载商品列表...</span>
             </div>
+          ) : loadError ? (
+            <div className="py-14 px-4 flex flex-col items-center justify-center gap-3 text-center">
+              <AlertTriangle className="w-8 h-8 text-amber-500" />
+              <div className="text-sm font-medium text-[var(--el-text-color-primary)]">
+                {loadError.status === 401
+                  ? "当前未登录或会话已过期"
+                  : loadError.status === 403
+                  ? "当前账号缺少商品管理查看权限"
+                  : "商品列表加载失败"}
+              </div>
+              <p className="text-xs text-[var(--el-text-color-secondary)] max-w-md">{loadError.message}</p>
+              <div className="flex flex-wrap items-center justify-center gap-2">
+                {loadError.status === 401 && (
+                  <Link
+                    href="/login?redirect=/admin/products"
+                    className="px-3.5 py-1.5 rounded-lg text-xs font-medium bg-[#409eff] text-white hover:bg-[#337ecc] transition"
+                  >
+                    前往安全登录
+                  </Link>
+                )}
+                <button
+                  onClick={() => load()}
+                  className="px-3.5 py-1.5 rounded-lg text-xs font-medium border border-[var(--el-border-color-light)] text-[var(--el-text-color-primary)] hover:bg-[var(--el-fill-color-light)] transition"
+                >
+                  重新加载
+                </button>
+              </div>
+            </div>
           ) : products.length === 0 ? (
-            <div className="py-16 flex flex-col items-center justify-center gap-2 text-[var(--el-text-color-secondary)] text-sm">
+            <div className="py-16 px-4 flex flex-col items-center justify-center gap-2.5 text-[var(--el-text-color-secondary)] text-sm">
               <Package className="w-8 h-8 opacity-40" />
               <span>暂无符合条件的商品</span>
+              {(q.trim() || status !== "ALL" || categoryFilter !== "ALL" || brandFilter !== "ALL" || stockAlert !== "ALL" || minPrice.trim() || maxPrice.trim()) && (
+                <button
+                  onClick={() => {
+                    setQ("");
+                    setStatus("ALL");
+                    setCategoryFilter("ALL");
+                    setBrandFilter("ALL");
+                    setStockAlert("ALL");
+                    setMinPrice("");
+                    setMaxPrice("");
+                  }}
+                  className="px-3 py-1.5 rounded-lg text-xs border border-[var(--el-border-color-light)] text-[var(--el-text-color-primary)] hover:bg-[var(--el-fill-color-light)] transition"
+                >
+                  重置筛选条件
+                </button>
+              )}
             </div>
           ) : (
             <table className="w-full text-sm text-left">
@@ -1239,7 +1290,7 @@ export default function AdminProductsPage() {
       {/* Batch Price / Stock Adjust Modal */}
       {batchModalOpen && (
         <div className="fixed inset-0 z-50 bg-black/50 flex items-center justify-center p-4">
-          <form onSubmit={handleBatchAdjustSubmit} className="saas-card max-w-md w-full p-6 space-y-4 shadow-xl">
+          <form onSubmit={handleBatchAdjustSubmit} className="saas-card max-w-md w-full max-h-[90vh] overflow-y-auto p-6 space-y-4 shadow-xl">
             <div className="flex items-center justify-between">
               <h3 className="text-base font-bold text-[var(--el-text-color-primary)]">
                 批量改价 / 改库存（已选 {selected.length} 款）
@@ -1350,7 +1401,7 @@ export default function AdminProductsPage() {
       {/* Delete Confirm Modal */}
       {deleteTarget && (
         <div className="fixed inset-0 z-50 bg-black/50 flex items-center justify-center p-4">
-          <div className="saas-card max-w-sm w-full p-6 space-y-4 shadow-xl">
+          <div className="saas-card max-w-sm w-full max-h-[90vh] overflow-y-auto p-6 space-y-4 shadow-xl">
             <h3 className="text-base font-bold text-[var(--el-text-color-primary)]">确认删除商品？</h3>
             <p className="text-xs text-[var(--el-text-color-regular)] leading-relaxed">
               即将删除商品 <span className="font-semibold text-[var(--el-text-color-primary)]">【{deleteTarget.name}】</span>（{deleteTarget.skuCode}）。

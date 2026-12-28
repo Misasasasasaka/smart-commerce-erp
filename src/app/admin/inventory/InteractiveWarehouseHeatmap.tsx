@@ -35,7 +35,8 @@ export function InteractiveWarehouseHeatmap({
   onSelectBin,
 }: InteractiveWarehouseHeatmapProps) {
   return (
-    <div className="space-y-1.5 select-none">
+    <div className="overflow-x-auto pb-1">
+      <div className="min-w-[360px] space-y-1.5 select-none">
       {ZONES.map((zone) => (
         <div key={zone} className="flex items-center gap-1.5">
           <span className="w-8 text-xs text-[var(--el-text-color-secondary)] shrink-0">{zone}</span>
@@ -77,6 +78,7 @@ export function InteractiveWarehouseHeatmap({
             <span key={s}>{String(s).padStart(2, "0")}</span>
           ))}
         </div>
+      </div>
       </div>
     </div>
   );

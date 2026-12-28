@@ -26,20 +26,14 @@ function countNodes(items: AdminMenuItem[]): { total: number; directories: numbe
 }
 
 export async function GET(req: NextRequest) {
-  const authCheck = await requireAuthAndPermission(req, [
-    "system:menu",
-    "system:role",
-    "system:user",
-    "dashboard:view",
-    "dashboard:read",
-    "catalog:read",
-    "trade:order",
-    "warehouse:stock",
-    "procurement:order",
-    "finance:view",
-  ]);
-  if (!authCheck.ok) return authCheck.response;
-
+  const authResult = await requireAuthAndPermission(req, []);
+  if (!authResult.ok) return authResult.response;
+  if (authResult.auth.user.role === "BUYER") {
+    return NextResponse.json(
+      { error: "权限不足：买家账号不可访问后台菜单树", code: "FORBIDDEN" },
+      { status: 403 }
+    );
+  }
   const stats = countNodes(ADMIN_MENU_TREE);
   return NextResponse.json({
     tree: ADMIN_MENU_TREE,

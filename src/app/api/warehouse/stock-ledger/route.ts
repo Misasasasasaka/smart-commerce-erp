@@ -1,6 +1,6 @@
-import { requireAuthAndPermission } from "@/lib/auth";
 import { NextRequest, NextResponse } from "next/server";
 import { prisma } from "@/lib/prisma";
+import { requireAuthAndPermission } from "@/lib/auth";
 import { escapeCsvCell } from "@/app/api/warehouse/_shared";
 
 export const dynamic = "force-dynamic";
@@ -13,10 +13,10 @@ const CHANGE_TYPE_CN: Record<string, string> = {
 };
 
 export async function GET(req: NextRequest) {
-  const __auth = await requireAuthAndPermission(req, ["warehouse:ledger", "warehouse:stock", "warehouse:read", "warehouse:*"]);
-  if (!__auth.ok) return __auth.response;
-
   try {
+    const gate = await requireAuthAndPermission(req, ["warehouse:ledger"]);
+    if (!gate.ok) return gate.response;
+
     const { searchParams } = new URL(req.url);
     const changeType = searchParams.get("changeType") || "ALL";
     const warehouse = searchParams.get("warehouse") || "ALL";

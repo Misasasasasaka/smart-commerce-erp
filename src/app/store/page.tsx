@@ -30,7 +30,6 @@ interface StoreProduct {
   price: number;
   originalPrice: number;
   stock: number;
-  safetyStock: number;
   totalSales: number;
   imageEmoji: string;
   description: string;
@@ -433,7 +432,7 @@ export default function StorefrontPage() {
       {!loading && !error && products.length > 0 && (
         <section className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-5">
           {products.map((p) => {
-            const isLowStock = p.stock > 0 && p.stock < p.safetyStock;
+            const isLowStock = p.stock > 0 && p.stock <= 10;
             return (
               <article
                 key={p.id}

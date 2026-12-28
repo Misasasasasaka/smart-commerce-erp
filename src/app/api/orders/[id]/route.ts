@@ -1,6 +1,6 @@
-import { hasAnyRequiredPermission, requireAuthAndPermission } from "@/lib/auth";
 import { NextRequest, NextResponse } from "next/server";
 import { prisma } from "@/lib/prisma";
+import { hasAnyRequiredPermission, requireAuthAndPermission } from "@/lib/auth";
 
 interface TimelineStep {
   key: string;
@@ -87,13 +87,17 @@ export async function GET(
   context: { params: { id: string } }
 ) {
   try {
-    const id = context.params.id;
-    const __auth = await requireAuthAndPermission(req, []);
-    if (!__auth.ok) return __auth.response;
-    const __isStaff = hasAnyRequiredPermission(__auth.auth.permissions, [
-      "trade:order", "orders:read", "orders:*", "warehouse:shipment", "warehouse:*", "dashboard:view", "dashboard:read",
+    const authResult = await requireAuthAndPermission(req, []);
+    if (!authResult.ok) return authResult.response;
+
+    const { user, permissions } = authResult.auth;
+    const canViewAnyOrder = hasAnyRequiredPermission(permissions, [
+      "trade:order",
+      "warehouse:shipment",
+      "trade:aftersale",
+      "trade:member",
     ]);
-    const requesterUserId = __isStaff ? "" : __auth.auth.user.id;
+    const id = context.params.id;
 
     const order = await prisma.order.findUnique({
       where: { id },
@@ -131,8 +135,7 @@ export async function GET(
       return NextResponse.json({ error: "订单不存在" }, { status: 404 });
     }
 
-    // 买家作用域防越权查询其他买家订单（真实登录态门禁由 Agent 6 与 Master 统一接入）
-    if (requesterUserId && order.userId !== requesterUserId) {
+    if (!canViewAnyOrder && order.userId !== user.id) {
       return NextResponse.json({ error: "无权查看其他买家的订单详情" }, { status: 403 });
     }
 

@@ -1,23 +1,6 @@
 import { NextRequest, NextResponse } from "next/server";
 import { prisma } from "@/lib/prisma";
-import {
-  hasAnyRequiredPermission,
-  requireAuthAndPermission,
-  USER_PUBLIC_SELECT,
-} from "@/lib/auth";
-
-export const dynamic = "force-dynamic";
-
-const AFTER_SALE_STAFF_READ_PERMS = [
-  "orders:read",
-  "orders:write",
-  "orders:*",
-  "after-sales:read",
-  "after-sales:write",
-  "after-sales:*",
-  "dashboard:read",
-  "dashboard:*",
-];
+import { hasAnyRequiredPermission, requireAuthAndPermission, USER_PUBLIC_SELECT } from "@/lib/auth";
 
 const AFTER_SALE_STATUS_ZH: Record<string, string> = {
   PENDING: "待审核",
@@ -27,6 +10,14 @@ const AFTER_SALE_STATUS_ZH: Record<string, string> = {
 
 const UNSHIPPED_STATUSES = ["PENDING_AUDIT", "PENDING_CONFIRM", "PENDING_SHIP"];
 
+function toCents(amount: number): number {
+  return Math.round(Number(amount || 0) * 100);
+}
+
+function fromCents(cents: number): number {
+  return Number((cents / 100).toFixed(2));
+}
+
 function makeRestockLedgerNo(prefix: string, seq = 0): string {
   const datePart = new Date().toISOString().slice(0, 10).replace(/-/g, "");
   const rand = Math.floor(10000 + Math.random() * 89999);
@@ -35,16 +26,22 @@ function makeRestockLedgerNo(prefix: string, seq = 0): string {
 
 export async function GET(req: NextRequest) {
   try {
+    const authResult = await requireAuthAndPermission(req, []);
+    if (!authResult.ok) return authResult.response;
+
+    const { user, permissions } = authResult.auth;
+    const canViewAllAfterSales = hasAnyRequiredPermission(permissions, [
+      "trade:aftersale",
+      "trade:order",
+    ]);
+
     const { searchParams } = new URL(req.url);
     const status = searchParams.get("status") || "ALL";
     const refundType = searchParams.get("refundType") || "ALL";
     const q = searchParams.get("q")?.trim() || "";
-    const __auth = await requireAuthAndPermission(req, []);
-    if (!__auth.ok) return __auth.response;
-    const __isStaff = hasAnyRequiredPermission(__auth.auth.permissions, [
-      "trade:aftersale", "trade:order", "trade:*", "orders:read", "orders:*", "dashboard:view", "dashboard:read",
-    ]);
-    const buyerScopeId = __isStaff ? (searchParams.get("userId")?.trim() || "") : __auth.auth.user.id;
+
+    const requestedUserId = searchParams.get("userId")?.trim() || "";
+    const buyerScopeId = canViewAllAfterSales ? requestedUserId : user.id;
 
     const where: Record<string, unknown> = {};
     if (buyerScopeId) where.userId = buyerScopeId;
@@ -105,32 +102,32 @@ export async function GET(req: NextRequest) {
   }
 }
 
-// C 端买家提交售后/退款申请（支持多商品按 itemId/quantity 精准申请、买家越权拦截与防重复提交）
+// C 端买家提交售后/退款申请（真实 sc_session 归属校验 + 原生 orderItemId/productId/skuCode 持久化 + 统一整数分核算）
 export async function POST(req: NextRequest) {
   try {
+    const authResult = await requireAuthAndPermission(req, []);
+    if (!authResult.ok) return authResult.response;
+
+    const { user, permissions } = authResult.auth;
+    const canManageAnyAfterSale = hasAnyRequiredPermission(permissions, [
+      "trade:aftersale",
+      "trade:order",
+    ]);
+
     const body = await req.json();
     const {
       orderId,
       itemId,
       quantity,
-      userId,
       refundType = "RETURN_REFUND",
       reason = "商品尺码/规格不合适",
     } = body as {
       orderId?: string;
       itemId?: string;
       quantity?: number;
-      userId?: string;
       refundType?: string;
       reason?: string;
     };
-
-    const __postAuth = await requireAuthAndPermission(req, []);
-    if (!__postAuth.ok) return __postAuth.response;
-    const __isStaff = hasAnyRequiredPermission(__postAuth.auth.permissions, [
-      "trade:aftersale", "trade:order", "trade:*", "orders:write", "orders:*",
-    ]);
-    const requesterUserId = __isStaff ? (userId?.trim() || "") : __postAuth.auth.user.id;
 
     if (!orderId) {
       return NextResponse.json({ error: "缺少订单 ID" }, { status: 400 });
@@ -142,13 +139,16 @@ export async function POST(req: NextRequest) {
     const record = await prisma.$transaction(async (tx) => {
       const order = await tx.order.findUnique({
         where: { id: orderId },
-        include: { items: { include: { product: { select: { skuCode: true } } } }, afterSales: true },
+        include: {
+          items: { include: { product: { select: { skuCode: true } } } },
+          afterSales: true,
+        },
       });
 
       if (!order) {
         throw new Error("NOT_FOUND:订单不存在");
       }
-      if (requesterUserId && order.userId !== requesterUserId) {
+      if (!canManageAnyAfterSale && order.userId !== user.id) {
         throw new Error("FORBIDDEN:无权为其他买家的订单提交售后申请");
       }
       if (order.status === "CLOSED") {
@@ -158,21 +158,20 @@ export async function POST(req: NextRequest) {
       const activeAfterSales = order.afterSales.filter(
         (a) => a.status === "PENDING" || a.status === "COMPLETED"
       );
-      const activeTotalAmount = Number(
-        activeAfterSales.reduce((s, a) => s + a.refundAmount, 0).toFixed(2)
+      const orderTotalCents = toCents(order.totalAmount);
+      const activeTotalCents = activeAfterSales.reduce(
+        (sum, a) => sum + toCents(a.refundAmount),
+        0
       );
-      const remainingRefundable = Math.max(
-        0,
-        Number((order.totalAmount - activeTotalAmount).toFixed(2))
-      );
+      const remainingRefundableCents = Math.max(0, orderTotalCents - activeTotalCents);
 
+      let persistedOrderItemId: string | null = null;
+      let persistedProductId: string | null = null;
+      let persistedSkuCode: string | null = null;
       let productName: string;
       let spec: string;
       let refundQty: number;
-      let refundAmount: number;
-      let boundOrderItemId: string | null = null;
-      let boundProductId: string | null = null;
-      let boundSkuCode: string | null = null;
+      let refundAmountCents: number;
 
       if (itemId) {
         const targetItem = order.items.find((it) => it.id === itemId);
@@ -184,31 +183,54 @@ export async function POST(req: NextRequest) {
           throw new Error(`BAD_REQUEST:退款数量必须在 1 ~ ${targetItem.quantity} 之间`);
         }
 
-        // 检查同一商品是否已有待审核或已超额退款
-        const sameItemRefundedQty = activeAfterSales
-          .filter((a) => a.productName === targetItem.productName && a.spec === targetItem.spec)
-          .reduce((s, a) => s + a.quantity, 0);
+        const sameNameSpecCount = order.items.filter(
+          (it) => it.productName === targetItem.productName && it.spec === targetItem.spec
+        ).length;
+
+        // 优先按稳定 orderItemId 核算已退/申请中数量，绝不将同名同规格不同 SKU 合并核算
+        let sameItemRefundedQty = 0;
+        for (const a of activeAfterSales) {
+          if (a.orderItemId) {
+            if (a.orderItemId === targetItem.id) {
+              sameItemRefundedQty += a.quantity;
+            }
+            continue;
+          }
+          if (a.productId) {
+            if (a.productId === targetItem.productId) {
+              sameItemRefundedQty += a.quantity;
+            }
+            continue;
+          }
+          if (a.productName === targetItem.productName && a.spec === targetItem.spec) {
+            if (sameNameSpecCount > 1) {
+              throw new Error(
+                "CONFLICT:该订单存在缺少 orderItemId 的历史同名同规格售后记录，无法自动核算可退数量，请人工核对处理"
+              );
+            }
+            sameItemRefundedQty += a.quantity;
+          }
+        }
+
         if (sameItemRefundedQty + reqQty > targetItem.quantity) {
           throw new Error(
-            `CONFLICT:商品「${targetItem.productName}」已申请/完成退款 ${sameItemRefundedQty} 件，超出购买数量 ${targetItem.quantity} 件`
+            `CONFLICT:商品「${targetItem.productName}」当前明细已申请/完成退款 ${sameItemRefundedQty} 件，超出购买数量 ${targetItem.quantity} 件`
           );
         }
 
-        // 若订单已有整单售后则禁止重复申请
-        if (activeTotalAmount >= Number((order.totalAmount - 0.01).toFixed(2))) {
+        if (remainingRefundableCents <= 0) {
           throw new Error("CONFLICT:该订单已全额申请或完成售后退款，请勿重复提交");
         }
 
-        boundOrderItemId = targetItem.id;
-        boundProductId = targetItem.productId;
-        boundSkuCode = targetItem.product?.skuCode ?? null;
+        persistedOrderItemId = targetItem.id;
+        persistedProductId = targetItem.productId;
+        persistedSkuCode = targetItem.product?.skuCode || null;
         productName = targetItem.productName;
         spec = targetItem.spec;
         refundQty = reqQty;
-        const itemSubtotal = Number((targetItem.unitPrice * reqQty).toFixed(2));
-        refundAmount = Math.min(remainingRefundable, itemSubtotal);
+        const itemSubtotalCents = toCents(targetItem.unitPrice) * reqQty;
+        refundAmountCents = Math.min(remainingRefundableCents, itemSubtotalCents);
       } else {
-        // 整单申请：若已有任何进行中或已完成售后，防重复提交
         const existingActive = activeAfterSales[0];
         if (existingActive) {
           throw new Error(
@@ -217,12 +239,12 @@ export async function POST(req: NextRequest) {
         }
 
         const firstItem = order.items[0];
-        if (order.items.length === 1 && firstItem) {
-          boundOrderItemId = firstItem.id;
-          boundProductId = firstItem.productId;
-          boundSkuCode = firstItem.product?.skuCode ?? null;
-        }
         const totalQty = order.items.reduce((s, it) => s + it.quantity, 0) || 1;
+        if (order.items.length === 1 && firstItem) {
+          persistedOrderItemId = firstItem.id;
+          persistedProductId = firstItem.productId;
+          persistedSkuCode = firstItem.product?.skuCode || null;
+        }
         productName =
           order.items.length > 1 && firstItem
             ? `${firstItem.productName} 等${order.items.length}件商品`
@@ -232,12 +254,13 @@ export async function POST(req: NextRequest) {
             ? `整单共 ${order.items.length} 项`
             : firstItem?.spec || "默认规格";
         refundQty = totalQty;
-        refundAmount = order.totalAmount;
+        refundAmountCents = orderTotalCents;
       }
 
-      if (refundAmount <= 0) {
+      if (refundAmountCents <= 0) {
         throw new Error("BAD_REQUEST:可退金额不足，无法提交售后申请");
       }
+      const refundAmount = fromCents(refundAmountCents);
 
       const refundNo = `RF-${new Date().toISOString().slice(0, 10).replace(/-/g, "")}-${Math.floor(1000 + Math.random() * 8999)}`;
 
@@ -245,10 +268,10 @@ export async function POST(req: NextRequest) {
         data: {
           refundNo,
           orderId: order.id,
+          orderItemId: persistedOrderItemId,
+          productId: persistedProductId,
+          skuCode: persistedSkuCode,
           userId: order.userId,
-          orderItemId: boundOrderItemId,
-          productId: boundProductId,
-          skuCode: boundSkuCode,
           productName,
           spec,
           quantity: refundQty,
@@ -293,11 +316,12 @@ export async function POST(req: NextRequest) {
   }
 }
 
-// B 端售后审核（原子乐观锁防重复退款 + 未发货仅退款与退货退款精准逐商品回补库存 + 已发货仅退款不回库存 + 写 StockLedger & ActivityLog）
+// B 端售后审核（RBAC 权限校验 + 统一整数分判定 + 原生 orderItemId/productId 精确回补 + 历史歧义拒补交人工）
 export async function PATCH(req: NextRequest) {
-  const __patchAuth = await requireAuthAndPermission(req, ["trade:aftersale", "trade:order", "trade:*", "orders:write", "orders:*"]);
-  if (!__patchAuth.ok) return __patchAuth.response;
   try {
+    const authResult = await requireAuthAndPermission(req, ["trade:aftersale"]);
+    if (!authResult.ok) return authResult.response;
+
     const body = await req.json();
     const { id, status, auditNote } = body as {
       id?: string;
@@ -333,15 +357,16 @@ export async function PATCH(req: NextRequest) {
         );
       }
 
+      const orderTotalCents = toCents(current.order.totalAmount);
       const otherCompleted = current.order.afterSales.filter(
         (a) => a.id !== current.id && a.status === "COMPLETED"
       );
-      const otherCompletedAmt = Number(
-        otherCompleted.reduce((s, a) => s + a.refundAmount, 0).toFixed(2)
+      const otherCompletedCents = otherCompleted.reduce(
+        (sum, a) => sum + toCents(a.refundAmount),
+        0
       );
-      const totalCompletedAfterThis = Number(
-        (otherCompletedAmt + current.refundAmount).toFixed(2)
-      );
+      const currentRefundCents = toCents(current.refundAmount);
+      const totalCompletedAfterThisCents = otherCompletedCents + currentRefundCents;
 
       if (status === "COMPLETED") {
         if (current.order.status === "CLOSED") {
@@ -350,13 +375,13 @@ export async function PATCH(req: NextRequest) {
           );
         }
 
-        if (otherCompletedAmt >= Number((current.order.totalAmount - 0.01).toFixed(2))) {
+        if (otherCompletedCents >= orderTotalCents) {
           throw new Error(
             `CONFLICT:订单 ${current.order.orderNo} 已完成全额退款，禁止重复退款`
           );
         }
 
-        if (totalCompletedAfterThis > Number((current.order.totalAmount + 0.01).toFixed(2))) {
+        if (totalCompletedAfterThisCents > orderTotalCents) {
           throw new Error(
             `CONFLICT:本次退款后订单 ${current.order.orderNo} 累计退款额将超过实付总额，禁止超额退款`
           );
@@ -385,19 +410,13 @@ export async function PATCH(req: NextRequest) {
       if (status === "COMPLETED") {
         const isUnshippedOrder =
           UNSHIPPED_STATUSES.includes(current.order.status) && !current.order.trackingNo;
-        const isFullOrderRefund =
-          totalCompletedAfterThis >= Number((current.order.totalAmount - 0.01).toFixed(2));
+        const isFullOrderRefund = totalCompletedAfterThisCents >= orderTotalCents;
 
-        // 回补策略：
-        // 1. RETURN_REFUND（退货退款）：实物退回，需要回补库存（INBOUND）
-        // 2. REFUND_ONLY（仅退款）且订单尚未发货：下单扣减的库存从未发出，需要释放回补（ADJUST）
-        // 3. REFUND_ONLY（仅退款）且订单已发货：货已发出不退货，严禁回补库存
         const shouldRestoreStock =
           current.refundType === "RETURN_REFUND" ||
           (current.refundType === "REFUND_ONLY" && isUnshippedOrder);
 
         if (shouldRestoreStock && current.quantity > 0) {
-          // 防重复回补：汇总该订单与关联售后单已产生的所有正向库存回补流水
           const relatedRefNos = [
             current.order.orderNo,
             ...current.order.afterSales.map((a) => a.refundNo),
@@ -416,55 +435,72 @@ export async function PATCH(req: NextRequest) {
               restockedBySku.set(sl.skuCode, (restockedBySku.get(sl.skuCode) || 0) + sl.delta);
             }
 
-            // 严格优先按持久化稳定外键 orderItemId / productId 匹配，拒绝模糊名称自动回库
-            const matchedOrderItem =
-              (current.orderItemId
-                ? current.order.items.find((it) => it.id === current.orderItemId)
-                : undefined) ||
-              (current.productId
-                ? current.order.items.find((it) => it.productId === current.productId)
-                : undefined);
-
-            const isMultiItemFullRefund =
-              current.order.items.length > 1 &&
-              isFullOrderRefund &&
-              (!matchedOrderItem ||
-                current.refundAmount >= Number((current.order.totalAmount - 0.01).toFixed(2)));
-
             const itemsToRestore: Array<{ productId: string; maxOrderQty: number; restoreQty: number }> = [];
 
-            if (isMultiItemFullRefund) {
-              // 逐商品恢复整单内每个 SKU 尚未回补的数量
-              for (const oi of current.order.items) {
-                itemsToRestore.push({
-                  productId: oi.productId,
-                  maxOrderQty: oi.quantity,
-                  restoreQty: oi.quantity,
-                });
+            if (current.orderItemId) {
+              const exactItem = current.order.items.find((it) => it.id === current.orderItemId);
+              if (!exactItem) {
+                throw new Error(
+                  "CONFLICT:售后单绑定的 orderItemId 不存在于关联订单明细中，已拒绝自动回补库存，请人工核对处理"
+                );
               }
-            } else if (matchedOrderItem) {
               itemsToRestore.push({
-                productId: matchedOrderItem.productId,
-                maxOrderQty: matchedOrderItem.quantity,
-                restoreQty: Math.min(current.quantity, matchedOrderItem.quantity),
+                productId: exactItem.productId,
+                maxOrderQty: exactItem.quantity,
+                restoreQty: Math.min(current.quantity, exactItem.quantity),
               });
-            } else if (current.order.items.length === 1) {
-              const onlyItem = current.order.items[0];
+            } else if (current.productId) {
+              const matchedByProd = current.order.items.filter(
+                (it) => it.productId === current.productId
+              );
+              if (matchedByProd.length === 0) {
+                throw new Error(
+                  "CONFLICT:售后单绑定的 productId 不存在于关联订单明细中，已拒绝自动回补库存，请人工核对处理"
+                );
+              }
+              const totalProdQty = matchedByProd.reduce((s, it) => s + it.quantity, 0);
               itemsToRestore.push({
-                productId: onlyItem.productId,
-                maxOrderQty: onlyItem.quantity,
-                restoreQty: Math.min(current.quantity, onlyItem.quantity),
+                productId: current.productId,
+                maxOrderQty: totalProdQty,
+                restoreQty: Math.min(current.quantity, totalProdQty),
               });
             } else {
-              const fallbackProd = await tx.product.findFirst({
-                where: { name: current.productName },
-              });
-              if (fallbackProd) {
+              const isMultiItemFullRefund =
+                current.order.items.length > 1 &&
+                isFullOrderRefund &&
+                currentRefundCents >= orderTotalCents;
+
+              if (isMultiItemFullRefund) {
+                for (const oi of current.order.items) {
+                  itemsToRestore.push({
+                    productId: oi.productId,
+                    maxOrderQty: oi.quantity,
+                    restoreQty: oi.quantity,
+                  });
+                }
+              } else if (current.order.items.length === 1) {
+                const onlyItem = current.order.items[0];
                 itemsToRestore.push({
-                  productId: fallbackProd.id,
-                  maxOrderQty: current.quantity,
-                  restoreQty: current.quantity,
+                  productId: onlyItem.productId,
+                  maxOrderQty: onlyItem.quantity,
+                  restoreQty: Math.min(current.quantity, onlyItem.quantity),
                 });
+              } else {
+                const exactMatches = current.order.items.filter(
+                  (it) => it.productName === current.productName && it.spec === current.spec
+                );
+                if (exactMatches.length === 1) {
+                  const singleMatch = exactMatches[0];
+                  itemsToRestore.push({
+                    productId: singleMatch.productId,
+                    maxOrderQty: singleMatch.quantity,
+                    restoreQty: Math.min(current.quantity, singleMatch.quantity),
+                  });
+                } else {
+                  throw new Error(
+                    "CONFLICT:历史售后记录缺少 orderItemId/productId 且无法唯一匹配订单商品明细（可能存在同名同规格不同 SKU），已拒绝自动回补库存，请人工核对处理"
+                  );
+                }
               }
             }
 
@@ -520,7 +556,6 @@ export async function PATCH(req: NextRequest) {
           }
         }
 
-        // 累计完成全额退款后关闭关联订单，阻断后续发货或二次退款
         if (isFullOrderRefund && current.order.status !== "CLOSED") {
           await tx.order.update({
             where: { id: current.orderId },

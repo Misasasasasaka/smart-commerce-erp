@@ -1,6 +1,6 @@
 "use client";
 
-import React, { useCallback, useEffect, useState } from "react";
+import React, { useCallback, useEffect, useRef, useState } from "react";
 import {
   Crown,
   Eye,
@@ -106,11 +106,21 @@ export default function AdminMembersPage() {
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
 
-  // 详情抽屉
+  // 详情抽屉（按 memberId + requestToken 绑定，切换时立即清空旧 detail 防止慢加载串显）
   const [drawerOpen, setDrawerOpen] = useState(false);
   const [drawerLoading, setDrawerLoading] = useState(false);
   const [drawerTab, setDrawerTab] = useState<"orders" | "afterSales">("orders");
   const [detail, setDetail] = useState<MemberDetail | null>(null);
+  const activeMemberIdRef = useRef<string | null>(null);
+  const drawerRequestTokenRef = useRef<number>(0);
+
+  const closeDrawer = useCallback(() => {
+    drawerRequestTokenRef.current += 1;
+    activeMemberIdRef.current = null;
+    setDrawerOpen(false);
+    setDrawerLoading(false);
+    setDetail(null);
+  }, []);
 
   const load = useCallback(async () => {
     setLoading(true);
@@ -148,23 +158,34 @@ export default function AdminMembersPage() {
   }, [load]);
 
   async function openMemberDetail(id: string) {
+    const requestToken = ++drawerRequestTokenRef.current;
+    activeMemberIdRef.current = id;
+    setDetail(null);
     setDrawerOpen(true);
     setDrawerLoading(true);
     setDrawerTab("orders");
     try {
       const res = await fetch(`/api/trade/members/${id}`);
       const data = await res.json();
+      if (drawerRequestTokenRef.current !== requestToken || activeMemberIdRef.current !== id) {
+        return;
+      }
       if (!res.ok) {
-        setDrawerOpen(false);
+        closeDrawer();
         setError(data.error || "加载会员详情失败");
         return;
       }
       setDetail(data.member);
     } catch {
-      setDrawerOpen(false);
+      if (drawerRequestTokenRef.current !== requestToken || activeMemberIdRef.current !== id) {
+        return;
+      }
+      closeDrawer();
       setError("加载会员详情失败");
     } finally {
-      setDrawerLoading(false);
+      if (drawerRequestTokenRef.current === requestToken) {
+        setDrawerLoading(false);
+      }
     }
   }
 
@@ -334,6 +355,19 @@ export default function AdminMembersPage() {
                     正在加载会员列表...
                   </td>
                 </tr>
+              ) : error && members.length === 0 ? (
+                <tr>
+                  <td colSpan={9} className="p-8 text-center space-y-2">
+                    <div className="text-rose-600 [html.dark_&]:text-rose-400">{error}</div>
+                    <button
+                      type="button"
+                      onClick={load}
+                      className="px-3 py-1 rounded-lg border border-[var(--el-border-color-light)] text-xs text-[var(--el-text-color-regular)] hover:border-[#409eff] hover:text-[#409eff]"
+                    >
+                      重新加载
+                    </button>
+                  </td>
+                </tr>
               ) : members.length === 0 ? (
                 <tr>
                   <td colSpan={9} className="p-8 text-center text-[var(--el-text-color-secondary)]">
@@ -400,7 +434,7 @@ export default function AdminMembersPage() {
       {drawerOpen && (
         <div
           className="fixed inset-0 z-50 flex justify-end bg-slate-900/45 backdrop-blur-[1px]"
-          onClick={() => setDrawerOpen(false)}
+          onClick={closeDrawer}
         >
           <div
             className="w-full max-w-xl h-full bg-[var(--el-bg-color)] text-[var(--el-text-color-primary)] border-l border-[var(--el-border-color-light)] shadow-2xl flex flex-col"
@@ -434,7 +468,7 @@ export default function AdminMembersPage() {
               </div>
               <button
                 type="button"
-                onClick={() => setDrawerOpen(false)}
+                onClick={closeDrawer}
                 className="p-1.5 rounded-lg text-[var(--el-text-color-secondary)] hover:bg-[var(--el-fill-color-light)]"
               >
                 <X className="w-5 h-5" />
@@ -460,7 +494,7 @@ export default function AdminMembersPage() {
                     </span>
                   </div>
 
-                  <div className="grid grid-cols-3 gap-3">
+                  <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
                     <div className="p-3 rounded-xl bg-[var(--el-fill-color-light)] border border-[var(--el-border-color-light)]">
                       <div className="text-[var(--el-text-color-secondary)]">有效消费额</div>
                       <div className="text-base font-bold text-[#409eff] mt-1">

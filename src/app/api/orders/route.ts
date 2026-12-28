@@ -2,18 +2,6 @@ import { NextRequest, NextResponse } from "next/server";
 import { prisma } from "@/lib/prisma";
 import { hasAnyRequiredPermission, requireAuthAndPermission } from "@/lib/auth";
 
-export const dynamic = "force-dynamic";
-
-const ORDER_STAFF_READ_PERMS = [
-  "orders:read",
-  "orders:write",
-  "orders:*",
-  "warehouse:read",
-  "warehouse:*",
-  "dashboard:read",
-  "dashboard:*",
-];
-
 const VALID_ORDER_STATUSES = [
   "PENDING_AUDIT",
   "PENDING_CONFIRM",
@@ -47,6 +35,14 @@ function isValidStatus(s: unknown): s is OrderStatus {
   return typeof s === "string" && (VALID_ORDER_STATUSES as readonly string[]).includes(s);
 }
 
+function toCents(amount: number): number {
+  return Math.round(Number(amount || 0) * 100);
+}
+
+function fromCents(cents: number): number {
+  return Number((cents / 100).toFixed(2));
+}
+
 function makeLedgerNo(prefix: string, seq = 0): string {
   const datePart = new Date().toISOString().slice(0, 10).replace(/-/g, "");
   const rand = Math.floor(10000 + Math.random() * 89999);
@@ -55,18 +51,25 @@ function makeLedgerNo(prefix: string, seq = 0): string {
 
 export async function GET(req: NextRequest) {
   try {
+    const authResult = await requireAuthAndPermission(req, []);
+    if (!authResult.ok) return authResult.response;
+
+    const { user, permissions } = authResult.auth;
+    const canViewAllOrders = hasAnyRequiredPermission(permissions, [
+      "trade:order",
+      "warehouse:shipment",
+      "trade:aftersale",
+      "trade:member",
+    ]);
+
     const { searchParams } = new URL(req.url);
     const status = searchParams.get("status") || "ALL";
     const channel = searchParams.get("channel") || "ALL";
     const paymentMethod = searchParams.get("paymentMethod") || "ALL";
     const region = searchParams.get("region") || "ALL";
     const q = searchParams.get("q")?.trim() || "";
-    const __auth = await requireAuthAndPermission(req, []);
-    if (!__auth.ok) return __auth.response;
-    const __isStaff = hasAnyRequiredPermission(__auth.auth.permissions, [
-      "trade:order", "orders:read", "orders:*", "warehouse:shipment", "warehouse:*", "dashboard:view", "dashboard:read",
-    ]);
-    const buyerScopeId = __isStaff ? (searchParams.get("userId")?.trim() || "") : __auth.auth.user.id;
+    const requestedUserId = searchParams.get("userId")?.trim() || "";
+    const buyerScopeId = canViewAllOrders ? requestedUserId : user.id;
 
     const where: Record<string, unknown> = {};
     if (buyerScopeId) where.userId = buyerScopeId;
@@ -152,9 +155,13 @@ export async function GET(req: NextRequest) {
 
 // C 端下单（事务内原子扣减库存 + 创建订单 + 写入库存流水与动态，兼容单品与多商品 items）
 export async function POST(req: NextRequest) {
-  const __postAuth = await requireAuthAndPermission(req, []);
-  if (!__postAuth.ok) return __postAuth.response;
   try {
+    const authResult = await requireAuthAndPermission(req, []);
+    if (!authResult.ok) return authResult.response;
+
+    const { user, permissions } = authResult.auth;
+    const canActOnBehalf = hasAnyRequiredPermission(permissions, ["trade:order"]);
+
     const body = await req.json();
     const {
       productId,
@@ -211,26 +218,18 @@ export async function POST(req: NextRequest) {
       }
     }
 
-    let buyer = userId
-      ? await prisma.user.findUnique({ where: { id: userId } })
-      : await prisma.user.findFirst({ where: { role: "BUYER" } });
+    const targetUserId = canActOnBehalf && userId?.trim() ? userId.trim() : user.id;
+    const buyer = await prisma.user.findUnique({ where: { id: targetUserId } });
     if (!buyer) {
-      buyer = await prisma.user.create({
-        data: {
-          username: `buyer_${Date.now()}`,
-          nickname: customerName,
-          email: `buyer_${Date.now()}@example.com`,
-          role: "BUYER",
-        },
-      });
+      return NextResponse.json({ error: "买家账号不存在" }, { status: 404 });
     }
 
     const orderNo = `XL-${new Date().toISOString().slice(0, 10).replace(/-/g, "")}-${Math.floor(10000 + Math.random() * 89999)}`;
-    const totalAmount = Number(
-      mergedLines
-        .reduce((sum, l) => sum + (prodMap.get(l.productId)?.price || 0) * l.quantity, 0)
-        .toFixed(2)
+    const totalAmountCents = mergedLines.reduce(
+      (sum, l) => sum + toCents(prodMap.get(l.productId)?.price || 0) * l.quantity,
+      0
     );
+    const totalAmount = fromCents(totalAmountCents);
 
     const order = await prisma.$transaction(async (tx) => {
       const ledgerPayloads: Array<{
@@ -337,9 +336,13 @@ export async function POST(req: NextRequest) {
 
 // B 端订单状态流转（严格状态机 + 已完成无运单号仅补录物流 + 取消按未回补差额恢复库存 + 写 ActivityLog）
 export async function PATCH(req: NextRequest) {
-  const __patchAuth = await requireAuthAndPermission(req, ["trade:order", "trade:*", "orders:write", "orders:*"]);
-  if (!__patchAuth.ok) return __patchAuth.response;
   try {
+    const authResult = await requireAuthAndPermission(req, [
+      "trade:order",
+      "warehouse:shipment",
+    ]);
+    if (!authResult.ok) return authResult.response;
+
     const body = await req.json();
     const {
       id,
@@ -393,11 +396,12 @@ export async function PATCH(req: NextRequest) {
       for (const order of orders) {
         const current = order.status as OrderStatus;
 
-        // 计算已完成的累计退款额（用于防全额退款后再次发货）
-        const completedRefundAmt = order.afterSales
+        // 统一使用整数分计算已完成累计退款额（杜绝 9.99/10.00 元精度误判）
+        const orderTotalCents = toCents(order.totalAmount);
+        const completedRefundCents = order.afterSales
           .filter((a) => a.status === "COMPLETED")
-          .reduce((s, a) => s + a.refundAmount, 0);
-        const isFullyRefunded = completedRefundAmt >= Number((order.totalAmount - 0.01).toFixed(2));
+          .reduce((sum, a) => sum + toCents(a.refundAmount), 0);
+        const isFullyRefunded = completedRefundCents >= orderTotalCents;
 
         // 场景 A：已完成订单且无运单号，仅允许补录物流单号（不改状态、不重复扣库存）
         const wantsTrackingBackfill =

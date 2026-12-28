@@ -236,7 +236,7 @@ export function ComboBarLineChart({
           {/* 柱状系列 */}
           {safeData.map((d, i) => {
             const barW = Math.min(26, Math.max(10, step * 0.44));
-            const barH = showBar ? (Math.max(0, d.bar) / maxBar) * plotH * 0.88 : 0;
+            const barH = showBar ? (Math.max(0, d.bar) / maxBar) * plotH : 0;
             const x = padLeft + step * i + (step - barW) / 2;
             const y = padTop + plotH - barH;
             const isHovered = hoveredIdx === i;
@@ -341,8 +341,10 @@ export function DonutChart({
   );
 
   const activeSegments = visibleSegments.length > 0 ? visibleSegments : segments;
+  const underlyingTotal = segments.reduce((s, item) => s + Math.max(0, item.value), 0);
+  const hasUnderlyingData = segments.length > 0 && underlyingTotal > 0;
   const rawTotal = activeSegments.reduce((s, item) => s + Math.max(0, item.value), 0);
-  const hasData = segments.length > 0 && rawTotal > 0;
+  const hasVisibleData = hasUnderlyingData && rawTotal > 0;
   const total = Math.max(rawTotal, 1);
 
   const r = 46;
@@ -358,6 +360,9 @@ export function DonutChart({
       const next = { ...prev, [label]: !prev[label] };
       const remaining = segments.filter((s) => !next[s.label]);
       if (remaining.length === 0) return prev;
+      if (hasUnderlyingData && remaining.every((s) => Math.max(0, s.value) <= 0)) {
+        return prev;
+      }
       return next;
     });
   };
@@ -374,7 +379,7 @@ export function DonutChart({
             stroke="var(--el-fill-color-light)"
             strokeWidth="15"
           />
-          {hasData &&
+          {hasVisibleData &&
             activeSegments.map((seg) => {
               const safeVal = Math.max(0, seg.value);
               const len = (safeVal / total) * c;
@@ -405,14 +410,14 @@ export function DonutChart({
             {hoveredSeg ? hoveredSeg.label : centerLabel}
           </span>
           <span className="text-xs font-bold text-[var(--el-text-color-primary)] truncate max-w-[78px]">
-            {hoveredSeg && hasData
+            {hoveredSeg && hasVisibleData
               ? `${((Math.max(0, hoveredSeg.value) / total) * 100).toFixed(1)}%`
               : centerValue}
           </span>
         </div>
       </div>
 
-      {!hasData ? (
+      {!hasUnderlyingData ? (
         <div className="w-full py-2 text-center text-xs text-[var(--el-text-color-secondary)]">
           {emptyText}
         </div>

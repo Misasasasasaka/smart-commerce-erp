@@ -1,8 +1,10 @@
-import { requireAuthAndPermission, USER_PUBLIC_SELECT } from "@/lib/auth";
 import { NextRequest, NextResponse } from "next/server";
 import { prisma } from "@/lib/prisma";
+import { requireAuthAndPermission } from "@/lib/auth";
 import {
+  buildCompletedRefundCentsByOrder,
   buildTimeBuckets,
+  computeOrderReceivableCents,
   formatNowTimeLabel,
   fromCents,
   getCurrentPeriod,
@@ -60,6 +62,9 @@ const PO_STATUS_LABELS: Record<string, string> = {
   CLOSED: "已关闭",
 };
 
+// PurchaseOrder 暂无独立付款状态字段；PURCHASING / ARRIVED / COMPLETED 代表已下单采购额（用于估算现金流，非实付凭证）
+const ORDERED_PO_STATUSES = new Set(["PURCHASING", "ARRIVED", "COMPLETED"]);
+
 const CATEGORY_COLORS = ["#3b82f6", "#10b981", "#f59e0b", "#6366f1", "#ec4899", "#14b8a6"];
 
 function parseLedgerType(raw: string | null): { valid: boolean; type: LedgerFilterType } {
@@ -71,10 +76,10 @@ function parseLedgerType(raw: string | null): { valid: boolean; type: LedgerFilt
 }
 
 export async function GET(req: NextRequest) {
-  const __auth = await requireAuthAndPermission(req, ["finance:view", "finance:read", "finance:*"]);
-  if (!__auth.ok) return __auth.response;
-
   try {
+    const authResult = await requireAuthAndPermission(req, ["finance:view", "finance:read", "finance:budget"]);
+    if (!authResult.ok) return authResult.response;
+
     const { searchParams } = new URL(req.url);
     const parsedRange = parseTimeRange(searchParams.get("range"));
     if (!parsedRange.valid) {
@@ -102,7 +107,7 @@ export async function GET(req: NextRequest) {
     const [budgets, campaigns, reviews, orders, afterSales, purchaseOrders] = await Promise.all([
       prisma.budgetItem.findMany({ orderBy: { id: "asc" } }),
       prisma.campaign.findMany(),
-      prisma.review.findMany({ include: { product: true, user: { select: USER_PUBLIC_SELECT } }, orderBy: { createdAt: "desc" } }),
+      prisma.review.findMany({ include: { product: true, user: { select: { id: true, nickname: true } } }, orderBy: { createdAt: "desc" } }),
       prisma.order.findMany({
         include: {
           items: {
@@ -128,11 +133,18 @@ export async function GET(req: NextRequest) {
     // 按时间范围筛选真实业务数据
     const scopedOrders = orders.filter((o) => o.createdAt >= rangeStart);
     const validScopedOrders = scopedOrders.filter((o) => o.status !== "CLOSED");
-    const scopedAfterSales = afterSales.filter((a) => a.createdAt >= rangeStart);
-    // 严格区分：仅 COMPLETED 退款计入实际现金流出与财务流水；PENDING 仅作为待审核退款负债/待办
-    const completedScopedAfterSales = scopedAfterSales.filter((a) => a.status === "COMPLETED");
-    const pendingScopedAfterSales = scopedAfterSales.filter((a) => a.status === "PENDING");
-    const scopedPOs = purchaseOrders.filter((p) => p.createdAt >= rangeStart && p.status !== "CLOSED");
+    // 严格区分：仅 COMPLETED 退款计入实际现金流出与财务流水，且按退款完成时间 updatedAt 归属账期；
+    // PENDING 仅作为待审核退款负债/待办，按申请时间 createdAt 归属。
+    const completedScopedAfterSales = afterSales.filter(
+      (a) => a.status === "COMPLETED" && a.updatedAt >= rangeStart
+    );
+    const pendingScopedAfterSales = afterSales.filter(
+      (a) => a.status === "PENDING" && a.createdAt >= rangeStart
+    );
+    // 仅已下单/采购中/已到货/已完成的采购单计入已下单采购额估算（排除 PENDING_AUDIT / PENDING_ORDER / CLOSED；非实付凭证）
+    const scopedPOs = purchaseOrders.filter(
+      (p) => p.createdAt >= rangeStart && ORDERED_PO_STATUSES.has(p.status)
+    );
 
     // 1. 交易流水聚合（与净现金流严格一致：Order 有效收款 + COMPLETED 售后退款 + 有效采购支出）
     const allLedger: LedgerEntry[] = [
@@ -164,17 +176,17 @@ export async function GET(req: NextRequest) {
         status: a.status,
         statusLabel: AFTER_SALE_STATUS_LABELS[a.status] || a.status,
         refNo: a.order.orderNo,
-        createdAt: a.createdAt.toISOString(),
+        createdAt: a.updatedAt.toISOString(),
       })),
       ...scopedPOs.map((po) => ({
         id: `po-${po.id}`,
         txNo: `FK-${po.poNo}`,
         direction: "OUT" as const,
         txType: "PURCHASE" as const,
-        txTypeLabel: "采购支出",
+        txTypeLabel: "已下单采购额",
         counterparty: po.supplier.name,
         channel: po.category,
-        paymentMethod: "对公转账",
+        paymentMethod: "已下单估算（无付款字段）",
         amount: round2(po.amount),
         status: po.status,
         statusLabel: PO_STATUS_LABELS[po.status] || po.status,
@@ -249,24 +261,45 @@ export async function GET(req: NextRequest) {
       };
     });
 
-    // 4. 收入结构环形图（按商品分类 & 按销售渠道）
+    // 4. 收入结构环形图（按商品分类 & 按销售渠道；分类收入按订单实付 totalAmount 比例分摊，确保与总营收严格一致）
     const categoryCentsMap = new Map<string, number>();
     const channelCentsMap = new Map<string, number>();
     for (const order of validScopedOrders) {
+      const orderCents = toCents(order.totalAmount);
       channelCentsMap.set(
         order.channel,
-        (channelCentsMap.get(order.channel) || 0) + toCents(order.totalAmount)
+        (channelCentsMap.get(order.channel) || 0) + orderCents
       );
       if (order.items.length > 0) {
-        for (const item of order.items) {
-          const cat = item.product?.category || "其他品类";
-          const lineCents = Math.round(item.quantity * toCents(item.unitPrice));
-          categoryCentsMap.set(cat, (categoryCentsMap.get(cat) || 0) + lineCents);
+        const lineWeights = order.items.map((item) => ({
+          cat: item.product?.category || "其他品类",
+          weight: Math.max(0, Math.round(item.quantity * toCents(item.unitPrice))),
+        }));
+        const totalWeight = lineWeights.reduce((sum, lw) => sum + lw.weight, 0);
+        if (totalWeight > 0) {
+          let allocated = 0;
+          let maxIdx = 0;
+          const shares = lineWeights.map((lw, idx) => {
+            if (lw.weight > lineWeights[maxIdx].weight) maxIdx = idx;
+            const share = Math.floor((orderCents * lw.weight) / totalWeight);
+            allocated += share;
+            return share;
+          });
+          shares[maxIdx] += orderCents - allocated;
+          lineWeights.forEach((lw, idx) => {
+            categoryCentsMap.set(lw.cat, (categoryCentsMap.get(lw.cat) || 0) + shares[idx]);
+          });
+        } else {
+          const fallbackCat = lineWeights[0]?.cat || "其他品类";
+          categoryCentsMap.set(
+            fallbackCat,
+            (categoryCentsMap.get(fallbackCat) || 0) + orderCents
+          );
         }
       } else {
         categoryCentsMap.set(
           "其他品类",
-          (categoryCentsMap.get("其他品类") || 0) + toCents(order.totalAmount)
+          (categoryCentsMap.get("其他品类") || 0) + orderCents
         );
       }
     }
@@ -287,10 +320,19 @@ export async function GET(req: NextRequest) {
         color: CATEGORY_COLORS[idx % CATEGORY_COLORS.length],
       }));
 
-    // 5. 应收账款账龄分析（按全量未完成订单的真实账龄天数分桶）
-    const unsettledOrders = orders.filter(
-      (o) => !["COMPLETED", "CLOSED"].includes(o.status)
-    );
+    // 5. 应收账款账龄分析（扣除已完成退款后的剩余应收，整数分计算；全额退款即使仍为 PENDING_SHIP 也计 0 且不入账龄/催收；待审退款不扣减）
+    const completedRefundCentsByOrder = buildCompletedRefundCentsByOrder(afterSales);
+    const receivableOrders = orders
+      .filter((o) => !["COMPLETED", "CLOSED"].includes(o.status))
+      .map((o) => ({
+        order: o,
+        remainingCents: computeOrderReceivableCents(
+          o.totalAmount,
+          completedRefundCentsByOrder.get(o.id) || 0
+        ),
+      }))
+      .filter((entry) => entry.remainingCents > 0);
+
     const agingBuckets = [
       { range: "0-30天", minDays: 0, maxDays: 30, color: "#10b981", cents: 0, count: 0 },
       { range: "31-60天", minDays: 31, maxDays: 60, color: "#3b82f6", cents: 0, count: 0 },
@@ -299,10 +341,10 @@ export async function GET(req: NextRequest) {
     ];
 
     const msPerDay = 24 * 60 * 60 * 1000;
-    for (const order of unsettledOrders) {
+    for (const { order, remainingCents } of receivableOrders) {
       const ageDays = Math.max(0, Math.floor((now.getTime() - order.createdAt.getTime()) / msPerDay));
       const target = agingBuckets.find((b) => ageDays >= b.minDays && ageDays <= b.maxDays) || agingBuckets[0];
-      target.cents += toCents(order.totalAmount);
+      target.cents += remainingCents;
       target.count += 1;
     }
 
@@ -328,7 +370,7 @@ export async function GET(req: NextRequest) {
       );
       const refundOut = sumAmounts(
         completedScopedAfterSales
-          .filter((a) => a.createdAt >= bucket.start && a.createdAt <= bucket.end)
+          .filter((a) => a.updatedAt >= bucket.start && a.updatedAt <= bucket.end)
           .map((a) => a.refundAmount)
       );
       const poOut = sumAmounts(
@@ -408,12 +450,12 @@ export async function GET(req: NextRequest) {
       `所选周期内有效销售营收 ¥${totalRevenue.toLocaleString("zh-CN", { minimumFractionDigits: 2 })}，综合毛利率 ${grossMargin.toFixed(2)}%${
         topCategory ? `，核心贡献品类为「${topCategory.label}」（¥${topCategory.value.toLocaleString("zh-CN", { minimumFractionDigits: 2 })}）。` : "。"
       }`,
-      `当前待核销应收账款共 ${unsettledOrders.length} 笔、合计 ¥${receivableTotal.toLocaleString("zh-CN", { minimumFractionDigits: 2 })}${
+      `当前待核销应收账款（已扣减已完成退款）共 ${receivableOrders.length} 笔、合计 ¥${receivableTotal.toLocaleString("zh-CN", { minimumFractionDigits: 2 })}${
         overdueAr > 0
           ? `，其中 61 天以上高风险账龄 ¥${overdueAr.toLocaleString("zh-CN", { minimumFractionDigits: 2 })}，建议优先催收。`
           : "，账龄均在 60 天内，整体回款结构健康。"
       }`,
-      `本期实际已完成退款流出 ¥${completedRefund.toLocaleString("zh-CN", { minimumFractionDigits: 2 })}；另有待审核退款负债 ${pendingRefundCount} 笔（¥${pendingRefundAmount.toLocaleString("zh-CN", { minimumFractionDigits: 2 })}），尚未计入实际现金流出。`,
+      `本期已完成退款 ¥${completedRefund.toLocaleString("zh-CN", { minimumFractionDigits: 2 })}、已下单采购额 ¥${purchaseOutflow.toLocaleString("zh-CN", { minimumFractionDigits: 2 })}（采购单无付款状态字段，净现金流按已下单采购额估算）；另有待审核退款负债 ${pendingRefundCount} 笔（¥${pendingRefundAmount.toLocaleString("zh-CN", { minimumFractionDigits: 2 })}）。`,
       overBudgetExpenses.length > 0
         ? `费用预算预警：${overBudgetExpenses.map((e) => e.subject).join("、")}已超出 ${activePeriod} 预算，建议复核费用审批单。`
         : `${activePeriod} 账期三项期间费用实际执行 ${expenseActualTotal.toFixed(2)} 万元 / 预算 ${expenseBudgetTotal.toFixed(2)} 万元（执行率 ${safePercent(expenseActualTotal, expenseBudgetTotal).toFixed(1)}%），费用控制良好。`,
@@ -434,6 +476,7 @@ export async function GET(req: NextRequest) {
         receivableTotal,
         purchaseOutflow,
         netCashFlow,
+        cashFlowBasis: "已下单采购额估算（PurchaseOrder 暂未记录付款状态，净现金流非实付凭证）",
       },
       revenueCostTrend,
       revenueByCategory,
@@ -461,10 +504,10 @@ export async function GET(req: NextRequest) {
 }
 
 export async function PATCH(req: NextRequest) {
-  const __auth = await requireAuthAndPermission(req, ["finance:write", "finance:budget", "finance:*"]);
-  if (!__auth.ok) return __auth.response;
-
   try {
+    const authResult = await requireAuthAndPermission(req, ["finance:write", "finance:budget"]);
+    if (!authResult.ok) return authResult.response;
+
     const body = await req.json().catch(() => null);
     if (!body || typeof body !== "object") {
       return NextResponse.json({ error: "请求体格式无效，请提供 JSON 数据" }, { status: 400 });
@@ -579,10 +622,10 @@ export async function PATCH(req: NextRequest) {
 }
 
 export async function POST(req: NextRequest) {
-  const __auth = await requireAuthAndPermission(req, ["finance:write", "finance:budget", "finance:*"]);
-  if (!__auth.ok) return __auth.response;
-
   try {
+    const authResult = await requireAuthAndPermission(req, ["finance:write", "finance:budget"]);
+    if (!authResult.ok) return authResult.response;
+
     const body = await req.json().catch(() => null);
     if (!body || typeof body !== "object") {
       return NextResponse.json({ error: "请求体格式无效，请提供 JSON 数据" }, { status: 400 });

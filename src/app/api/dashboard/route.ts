@@ -1,8 +1,10 @@
-import { requireAuthAndPermission, USER_PUBLIC_SELECT } from "@/lib/auth";
 import { NextRequest, NextResponse } from "next/server";
 import { prisma } from "@/lib/prisma";
+import { requireAuthAndPermission } from "@/lib/auth";
 import {
+  buildCompletedRefundCentsByOrder,
   buildTimeBuckets,
+  computeOrderReceivableCents,
   fromCents,
   getRangeStartDate,
   parseTimeRange,
@@ -45,10 +47,16 @@ const PO_STATUS_TEXT: Record<string, { label: string; tone: PendingBusinessItem[
 };
 
 export async function GET(req: NextRequest) {
-  const __auth = await requireAuthAndPermission(req, ["dashboard:view", "dashboard:read", "dashboard:*"]);
-  if (!__auth.ok) return __auth.response;
-
   try {
+    const authResult = await requireAuthAndPermission(req, []);
+    if (!authResult.ok) return authResult.response;
+    if (authResult.auth.user.role === "BUYER") {
+      return NextResponse.json(
+        { error: "权限不足：买家账号不可访问后台经营看板", code: "FORBIDDEN" },
+        { status: 403 }
+      );
+    }
+
     const { searchParams } = new URL(req.url);
     const parsedRange = parseTimeRange(searchParams.get("range"));
     if (!parsedRange.valid) {
@@ -99,12 +107,13 @@ export async function GET(req: NextRequest) {
     const validScopedOrders = scopedOrders.filter((o) => o.status !== "CLOSED");
     const totalSales = sumAmounts(validScopedOrders.map((o) => o.totalAmount));
     const totalPurchase = sumAmounts(
-      scopedPOs.filter((p) => p.status !== "CLOSED").map((p) => p.amount)
+      scopedPOs.filter((p) => ["PURCHASING", "ARRIVED", "COMPLETED"].includes(p.status)).map((p) => p.amount)
     );
-    // 统一退款口径：仅 COMPLETED 计入已发生退款支出；PENDING 单独作为待审核负债/待办
-    const totalRefund = sumAmounts(
-      scopedAfterSales.filter((a) => a.status === "COMPLETED").map((a) => a.refundAmount)
+    // 统一退款口径：仅 COMPLETED 计入已发生退款支出（按退款审批完成时间 updatedAt 归属账期）；PENDING 单独作为待审核负债/待办
+    const completedScopedRefunds = afterSales.filter(
+      (a) => a.status === "COMPLETED" && a.updatedAt >= rangeStart
     );
+    const totalRefund = sumAmounts(completedScopedRefunds.map((a) => a.refundAmount));
     const pendingRefundAmount = sumAmounts(
       scopedAfterSales.filter((a) => a.status === "PENDING").map((a) => a.refundAmount)
     );
@@ -117,12 +126,17 @@ export async function GET(req: NextRequest) {
     }
     const inventoryAsset = fromCents(inventoryAssetCents);
 
-    // 真实应收账款：未完成且未关闭的销售订单待核销金额
-    const receivable = sumAmounts(
-      orders
-        .filter((o) => ORDER_PENDING_STATUSES.includes(o.status))
-        .map((o) => o.totalAmount)
-    );
+    // 真实应收账款：未完成且未关闭的销售订单扣除已完成退款后的剩余应收（整数分计算；待审退款不扣减）
+    const completedRefundCentsByOrder = buildCompletedRefundCentsByOrder(afterSales);
+    let receivableCents = 0;
+    for (const o of orders) {
+      if (!ORDER_PENDING_STATUSES.includes(o.status)) continue;
+      receivableCents += computeOrderReceivableCents(
+        o.totalAmount,
+        completedRefundCentsByOrder.get(o.id) || 0
+      );
+    }
+    const receivable = fromCents(receivableCents);
 
     // 计算时间范围内的真实毛利率（保留负值）
     let scopedCostCents = 0;

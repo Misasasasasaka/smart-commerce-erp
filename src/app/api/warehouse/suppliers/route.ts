@@ -1,15 +1,20 @@
-import { requireAuthAndPermission } from "@/lib/auth";
 import { NextRequest, NextResponse } from "next/server";
 import { prisma } from "@/lib/prisma";
+import { requireAuthAndPermission } from "@/lib/auth";
 import { formatNowLabel } from "@/app/api/warehouse/_shared";
 
 export const dynamic = "force-dynamic";
 
 export async function GET(req: NextRequest) {
-  const __auth = await requireAuthAndPermission(req, ["procurement:supplier", "procurement:order", "procurement:read", "procurement:*"]);
-  if (!__auth.ok) return __auth.response;
-
   try {
+    const gate = await requireAuthAndPermission(req, [
+      "procurement:supplier",
+      "procurement:receive",
+      "procurement:read",
+      "warehouse:inventory",
+    ]);
+    if (!gate.ok) return gate.response;
+
     const { searchParams } = new URL(req.url);
     const q = searchParams.get("q")?.trim() || "";
     const category = searchParams.get("category")?.trim() || "ALL";
@@ -89,10 +94,14 @@ export async function GET(req: NextRequest) {
 }
 
 export async function POST(req: NextRequest) {
-  const __auth = await requireAuthAndPermission(req, ["procurement:supplier", "procurement:write", "procurement:*"]);
-  if (!__auth.ok) return __auth.response;
-
   try {
+    const gate = await requireAuthAndPermission(req, [
+      "procurement:supplier",
+      "procurement:write",
+    ]);
+    if (!gate.ok) return gate.response;
+    const operator = gate.auth.user.nickname || gate.auth.user.username;
+
     const body = await req.json();
     const name = typeof body.name === "string" ? body.name.trim() : "";
     const category = typeof body.category === "string" ? body.category.trim() : "综合供应链";
@@ -140,7 +149,7 @@ export async function POST(req: NextRequest) {
         data: {
           type: "PURCHASE",
           title: "新增合作供应商",
-          detail: `供应商【${created.name}】（${created.category}）已入库建档`,
+          detail: `供应商【${created.name}】（${created.category}）已入库建档（操作人：${operator}）`,
           timeLabel: formatNowLabel(),
         },
       });
@@ -156,10 +165,14 @@ export async function POST(req: NextRequest) {
 }
 
 export async function PATCH(req: NextRequest) {
-  const __auth = await requireAuthAndPermission(req, ["procurement:supplier", "procurement:write", "procurement:*"]);
-  if (!__auth.ok) return __auth.response;
-
   try {
+    const gate = await requireAuthAndPermission(req, [
+      "procurement:supplier",
+      "procurement:write",
+    ]);
+    if (!gate.ok) return gate.response;
+    const operator = gate.auth.user.nickname || gate.auth.user.username;
+
     const body = await req.json();
     const id = typeof body.id === "string" ? body.id.trim() : "";
     if (!id) {
@@ -227,7 +240,7 @@ export async function PATCH(req: NextRequest) {
         data: {
           type: "PURCHASE",
           title: "更新供应商档案",
-          detail: `供应商【${updated.name}】资料已更新，准时率 ${updated.onTimeRate}%`,
+          detail: `供应商【${updated.name}】资料已更新，准时率 ${updated.onTimeRate}%（操作人：${operator}）`,
           timeLabel: formatNowLabel(),
         },
       });
@@ -243,10 +256,14 @@ export async function PATCH(req: NextRequest) {
 }
 
 export async function DELETE(req: NextRequest) {
-  const __auth = await requireAuthAndPermission(req, ["procurement:supplier", "procurement:write", "procurement:*"]);
-  if (!__auth.ok) return __auth.response;
-
   try {
+    const gate = await requireAuthAndPermission(req, [
+      "procurement:supplier",
+      "procurement:write",
+    ]);
+    if (!gate.ok) return gate.response;
+    const operator = gate.auth.user.nickname || gate.auth.user.username;
+
     const id = new URL(req.url).searchParams.get("id")?.trim() || "";
     if (!id) {
       return NextResponse.json({ error: "缺少供应商 ID" }, { status: 400 });
@@ -266,7 +283,17 @@ export async function DELETE(req: NextRequest) {
       );
     }
 
-    await prisma.supplier.delete({ where: { id } });
+    await prisma.$transaction(async (tx) => {
+      await tx.supplier.delete({ where: { id } });
+      await tx.activityLog.create({
+        data: {
+          type: "PURCHASE",
+          title: "删除供应商档案",
+          detail: `供应商【${existing.name}】已删除（操作人：${operator}）`,
+          timeLabel: formatNowLabel(),
+        },
+      });
+    });
     return NextResponse.json({ deletedId: id });
   } catch (err) {
     console.error("DELETE /api/warehouse/suppliers error:", err);

@@ -1,7 +1,7 @@
 import { USER_PUBLIC_SELECT } from "@/lib/auth";
 import { NextRequest, NextResponse } from "next/server";
 import { prisma } from "@/lib/prisma";
-import { requireSignedBuyerSession } from "../_lib/buyer-session";
+import { requireAuthAndPermission } from "@/lib/auth";
 
 export const dynamic = "force-dynamic";
 
@@ -54,11 +54,11 @@ export async function GET(req: NextRequest) {
 
 export async function POST(req: NextRequest) {
   try {
-    const sessionCheck = await requireSignedBuyerSession(req);
+    const sessionCheck = await requireAuthAndPermission(req, []);
     if (!sessionCheck.ok) {
       return sessionCheck.response;
     }
-    const buyer = sessionCheck.buyer;
+    const buyer = sessionCheck.auth.user;
 
     let body: Record<string, unknown>;
     try {

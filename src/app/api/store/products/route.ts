@@ -3,12 +3,36 @@ import { prisma } from "@/lib/prisma";
 
 export const dynamic = "force-dynamic";
 
+const PUBLIC_PRODUCT_SELECT = {
+  id: true,
+  skuCode: true,
+  name: true,
+  category: true,
+  brand: true,
+  spec: true,
+  price: true,
+  originalPrice: true,
+  stock: true,
+  unit: true,
+  totalSales: true,
+  imageEmoji: true,
+  description: true,
+  createdAt: true,
+} as const;
+
 export async function GET(req: NextRequest) {
   try {
     const { searchParams } = new URL(req.url);
     const idsParam = searchParams.get("ids")?.trim() || "";
 
-    // 购物车显式库存与上架状态核验模式（包含已下架、审核中、售罄或已删除商品）
+    const hiddenCategories = await prisma.category.findMany({
+      where: { status: "HIDDEN" },
+      select: { name: true },
+    });
+    const hiddenCategorySet = new Set(hiddenCategories.map((c) => c.name));
+    const hiddenCategoryList = Array.from(hiddenCategorySet);
+
+    // 购物车显式可购性核验模式：仅返回必要可购性状态，不暴露隐藏分类或内部审核/违规状态、成本与仓储字段
     if (idsParam) {
       const requestedIds = Array.from(
         new Set(
@@ -24,11 +48,11 @@ export async function GET(req: NextRequest) {
         select: {
           id: true,
           status: true,
+          category: true,
           stock: true,
           price: true,
           originalPrice: true,
           spec: true,
-          name: true,
         },
       });
       const foundMap = new Map(found.map((p) => [p.id, p]));
@@ -36,60 +60,49 @@ export async function GET(req: NextRequest) {
         string,
         {
           exists: boolean;
-          status: string;
+          available: boolean;
+          status: "ON_SALE" | "OUT_OF_STOCK" | "UNAVAILABLE";
           stock: number;
           price: number;
           originalPrice: number;
           spec: string;
-          available: boolean;
           reason?: string;
         }
       > = {};
 
       for (const id of requestedIds) {
         const p = foundMap.get(id);
-        if (!p) {
+        if (!p || p.status !== "ON_SALE" || hiddenCategorySet.has(p.category)) {
           availability[id] = {
-            exists: false,
-            status: "DELETED",
+            exists: Boolean(p && p.status === "ON_SALE" && !hiddenCategorySet.has(p.category)),
+            available: false,
+            status: "UNAVAILABLE",
             stock: 0,
             price: 0,
             originalPrice: 0,
             spec: "",
-            available: false,
-            reason: "商品已失效或删除",
-          };
-        } else if (p.status !== "ON_SALE") {
-          availability[id] = {
-            exists: true,
-            status: p.status,
-            stock: 0,
-            price: p.price,
-            originalPrice: p.originalPrice,
-            spec: p.spec,
-            available: false,
-            reason: "商品已下架",
+            reason: "商品已下架或暂不可购",
           };
         } else if (p.stock <= 0) {
           availability[id] = {
             exists: true,
-            status: p.status,
+            available: false,
+            status: "OUT_OF_STOCK",
             stock: 0,
             price: p.price,
             originalPrice: p.originalPrice,
             spec: p.spec,
-            available: false,
             reason: "商品已售罄",
           };
         } else {
           availability[id] = {
             exists: true,
-            status: p.status,
+            available: true,
+            status: "ON_SALE",
             stock: p.stock,
             price: p.price,
             originalPrice: p.originalPrice,
             spec: p.spec,
-            available: true,
           };
         }
       }
@@ -102,7 +115,16 @@ export async function GET(req: NextRequest) {
     const sort = searchParams.get("sort")?.trim() || "sales_desc";
     const inStockOnly = searchParams.get("inStockOnly") === "true";
 
-    const where: Record<string, unknown> = { status: "ON_SALE" };
+    const isHiddenRequested = category !== "ALL" && hiddenCategorySet.has(category);
+
+    const visibleBaseWhere: Record<string, unknown> = {
+      status: "ON_SALE",
+      ...(hiddenCategoryList.length > 0
+        ? { category: { notIn: hiddenCategoryList } }
+        : {}),
+    };
+
+    const where: Record<string, unknown> = { ...visibleBaseWhere };
     if (category && category !== "ALL") {
       where.category = category;
     }
@@ -119,20 +141,29 @@ export async function GET(req: NextRequest) {
       ];
     }
 
-    const [filteredProducts, allOnSale, activeCategories, campaigns, reviewAgg] =
+    const [filteredProducts, allVisibleOnSale, activeCategories, campaigns, reviewAgg] =
       await Promise.all([
-        prisma.product.findMany({ where }),
+        isHiddenRequested
+          ? Promise.resolve([])
+          : prisma.product.findMany({ where, select: PUBLIC_PRODUCT_SELECT }),
         prisma.product.findMany({
-          where: { status: "ON_SALE" },
-          select: { id: true, category: true, stock: true, safetyStock: true },
+          where: visibleBaseWhere,
+          select: { id: true, category: true, stock: true },
         }),
         prisma.category.findMany({
           where: { status: "ACTIVE" },
           orderBy: { sortOrder: "asc" },
+          select: { name: true },
         }),
         prisma.campaign.findMany({
           where: { status: "进行中" },
           orderBy: { progress: "desc" },
+          select: {
+            id: true,
+            name: true,
+            dateRange: true,
+            status: true,
+          },
         }),
         prisma.review.groupBy({
           by: ["productId"],
@@ -157,6 +188,7 @@ export async function GET(req: NextRequest) {
           : null;
       return {
         ...p,
+        status: "ON_SALE" as const,
         reviewCount: stats.reviewCount,
         avgRating: stats.avgRating,
         discountRate,
@@ -183,8 +215,10 @@ export async function GET(req: NextRequest) {
     });
 
     const catCountMap = new Map<string, number>();
-    for (const p of allOnSale) {
-      catCountMap.set(p.category, (catCountMap.get(p.category) || 0) + 1);
+    for (const p of allVisibleOnSale) {
+      if (!hiddenCategorySet.has(p.category)) {
+        catCountMap.set(p.category, (catCountMap.get(p.category) || 0) + 1);
+      }
     }
 
     const orderedCatNames: string[] = [];
@@ -194,7 +228,7 @@ export async function GET(req: NextRequest) {
       }
     }
     for (const name of Array.from(catCountMap.keys())) {
-      if (!orderedCatNames.includes(name)) {
+      if (!orderedCatNames.includes(name) && !hiddenCategorySet.has(name)) {
         orderedCatNames.push(name);
       }
     }
@@ -209,9 +243,8 @@ export async function GET(req: NextRequest) {
       categories,
       campaigns,
       summary: {
-        totalOnSale: allOnSale.length,
-        inStockCount: allOnSale.filter((p) => p.stock > 0).length,
-        lowStockCount: allOnSale.filter((p) => p.stock > 0 && p.stock < p.safetyStock).length,
+        totalOnSale: allVisibleOnSale.length,
+        inStockCount: allVisibleOnSale.filter((p) => p.stock > 0).length,
       },
     });
   } catch {

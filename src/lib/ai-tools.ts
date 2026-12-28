@@ -282,7 +282,7 @@ export function detectRequiredChatPermissions(question: string): ChatPermissionR
   if (q.includes("库存") || q.includes("补货") || q.includes("缺货") || q.includes("预警") || q.includes("仓库")) {
     return {
       moduleLabel: "仓储与库存预警",
-      requiredPermissions: ["warehouse:stock", "warehouse:ledger", "warehouse:shipment", "procurement:order"],
+      requiredPermissions: ["warehouse:stock", "warehouse:ledger", "procurement:order", "ai:action"],
     };
   }
 
@@ -341,7 +341,6 @@ export async function collectScopedBusinessSnapshot(
     "warehouse:ledger",
     "procurement:order",
     "ai:action",
-    "warehouse:shipment",
   ]);
   const canCatalog = hasAnyRequiredPermission(permissions, [
     "catalog:product",
@@ -382,6 +381,7 @@ export async function collectScopedBusinessSnapshot(
               safetyStock: true,
               unit: true,
               warehouse: true,
+              status: true,
               totalSales: true,
               imageEmoji: true,
               description: true,
@@ -473,10 +473,10 @@ export async function collectScopedBusinessSnapshot(
       : undefined,
     budgetSummary,
     topProducts: canCatalog
-      ? [
-          ...products.filter((p) => p.stock > 0).slice(0, 5),
-          ...products.filter((p) => p.stock <= 0).slice(0, 3),
-        ].slice(0, 8).map((p) => ({
+      ? products
+          .filter((p) => p.status === "ON_SALE" && p.stock > 0)
+          .slice(0, 5)
+          .map((p) => ({
           id: p.id,
           skuCode: p.skuCode,
           name: p.name,
@@ -548,10 +548,15 @@ export function buildRestockDraftAction(
 
   const expectedDate = getExpectedDeliveryDate(7);
   const items: PurchaseOrderDraftItem[] = [];
+  const MAX_RESTOCK_QTY_PER_ITEM = 100000;
   for (const p of snapshot.lowStockProducts.slice(0, 6)) {
     const unitCostCents = parseExactCents(p.costPrice);
     if (unitCostCents === null) continue;
-    const totalCents = unitCostCents * p.suggestedRestock;
+    const clampedQuantity = Math.min(
+      Math.max(1, Math.trunc(p.suggestedRestock)),
+      MAX_RESTOCK_QTY_PER_ITEM
+    );
+    const totalCents = unitCostCents * clampedQuantity;
     if (!Number.isSafeInteger(totalCents) || totalCents <= 0) continue;
     const supplier = matchSupplierForCategory(p.category, snapshot.suppliers) || snapshot.suppliers[0];
     items.push({
@@ -561,7 +566,7 @@ export function buildRestockDraftAction(
       warehouse: p.warehouse,
       currentStock: p.stock,
       safetyStock: p.safetyStock,
-      quantity: p.suggestedRestock,
+      quantity: clampedQuantity,
       unit: p.unit || "件",
       unitCost: unitCostCents / 100,
       estimatedAmount: totalCents / 100,
@@ -660,6 +665,11 @@ export function buildLocalAiReply(
 
   // 2. 库存与补货分析
   if (q.includes("库存") || q.includes("补货") || q.includes("缺货") || q.includes("预警")) {
+    if (!snapshot.authorizedModules.includes("warehouse")) {
+      return {
+        answer: "当前账号未获授权查看仓储库存数据，无法评估库存健康状态。",
+      };
+    }
     const lines = snapshot.lowStockProducts.map(
       (p, idx) =>
         `${idx + 1}. **${p.name}**（${p.warehouse}）：当前库存 ${p.stock}，安全线 ${p.safetyStock}，建议补货 **${p.suggestedRestock} ${p.unit}**`
@@ -812,19 +822,24 @@ export function buildLocalAiReply(
     };
   }
 
-  // 9. 热销商品分析
+  // 9. 热销商品分析（先筛选 ON_SALE 且 stock > 0 再取销量排行，绝不因前 5 售罄而误报无在售）
   if (q.includes("推荐") || q.includes("导购") || q.includes("买什么") || q.includes("好物") || q.includes("热销") || q.includes("商品")) {
-    const recs = snapshot.topProducts
-      .filter((p) => p.stock > 0)
+    if (!snapshot.authorizedModules.includes("catalog")) {
+      return {
+        answer: "当前账号缺少商品目录读取权限，无法查询在售商品推荐。",
+      };
+    }
+    const inStockTop = snapshot.topProducts.filter((p) => p.stock > 0);
+    const recs = inStockTop
       .slice(0, 4)
       .map(
         (p, i) =>
-          `${i + 1}. ${p.imageEmoji} **${p.name}**（${formatCurrency(p.price)} · 累计销量 ${p.totalSales.toLocaleString()}）：${p.description}`
+          `${i + 1}. ${p.imageEmoji} **${p.name}**（${formatCurrency(p.price)} · 累计销量 ${p.totalSales.toLocaleString()} · 库存 ${p.stock}）：${p.description}`
       )
       .join("\n");
     return {
-      answer: `当前商品中心销量领先的现货商品：\n\n${recs || "暂无在售商品。"}\n\n如需生成对应卖点文案或按库存排查，请直接告诉我。`,
-      cards: snapshot.topProducts.slice(0, 3).map((p) => ({
+      answer: `当前商品中心销量领先的现货商品：\n\n${recs || "当前暂无库存充足的在售商品。"}\n\n如需生成对应卖点文案或按库存排查，请直接告诉我。`,
+      cards: inStockTop.slice(0, 3).map((p) => ({
         label: p.name,
         value: formatCurrency(p.price, false),
         hint: `销量 ${p.totalSales} · 库存 ${p.stock}`,

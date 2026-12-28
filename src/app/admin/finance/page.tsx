@@ -127,7 +127,7 @@ const LEDGER_TABS: Array<{ value: LedgerType; label: string }> = [
   { value: "ALL", label: "全部流水" },
   { value: "INCOME", label: "销售收款" },
   { value: "REFUND", label: "售后退款" },
-  { value: "PURCHASE", label: "采购支出" },
+  { value: "PURCHASE", label: "已下单采购" },
 ];
 
 function getCurrentLocalPeriod(): string {
@@ -196,6 +196,7 @@ export default function AdminFinancePage() {
   const [editActualVal, setEditActualVal] = useState("");
   const [savingBudget, setSavingBudget] = useState(false);
   const editOpKeyRef = useRef<string | null>(null);
+  const editingIdRef = useRef<string | null>(null);
 
   // 新增预算科目表单状态（明确当前/用户选择的账期，不取数据库第一条）
   const [showAddBudget, setShowAddBudget] = useState(false);
@@ -266,6 +267,8 @@ export default function AdminFinancePage() {
   }, [range, ledgerType, appliedSearch, loadFinance]);
 
   const startEditBudget = (row: BudgetRow) => {
+    if (savingBudget) return;
+    editingIdRef.current = row.id;
     setEditingId(row.id);
     setEditBudgetVal(row.budgetAmt.toFixed(2));
     setEditActualVal(row.actualAmt.toFixed(2));
@@ -274,6 +277,7 @@ export default function AdminFinancePage() {
   };
 
   const cancelEditBudget = () => {
+    editingIdRef.current = null;
     setEditingId(null);
     setEditBudgetVal("");
     setEditActualVal("");
@@ -325,7 +329,9 @@ export default function AdminFinancePage() {
       if (!res.ok) {
         throw new Error(json?.error || "保存预算失败");
       }
-      cancelEditBudget();
+      if (editingIdRef.current === row.id) {
+        cancelEditBudget();
+      }
       showToast(
         "success",
         json.deduplicated
@@ -457,7 +463,7 @@ export default function AdminFinancePage() {
         <div>
           <h2 className="text-xl font-bold text-[var(--el-text-color-primary)]">财务中心与经营分析</h2>
           <p className="text-xs text-[var(--el-text-color-secondary)] mt-1">
-            实时聚合销售收款、已完成退款流出、采购支出与预算执行数据
+            实时聚合销售收款、已完成退款、已下单采购额估算与预算执行数据
             {data?.updatedAt ? ` · 更新于 ${formatDateTime(data.updatedAt)}` : ""}
           </p>
         </div>
@@ -584,7 +590,7 @@ export default function AdminFinancePage() {
         </div>
 
         <div className="saas-card p-4">
-          <div className="text-xs text-[var(--el-text-color-secondary)]">经营净现金流 ({rangeLabel})</div>
+          <div className="text-xs text-[var(--el-text-color-secondary)]">估算净现金流 ({rangeLabel})</div>
           <div
             className={`text-xl font-bold mt-1 ${
               (data?.summary.netCashFlow ?? 0) >= 0
@@ -595,7 +601,7 @@ export default function AdminFinancePage() {
             {data ? formatCurrency(data.summary.netCashFlow) : "—"}
           </div>
           <div className="text-xs text-[var(--el-text-color-secondary)] mt-1">
-            已退 {data ? formatCurrency(data.summary.completedRefund, false) : "—"} · 采购{" "}
+            已退 {data ? formatCurrency(data.summary.completedRefund, false) : "—"} · 已下单采购{" "}
             {data ? formatCurrency(data.summary.purchaseOutflow, false) : "—"}
           </div>
         </div>
@@ -685,7 +691,7 @@ export default function AdminFinancePage() {
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-5">
         <div className="saas-card p-5 lg:col-span-5">
           <h3 className="text-sm font-semibold text-[var(--el-text-color-primary)] mb-3">
-            现金流趋势 ({rangeLabel})
+            估计现金流趋势 ({rangeLabel} · 按已下单采购额估算)
           </h3>
           <CashFlowMultiLineChart
             data={data?.cashFlowTrend || []}
@@ -995,8 +1001,9 @@ export default function AdminFinancePage() {
                       ) : (
                         <button
                           type="button"
+                          disabled={savingBudget}
                           onClick={() => startEditBudget(b)}
-                          className="inline-flex items-center gap-1 text-[#1677ff] hover:underline font-medium"
+                          className="inline-flex items-center gap-1 text-[#1677ff] hover:underline font-medium disabled:opacity-40 disabled:cursor-not-allowed"
                         >
                           <Edit3 className="w-3 h-3" />
                           编辑
@@ -1017,7 +1024,7 @@ export default function AdminFinancePage() {
           <div className="flex items-center gap-2">
             <FileSpreadsheet className="w-4 h-4 text-[#1677ff]" />
             <h3 className="text-sm font-semibold text-[var(--el-text-color-primary)]">
-              交易流水明细（实收 Order / 已完成退款 / 采购支出）
+              交易流水明细（有效订单 / 已完成退款 / 已下单采购额估算）
             </h3>
           </div>
 
@@ -1026,7 +1033,7 @@ export default function AdminFinancePage() {
               收入：{data ? formatCurrency(data.ledgerSummary.totalIn) : "—"}
             </span>
             <span className="px-2.5 py-1 rounded-md bg-rose-500/15 text-rose-500 font-medium">
-              实付支出：{data ? formatCurrency(data.ledgerSummary.totalOut) : "—"}
+              估算流出：{data ? formatCurrency(data.ledgerSummary.totalOut) : "—"}
             </span>
             <span className="px-2.5 py-1 rounded-md bg-[var(--el-fill-color-light)] text-[var(--el-text-color-primary)] font-semibold">
               净额：{data ? formatCurrency(data.ledgerSummary.netAmount) : "—"}

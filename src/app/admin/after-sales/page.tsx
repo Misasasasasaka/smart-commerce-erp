@@ -1,6 +1,6 @@
 "use client";
 
-import React, { useCallback, useEffect, useState } from "react";
+import React, { useCallback, useEffect, useRef, useState } from "react";
 import {
   AlertCircle,
   CheckCircle2,
@@ -62,14 +62,24 @@ export default function AdminAfterSalesPage() {
   const [q, setQ] = useState("");
 
   const [loading, setLoading] = useState(true);
+  const [loadError, setLoadError] = useState<string | null>(null);
   const [submitting, setSubmitting] = useState(false);
   const [feedback, setFeedback] = useState<{ type: "success" | "error"; text: string } | null>(null);
 
-  // 审核详情弹窗
+  // 审核详情弹窗（AI 建议按 refundId + requestToken 严格绑定，切换或关闭后丢弃旧异步响应）
   const [activeItem, setActiveItem] = useState<AfterSaleRow | null>(null);
   const [auditNote, setAuditNote] = useState("");
   const [aiLoading, setAiLoading] = useState(false);
-  const [aiAdvice, setAiAdvice] = useState<string | null>(null);
+  const [aiAdviceByRefundId, setAiAdviceByRefundId] = useState<Record<string, string>>({});
+  const activeRefundIdRef = useRef<string | null>(null);
+  const aiAdviceTokenRef = useRef<number>(0);
+
+  const closeModal = useCallback(() => {
+    aiAdviceTokenRef.current += 1;
+    activeRefundIdRef.current = null;
+    setActiveItem(null);
+    setAiLoading(false);
+  }, []);
 
   const showToast = useCallback((type: "success" | "error", text: string) => {
     setFeedback({ type, text });
@@ -80,6 +90,7 @@ export default function AdminAfterSalesPage() {
 
   const load = useCallback(async () => {
     setLoading(true);
+    setLoadError(null);
     try {
       const params = new URLSearchParams();
       if (status !== "ALL") params.set("status", status);
@@ -88,13 +99,16 @@ export default function AdminAfterSalesPage() {
       const res = await fetch(`/api/after-sales${params.toString() ? `?${params.toString()}` : ""}`);
       const data = await res.json();
       if (!res.ok) {
-        showToast("error", data.error || "加载售后列表失败");
+        const msg = data.error || "加载售后列表失败";
+        setLoadError(msg);
+        showToast("error", msg);
         return;
       }
       setItems(data.items || []);
       setSummary(data.summary || { totalCount: 0, totalAmount: 0, refundedAmount: 0 });
       setCounts(data.counts || {});
     } catch {
+      setLoadError("网络异常，无法加载售后数据");
       showToast("error", "网络异常，无法加载售后数据");
     } finally {
       setLoading(false);
@@ -106,9 +120,11 @@ export default function AdminAfterSalesPage() {
   }, [load]);
 
   function openModal(item: AfterSaleRow) {
+    aiAdviceTokenRef.current += 1;
+    activeRefundIdRef.current = item.id;
     setActiveItem(item);
     setAuditNote("");
-    setAiAdvice(null);
+    setAiLoading(false);
   }
 
   async function handleAudit(id: string, nextStatus: "COMPLETED" | "REJECTED", note?: string) {
@@ -142,7 +158,7 @@ export default function AdminAfterSalesPage() {
         showToast("success", "已驳回该售后申请");
       }
 
-      setActiveItem(null);
+      closeModal();
       await load();
     } catch {
       showToast("error", "网络异常，审核请求未完成");
@@ -152,8 +168,20 @@ export default function AdminAfterSalesPage() {
   }
 
   async function requestAiAdvice(item: AfterSaleRow) {
+    const targetRefundId = item.id;
+    const requestToken = ++aiAdviceTokenRef.current;
+    activeRefundIdRef.current = targetRefundId;
     setAiLoading(true);
-    setAiAdvice(null);
+    setAiAdviceByRefundId((prev) => {
+      const next = { ...prev };
+      delete next[targetRefundId];
+      return next;
+    });
+
+    const isStillCurrent = () =>
+      aiAdviceTokenRef.current === requestToken &&
+      activeRefundIdRef.current === targetRefundId;
+
     try {
       const prompt = `请针对售后退款单 ${item.refundNo}（订单号 ${item.order.orderNo}，商品 ${item.productName} ${item.spec} × ${item.quantity}，退款金额 ¥${item.refundAmount}，类型：${
         item.refundType === "RETURN_REFUND" ? "退货退款" : "仅退款"
@@ -164,15 +192,23 @@ export default function AdminAfterSalesPage() {
         body: JSON.stringify({ message: prompt, pageContext: "售后管理" }),
       });
       const data = await res.json();
-      if (!res.ok) {
-        setAiAdvice(data.error || "暂时无法获取 AI 审核建议");
-        return;
-      }
-      setAiAdvice(data.reply || "建议核实物流签收与商品完好度后再决定同意或驳回。");
+      if (!isStillCurrent()) return;
+
+      const replyText = !res.ok
+        ? data.error || "暂时无法获取 AI 审核建议"
+        : data.reply || "建议核实物流签收与商品完好度后再决定同意或驳回。";
+
+      setAiAdviceByRefundId((prev) => ({ ...prev, [targetRefundId]: replyText }));
     } catch {
-      setAiAdvice("AI 服务请求失败，请稍后重试。");
+      if (!isStillCurrent()) return;
+      setAiAdviceByRefundId((prev) => ({
+        ...prev,
+        [targetRefundId]: "AI 服务请求失败，请稍后重试。",
+      }));
     } finally {
-      setAiLoading(false);
+      if (aiAdviceTokenRef.current === requestToken) {
+        setAiLoading(false);
+      }
     }
   }
 
@@ -329,6 +365,19 @@ export default function AdminAfterSalesPage() {
                     正在加载售后数据...
                   </td>
                 </tr>
+              ) : loadError && items.length === 0 ? (
+                <tr>
+                  <td colSpan={8} className="p-8 text-center space-y-2">
+                    <div className="text-rose-600 [html.dark_&]:text-rose-400">{loadError}</div>
+                    <button
+                      type="button"
+                      onClick={load}
+                      className="px-3 py-1 rounded-lg border border-[var(--el-border-color-light)] text-xs text-[var(--el-text-color-regular)] hover:border-[#409eff] hover:text-[#409eff]"
+                    >
+                      重新加载
+                    </button>
+                  </td>
+                </tr>
               ) : items.length === 0 ? (
                 <tr>
                   <td colSpan={8} className="p-8 text-center text-[var(--el-text-color-secondary)]">
@@ -412,7 +461,7 @@ export default function AdminAfterSalesPage() {
       {activeItem && (
         <div
           className="fixed inset-0 z-50 bg-slate-900/50 backdrop-blur-[1px] flex items-center justify-center p-4"
-          onClick={() => setActiveItem(null)}
+          onClick={closeModal}
         >
           <div
             className="w-full max-w-xl rounded-2xl bg-[var(--el-bg-color)] text-[var(--el-text-color-primary)] border border-[var(--el-border-color-light)] shadow-2xl overflow-hidden flex flex-col max-h-[90vh]"
@@ -437,7 +486,7 @@ export default function AdminAfterSalesPage() {
               </div>
               <button
                 type="button"
-                onClick={() => setActiveItem(null)}
+                onClick={closeModal}
                 className="p-1.5 rounded-lg text-[var(--el-text-color-secondary)] hover:bg-[var(--el-fill-color-light)]"
               >
                 <X className="w-5 h-5" />
@@ -466,8 +515,8 @@ export default function AdminAfterSalesPage() {
               </div>
 
               <div className="p-3.5 rounded-xl border border-[var(--el-border-color-light)] space-y-2">
-                <div className="flex items-center justify-between">
-                  <span className="font-semibold">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <span className="font-semibold break-words">
                     {activeItem.productName}（{activeItem.spec}）× {activeItem.quantity}
                   </span>
                   <span className="px-2 py-0.5 rounded bg-[var(--el-color-primary-light-9)] text-[#409eff]">
@@ -520,9 +569,9 @@ export default function AdminAfterSalesPage() {
                     {aiLoading ? "正在生成 AI 审核建议..." : "AI 审核建议"}
                   </button>
                 </div>
-                {aiAdvice && (
+                {aiAdviceByRefundId[activeItem.id] && (
                   <div className="p-3 rounded-xl border border-[var(--el-color-primary-light-5)] bg-[var(--el-color-primary-light-9)] text-[var(--el-text-color-primary)] whitespace-pre-wrap leading-relaxed">
-                    {aiAdvice}
+                    {aiAdviceByRefundId[activeItem.id]}
                   </div>
                 )}
               </div>
@@ -574,7 +623,7 @@ export default function AdminAfterSalesPage() {
               )}
               <button
                 type="button"
-                onClick={() => setActiveItem(null)}
+                onClick={closeModal}
                 className="px-4 py-1.5 rounded-lg border border-[var(--el-border-color-light)] text-xs text-[var(--el-text-color-regular)] hover:bg-[var(--el-fill-color-light)]"
               >
                 关闭

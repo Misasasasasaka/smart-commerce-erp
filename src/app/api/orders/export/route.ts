@@ -1,6 +1,6 @@
-import { requireAuthAndPermission } from "@/lib/auth";
 import { NextRequest, NextResponse } from "next/server";
 import { prisma } from "@/lib/prisma";
+import { requireAuthAndPermission } from "@/lib/auth";
 
 const STATUS_LABEL: Record<string, string> = {
   PENDING_AUDIT: "待审核",
@@ -24,10 +24,10 @@ function escapeCsvCell(value: unknown): string {
 }
 
 export async function GET(req: NextRequest) {
-  const __auth = await requireAuthAndPermission(req, ["trade:order", "orders:read", "orders:*"]);
-  if (!__auth.ok) return __auth.response;
-
   try {
+    const authResult = await requireAuthAndPermission(req, ["trade:order"]);
+    if (!authResult.ok) return authResult.response;
+
     const { searchParams } = new URL(req.url);
     const status = searchParams.get("status") || "ALL";
     const channel = searchParams.get("channel") || "ALL";

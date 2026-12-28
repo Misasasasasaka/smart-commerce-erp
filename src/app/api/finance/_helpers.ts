@@ -187,3 +187,28 @@ export function formatNowTimeLabel(now = new Date()): string {
   const mm = String(now.getMinutes()).padStart(2, "0");
   return `今天 ${hh}:${mm}`;
 }
+/**
+ * 汇总每笔订单已完成的退款总额（单位：整数分）。
+ * 仅统计 status === "COMPLETED" 的售后退款；PENDING（待审核）与 REJECTED 不扣减应收账款。
+ */
+export function buildCompletedRefundCentsByOrder(
+  afterSales: ReadonlyArray<{ orderId: string; status: string; refundAmount: number }>
+): Map<string, number> {
+  const map = new Map<string, number>();
+  for (const a of afterSales) {
+    if (a.status !== "COMPLETED") continue;
+    const cents = Math.max(0, toCents(a.refundAmount));
+    map.set(a.orderId, (map.get(a.orderId) || 0) + cents);
+  }
+  return map;
+}
+
+/**
+ * 计算单笔未完成订单扣除已完成退款后的剩余应收金额（单位：整数分，下限为 0）。
+ */
+export function computeOrderReceivableCents(
+  orderTotalAmount: number,
+  completedRefundCents: number
+): number {
+  return Math.max(0, toCents(orderTotalAmount) - Math.max(0, completedRefundCents));
+}

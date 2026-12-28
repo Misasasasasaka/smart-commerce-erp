@@ -1,6 +1,6 @@
-import { requireAuthAndPermission } from "@/lib/auth";
 import { NextRequest, NextResponse } from "next/server";
 import { prisma } from "@/lib/prisma";
+import { requireAuthAndPermission } from "@/lib/auth";
 
 export type MemberTierKey = "GOLD" | "SILVER" | "NORMAL";
 
@@ -18,10 +18,10 @@ function resolveMemberTier(totalSpent: number): {
 }
 
 export async function GET(req: NextRequest) {
-  const __auth = await requireAuthAndPermission(req, ["trade:member", "trade:read", "trade:*"]);
-  if (!__auth.ok) return __auth.response;
-
   try {
+    const authResult = await requireAuthAndPermission(req, ["trade:member"]);
+    if (!authResult.ok) return authResult.response;
+
     const { searchParams } = new URL(req.url);
     const q = searchParams.get("q")?.trim().toLowerCase() || "";
     const tierFilter = searchParams.get("tier") || "ALL";

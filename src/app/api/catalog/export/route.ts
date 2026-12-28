@@ -32,8 +32,8 @@ export async function GET(req: NextRequest) {
 
   const requiredPermissions =
     type === "campaigns"
-      ? ["content:export", "content:read", "content:write"]
-      : ["catalog:export", "catalog:read", "catalog:write"];
+      ? ["content:export", "content:read", "content:write", "content:*"]
+      : ["catalog:export", "catalog:read", "catalog:write", "catalog:*"];
 
   const auth = await requireCatalogAuth(req, requiredPermissions);
   if (!auth.ok) return auth.response;

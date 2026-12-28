@@ -47,6 +47,7 @@ export default function AdminReviewsPage() {
   const [q, setQ] = useState("");
 
   const [loading, setLoading] = useState(true);
+  const [loadError, setLoadError] = useState<string | null>(null);
   const [submitting, setSubmitting] = useState(false);
   const [aiGeneratingId, setAiGeneratingId] = useState<string | null>(null);
   const [editingId, setEditingId] = useState<string | null>(null);
@@ -83,6 +84,7 @@ export default function AdminReviewsPage() {
 
   const load = useCallback(async () => {
     setLoading(true);
+    setLoadError(null);
     try {
       const params = new URLSearchParams();
       if (rating !== "ALL") params.set("rating", rating);
@@ -91,7 +93,9 @@ export default function AdminReviewsPage() {
       const res = await fetch(`/api/trade/reviews?${params.toString()}`);
       const data = await res.json();
       if (!res.ok) {
-        showToast("error", data.error || "加载评价失败");
+        const msg = data.error || "加载评价失败";
+        setLoadError(msg);
+        showToast("error", msg);
         return;
       }
       setItems(data.items || []);
@@ -105,6 +109,7 @@ export default function AdminReviewsPage() {
         }
       );
     } catch {
+      setLoadError("网络异常，无法加载评价数据");
       showToast("error", "网络异常，无法加载评价数据");
     } finally {
       setLoading(false);
@@ -317,7 +322,7 @@ export default function AdminReviewsPage() {
             <option value="1">1 星差评</option>
           </select>
 
-          <div className="flex gap-1.5">
+          <div className="flex flex-wrap gap-1.5">
             {[
               { key: "ALL", label: `全部 (${summary.totalCount})` },
               { key: "UNREPLIED", label: `待回复 (${summary.unrepliedCount})` },
@@ -343,6 +348,17 @@ export default function AdminReviewsPage() {
         {loading ? (
           <div className="py-12 text-center text-xs text-[var(--el-text-color-secondary)]">
             正在加载评价列表...
+          </div>
+        ) : loadError && items.length === 0 ? (
+          <div className="py-12 text-center text-xs space-y-2">
+            <div className="text-rose-600 [html.dark_&]:text-rose-400">{loadError}</div>
+            <button
+              type="button"
+              onClick={load}
+              className="px-3 py-1 rounded-lg border border-[var(--el-border-color-light)] text-xs text-[var(--el-text-color-regular)] hover:border-[#409eff] hover:text-[#409eff]"
+            >
+              重新加载
+            </button>
           </div>
         ) : items.length === 0 ? (
           <div className="py-12 text-center text-xs text-[var(--el-text-color-secondary)]">
@@ -438,8 +454,8 @@ export default function AdminReviewsPage() {
                       </div>
                     </div>
                   ) : r.reply ? (
-                    <div className="p-3 rounded-lg bg-[var(--el-color-primary-light-9)] border border-[var(--el-color-primary-light-5)]/60 text-xs text-[var(--el-text-color-regular)] flex items-start justify-between gap-3">
-                      <div>
+                    <div className="p-3 rounded-lg bg-[var(--el-color-primary-light-9)] border border-[var(--el-color-primary-light-5)]/60 text-xs text-[var(--el-text-color-regular)] flex flex-col sm:flex-row sm:items-start justify-between gap-2.5">
+                      <div className="min-w-0 break-words">
                         <span className="font-semibold text-[#409eff]">商家回复：</span>
                         {r.reply}
                       </div>

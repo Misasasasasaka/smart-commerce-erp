@@ -1,6 +1,6 @@
-import { requireAuthAndPermission } from "@/lib/auth";
 import { NextRequest, NextResponse } from "next/server";
 import { prisma } from "@/lib/prisma";
+import { requireAuthAndPermission } from "@/lib/auth";
 
 function resolveMemberTier(totalSpent: number) {
   if (totalSpent >= 10000) {
@@ -13,13 +13,13 @@ function resolveMemberTier(totalSpent: number) {
 }
 
 export async function GET(
-  _req: NextRequest,
+  req: NextRequest,
   context: { params: { id: string } }
 ) {
-  const __auth = await requireAuthAndPermission(_req, ["trade:member", "trade:read", "trade:*"]);
-  if (!__auth.ok) return __auth.response;
-
   try {
+    const authResult = await requireAuthAndPermission(req, ["trade:member"]);
+    if (!authResult.ok) return authResult.response;
+
     const id = context.params.id;
     const member = await prisma.user.findUnique({
       where: { id },

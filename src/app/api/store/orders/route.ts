@@ -1,16 +1,16 @@
 import { NextRequest, NextResponse } from "next/server";
 import { prisma } from "@/lib/prisma";
-import { requireSignedBuyerSession } from "../_lib/buyer-session";
+import { requireAuthAndPermission } from "@/lib/auth";
 
 export const dynamic = "force-dynamic";
 
 export async function GET(req: NextRequest) {
   try {
-    const sessionCheck = await requireSignedBuyerSession(req);
+    const sessionCheck = await requireAuthAndPermission(req, []);
     if (!sessionCheck.ok) {
       return sessionCheck.response;
     }
-    const buyer = sessionCheck.buyer;
+    const buyer = sessionCheck.auth.user;
 
     const { searchParams } = new URL(req.url);
     const status = searchParams.get("status")?.trim() || "ALL";
@@ -37,7 +37,7 @@ export async function GET(req: NextRequest) {
           items: {
             include: {
               product: {
-                select: { id: true, imageEmoji: true, skuCode: true, status: true },
+                select: { id: true, imageEmoji: true, skuCode: true },
               },
             },
           },
@@ -123,6 +123,7 @@ export async function GET(req: NextRequest) {
     }));
 
     return NextResponse.json({
+      buyerId: buyer.id,
       orders: enrichedOrders,
       counts,
       buyer: {
@@ -133,6 +134,6 @@ export async function GET(req: NextRequest) {
       },
     });
   } catch {
-    return NextResponse.json({ error: "加载买家订单列表失败，请稍后重试" }, { status: 500 });
+    return NextResponse.json({ error: "加载订单列表失败，请稍后重试" }, { status: 500 });
   }
 }

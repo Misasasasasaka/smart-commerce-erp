@@ -1,12 +1,12 @@
-import { requireAuthAndPermission } from "@/lib/auth";
 import { NextRequest, NextResponse } from "next/server";
 import { prisma } from "@/lib/prisma";
+import { requireAuthAndPermission } from "@/lib/auth";
 
 export async function GET(req: NextRequest) {
-  const __auth = await requireAuthAndPermission(req, ["trade:review", "trade:read", "trade:*"]);
-  if (!__auth.ok) return __auth.response;
-
   try {
+    const authResult = await requireAuthAndPermission(req, ["trade:review"]);
+    if (!authResult.ok) return authResult.response;
+
     const { searchParams } = new URL(req.url);
     const ratingParam = searchParams.get("rating") || "ALL";
     const replyStatus = searchParams.get("replyStatus") || "ALL";
@@ -84,10 +84,10 @@ export async function GET(req: NextRequest) {
 }
 
 export async function PATCH(req: NextRequest) {
-  const __auth = await requireAuthAndPermission(req, ["trade:review", "trade:write", "trade:*"]);
-  if (!__auth.ok) return __auth.response;
-
   try {
+    const authResult = await requireAuthAndPermission(req, ["trade:review"]);
+    if (!authResult.ok) return authResult.response;
+
     const body = await req.json();
     const { id, reply } = body as { id?: string; reply?: string };
 

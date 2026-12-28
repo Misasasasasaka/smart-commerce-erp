@@ -26,11 +26,9 @@ interface ProductDetail {
   category: string;
   brand: string;
   spec: string;
-  warehouse: string;
   price: number;
   originalPrice: number;
   stock: number;
-  safetyStock: number;
   unit: string;
   totalSales: number;
   status: string;
@@ -130,13 +128,22 @@ export default function ProductDetailPage() {
           <h1 className="text-lg font-bold text-[var(--el-text-color-primary)]">
             {error || "商品不存在"}
           </h1>
-          <Link
-            href="/store"
-            className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg bg-[#1677ff] text-white text-sm font-medium"
-          >
-            <ArrowLeft className="w-4 h-4" />
-            返回商城首页
-          </Link>
+          <div className="flex flex-wrap items-center justify-center gap-2.5">
+            <button
+              type="button"
+              onClick={() => load()}
+              className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg border border-[var(--el-border-color-light)] bg-[var(--el-bg-color)] text-[var(--el-text-color-primary)] hover:border-[#1677ff] text-sm font-medium transition"
+            >
+              重新加载
+            </button>
+            <Link
+              href="/store"
+              className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg bg-[#1677ff] text-white text-sm font-medium"
+            >
+              <ArrowLeft className="w-4 h-4" />
+              返回商城首页
+            </Link>
+          </div>
         </div>
       </main>
     );
@@ -215,7 +222,7 @@ export default function ProductDetailPage() {
             <div className="p-2.5 rounded-xl bg-[var(--el-fill-color-light)] border border-[var(--el-border-color-light)] space-y-1">
               <Truck className="w-4 h-4 mx-auto text-[#1677ff]" />
               <div className="font-medium text-[var(--el-text-color-primary)]">
-                {product.warehouse}直发
+                官方直发
               </div>
             </div>
             <div className="p-2.5 rounded-xl bg-[var(--el-fill-color-light)] border border-[var(--el-border-color-light)] space-y-1">
@@ -337,7 +344,7 @@ export default function ProductDetailPage() {
                 {canBuy ? (
                   <span
                     className={
-                      product.stock < product.safetyStock
+                      product.stock <= 10
                         ? "text-amber-500 font-medium"
                         : "text-emerald-600 dark:text-emerald-400 font-medium"
                     }

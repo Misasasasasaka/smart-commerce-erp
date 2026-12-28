@@ -21,7 +21,7 @@ const GENERIC_LOGIN_ERROR = {
 } as const;
 
 export async function GET(req: NextRequest) {
-  const runtime = getAuthRuntimeStatus();
+  const runtime = await getAuthRuntimeStatus();
 
   if (!runtime.sessionSecretReady) {
     return NextResponse.json(
@@ -68,7 +68,7 @@ export async function GET(req: NextRequest) {
 }
 
 export async function POST(req: NextRequest) {
-  const runtime = getAuthRuntimeStatus();
+  const runtime = await getAuthRuntimeStatus();
   if (!runtime.authReady) {
     return NextResponse.json(
       {
@@ -99,29 +99,20 @@ export async function POST(req: NextRequest) {
     if (!limitCheck.allowed) {
       return NextResponse.json(
         {
-          error: `登录失败次数过多，请在 ${limitCheck.retryAfterSeconds} 秒后重试`,
+          error: `登录失败次数过多，请在 ${limitCheck.retryAfterSec} 秒后重试`,
           code: "RATE_LIMITED",
-          retryAfterSeconds: limitCheck.retryAfterSeconds,
+          retryAfterSeconds: limitCheck.retryAfterSec,
         },
         {
           status: 429,
           headers: {
-            "Retry-After": String(limitCheck.retryAfterSeconds),
+            "Retry-After": String(limitCheck.retryAfterSec),
           },
         }
       );
     }
 
-    if (runtime.credentialsConfigured) {
-      if (!password) {
-        return NextResponse.json({ error: "请输入该账号的独立密码" }, { status: 400 });
-      }
-      const valid = verifyPerAccountPassword(username, password);
-      if (!valid) {
-        recordLoginFailure(req, username);
-        return NextResponse.json(GENERIC_LOGIN_ERROR, { status: 401 });
-      }
-    } else if (!runtime.demoLoginEnabled) {
+    if (!runtime.credentialsConfigured && !runtime.demoLoginEnabled) {
       return NextResponse.json(
         {
           error: "服务端未配置按账号凭据，且演示登录未启用，拒绝登录",
@@ -131,7 +122,11 @@ export async function POST(req: NextRequest) {
       );
     }
 
-    const user = await prisma.user.findUnique({
+    if (runtime.credentialsConfigured && !password) {
+      return NextResponse.json({ error: "请输入该账号的独立密码" }, { status: 400 });
+    }
+
+    const userWithHash = await prisma.user.findUnique({
       where: { username },
       select: {
         id: true,
@@ -139,14 +134,28 @@ export async function POST(req: NextRequest) {
         nickname: true,
         role: true,
         status: true,
+        passwordHash: true,
       },
     });
 
-    // 统一返回模糊 401，防止通过登录响应枚举账号是否存在或是否停用
-    if (!user || user.status !== "ACTIVE") {
+    if (runtime.credentialsConfigured) {
+      const valid = verifyPerAccountPassword(username, password, userWithHash?.passwordHash);
+      if (!valid || !userWithHash || userWithHash.status !== "ACTIVE") {
+        recordLoginFailure(req, username);
+        return NextResponse.json(GENERIC_LOGIN_ERROR, { status: 401 });
+      }
+    } else if (!userWithHash || userWithHash.status !== "ACTIVE") {
       recordLoginFailure(req, username);
       return NextResponse.json(GENERIC_LOGIN_ERROR, { status: 401 });
     }
+
+    const user = {
+      id: userWithHash.id,
+      username: userWithHash.username,
+      nickname: userWithHash.nickname,
+      role: userWithHash.role,
+      status: userWithHash.status,
+    };
 
     const roleRecord = await prisma.role.findUnique({
       where: { roleKey: user.role },

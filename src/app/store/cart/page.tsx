@@ -1,6 +1,6 @@
 "use client";
 
-import React, { useEffect, useMemo, useRef, useState } from "react";
+import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import Link from "next/link";
 import {
   AlertCircle,
@@ -11,6 +11,7 @@ import {
   MapPin,
   Minus,
   Plus,
+  RefreshCw,
   ShieldCheck,
   ShoppingCart,
   Tag,
@@ -18,7 +19,7 @@ import {
   UserCheck,
 } from "lucide-react";
 import { useCart } from "@/components/store/CartContext";
-import { useBuyerSession } from "@/components/store/BuyerSessionContext";
+import { buildSafeLoginUrl, useBuyerSession } from "@/components/store/BuyerSessionContext";
 import { calculateCouponDiscount, STORE_COUPONS } from "@/components/store/coupons";
 import { formatCurrency } from "@/lib/format";
 
@@ -69,7 +70,7 @@ export default function StoreCartPage() {
     showToast,
   } = useCart();
 
-  const { buyer, demoBuyers, loginAs } = useBuyerSession();
+  const { buyer, redirectToLogin } = useBuyerSession();
 
   const [customerName, setCustomerName] = useState("青柠气泡水");
   const [region, setRegion] = useState("华东区");
@@ -78,6 +79,8 @@ export default function StoreCartPage() {
   const [couponCode, setCouponCode] = useState("");
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [syncError, setSyncError] = useState<string | null>(null);
+  const [syncingStock, setSyncingStock] = useState(false);
   const [orderResult, setOrderResult] = useState<{
     order: CreatedOrder;
     discountAmount: number;
@@ -121,22 +124,33 @@ export default function StoreCartPage() {
     [items]
   );
 
+  const syncCartStock = useCallback(async () => {
+    if (!cartIdsKey) {
+      setSyncError(null);
+      return;
+    }
+    setSyncingStock(true);
+    setSyncError(null);
+    try {
+      const res = await fetch(`/api/store/products?ids=${encodeURIComponent(cartIdsKey)}`, {
+        cache: "no-store",
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok || !data?.availability) {
+        throw new Error(data.error || "实时库存核验失败，请稍后重试");
+      }
+      syncCartAvailability(data.availability);
+    } catch (err) {
+      setSyncError(err instanceof Error ? err.message : "实时库存核验失败，请检查网络后重试");
+    } finally {
+      setSyncingStock(false);
+    }
+  }, [cartIdsKey, syncCartAvailability]);
+
   useEffect(() => {
     if (!hydrated || !cartIdsKey) return;
-    let active = true;
-    fetch(`/api/store/products?ids=${encodeURIComponent(cartIdsKey)}`, { cache: "no-store" })
-      .then((res) => res.json())
-      .then((data) => {
-        if (!active || !data?.availability) return;
-        syncCartAvailability(data.availability);
-      })
-      .catch(() => {
-        // ignore background sync failure
-      });
-    return () => {
-      active = false;
-    };
-  }, [hydrated, cartIdsKey, syncCartAvailability]);
+    void syncCartStock();
+  }, [hydrated, cartIdsKey, syncCartStock]);
 
   // 如果当前选中优惠券不再满足门槛则自动取消选中
   useEffect(() => {
@@ -167,21 +181,11 @@ export default function StoreCartPage() {
   const availableItems = items.filter((i) => !i.unavailable && i.stock > 0);
   const allSelected = availableItems.length > 0 && availableItems.every((i) => i.selected);
 
-  async function handleQuickLogin(username: string, nickname: string) {
-    const res = await loginAs(username);
-    if (res.ok) {
-      showToast(`已登录买家账号：${nickname}`);
-      setError(null);
-    } else {
-      setError(res.error || "登录失败");
-    }
-  }
-
   async function handleCheckout(e: React.FormEvent) {
     e.preventDefault();
     if (submitting || checkoutLocked || selectedItems.length === 0) return;
     if (!buyer) {
-      setError("请先登录买家签名会话后再提交订单");
+      redirectToLogin("/store/cart");
       return;
     }
 
@@ -212,7 +216,11 @@ export default function StoreCartPage() {
           idempotencyKey: idempotencyKeyRef.current,
         }),
       });
-      const data = await res.json();
+      const data = await res.json().catch(() => ({}));
+      if (res.status === 401) {
+        redirectToLogin("/store/cart");
+        return;
+      }
       if (!res.ok) {
         setError(data.error || "下单失败，请检查库存与填写信息");
         return;
@@ -315,9 +323,45 @@ export default function StoreCartPage() {
         </section>
       )}
 
+      {syncError && items.length > 0 && (
+        <div className="saas-card p-3.5 border-amber-500/35 bg-amber-500/5 flex flex-wrap items-center justify-between gap-3 text-xs text-amber-700 dark:text-amber-300">
+          <div className="flex items-center gap-2">
+            <AlertCircle className="w-4 h-4 shrink-0" />
+            <span>{syncError}</span>
+          </div>
+          <button
+            type="button"
+            disabled={syncingStock}
+            onClick={() => void syncCartStock()}
+            className="inline-flex items-center gap-1 px-3 py-1.5 rounded-lg bg-amber-500/15 hover:bg-amber-500/25 disabled:opacity-50 font-medium transition"
+          >
+            <RefreshCw className={`w-3.5 h-3.5 ${syncingStock ? "animate-spin" : ""}`} />
+            {syncingStock ? "核验中..." : "重新核验库存"}
+          </button>
+        </div>
+      )}
+
       {!hydrated ? (
-        <div className="saas-card p-10 text-center text-sm text-[var(--el-text-color-secondary)]">
-          正在加载购物车数据...
+        <div className="grid grid-cols-1 lg:grid-cols-3 gap-6 animate-pulse">
+          <div className="lg:col-span-2 saas-card p-5 space-y-4">
+            <div className="h-5 w-44 rounded bg-[var(--el-fill-color-light)]" />
+            {[1, 2].map((n) => (
+              <div key={n} className="flex gap-3 pt-3 border-t border-[var(--el-border-color-light)]">
+                <div className="w-16 h-16 rounded-xl bg-[var(--el-fill-color-light)] shrink-0" />
+                <div className="flex-1 space-y-2">
+                  <div className="h-4 w-2/3 rounded bg-[var(--el-fill-color-light)]" />
+                  <div className="h-3 w-1/3 rounded bg-[var(--el-fill-color-light)]" />
+                  <div className="h-4 w-24 rounded bg-[var(--el-fill-color-light)]" />
+                </div>
+              </div>
+            ))}
+          </div>
+          <div className="saas-card p-5 space-y-3">
+            <div className="h-5 w-32 rounded bg-[var(--el-fill-color-light)]" />
+            <div className="h-10 w-full rounded-lg bg-[var(--el-fill-color-light)]" />
+            <div className="h-10 w-full rounded-lg bg-[var(--el-fill-color-light)]" />
+            <div className="h-11 w-full rounded-xl bg-[var(--el-fill-color-light)]" />
+          </div>
         </div>
       ) : items.length === 0 ? (
         <div className="saas-card p-12 text-center space-y-4">
@@ -498,23 +542,18 @@ export default function StoreCartPage() {
                 </span>
               </div>
             ) : (
-              <div className="p-3 rounded-xl bg-amber-500/10 border border-amber-500/25 space-y-2 text-xs">
+              <div className="p-3 rounded-xl bg-amber-500/10 border border-amber-500/25 flex items-center justify-between gap-2 text-xs">
                 <div className="flex items-center gap-1.5 font-semibold text-amber-700 dark:text-amber-300">
-                  <Lock className="w-3.5 h-3.5" />
-                  请先选择买家账号建立签名会话后下单
+                  <Lock className="w-3.5 h-3.5 shrink-0" />
+                  <span>下单前请先完成统一安全登录</span>
                 </div>
-                <div className="flex flex-wrap gap-1.5">
-                  {demoBuyers.slice(0, 4).map((db) => (
-                    <button
-                      key={db.username}
-                      type="button"
-                      onClick={() => handleQuickLogin(db.username, db.nickname)}
-                      className="px-2.5 py-1 rounded-lg bg-[var(--el-bg-color)] border border-[var(--el-border-color-light)] text-[var(--el-text-color-primary)] hover:border-[#1677ff] hover:text-[#1677ff] transition"
-                    >
-                      {db.nickname}
-                    </button>
-                  ))}
-                </div>
+                <Link
+                  href={buildSafeLoginUrl("/store/cart")}
+                  data-testid="cart-login-link"
+                  className="shrink-0 px-3 py-1.5 rounded-lg bg-[#1677ff] hover:bg-[#1d4ed8] text-white font-semibold transition"
+                >
+                  前往登录
+                </Link>
               </div>
             )}
 
