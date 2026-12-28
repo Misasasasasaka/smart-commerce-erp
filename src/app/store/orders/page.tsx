@@ -16,6 +16,12 @@ import {
   X,
 } from "lucide-react";
 import { useCart } from "@/components/store/CartContext";
+import {
+  allocateOrderItemCents,
+  computeIncrementalItemRefundCents,
+  fromCents,
+  toCents,
+} from "@/components/store/refund-allocation";
 import { buildSafeLoginUrl, useBuyerSession } from "@/components/store/BuyerSessionContext";
 import {
   AFTER_SALE_STATUS_LABEL,
@@ -68,49 +74,54 @@ interface OrderRefundEligibility {
   itemEligibilities: ItemRefundEligibility[];
   eligibleItems: ItemRefundEligibility[];
   canRequestAnyRefund: boolean;
+  totalOrderedQty: number;
+  totalClaimedQty: number;
+  totalRemainingShippableQty: number;
+  isPartiallyRefunded: boolean;
 }
 
 function computeOrderRefundState(order: BuyerOrder): OrderRefundEligibility {
   const activeAfterSales = order.afterSales.filter(
     (a) => a.status === "PENDING" || a.status === "COMPLETED"
   );
-  const activeRefundedAmount = Number(
-    activeAfterSales.reduce((sum, a) => sum + a.refundAmount, 0).toFixed(2)
-  );
-  const remainingOrderAmount = Math.max(
-    0,
-    Number((order.totalAmount - activeRefundedAmount).toFixed(2))
-  );
-  const hasWholeOrderActive = activeAfterSales.some((a) => !a.orderItemId);
-  const itemsSubtotal = order.items.reduce(
-    (sum, it) => sum + it.unitPrice * it.quantity,
+  const orderTotalCents = toCents(order.totalAmount);
+  const activeRefundedCents = activeAfterSales.reduce(
+    (sum, a) => sum + toCents(a.refundAmount),
     0
   );
-  const ratio = itemsSubtotal > 0 ? Math.min(1, order.totalAmount / itemsSubtotal) : 1;
+  const remainingOrderCents = Math.max(0, orderTotalCents - activeRefundedCents);
+  const remainingOrderAmount = fromCents(remainingOrderCents);
+  const hasWholeOrderActive = activeAfterSales.some((a) => !a.orderItemId);
+  const itemAllocationsCents = allocateOrderItemCents(order.items, order.totalAmount);
 
   const itemEligibilities: ItemRefundEligibility[] = order.items.map((item) => {
     const itemActive = activeAfterSales.filter((a) => a.orderItemId === item.id);
-    const claimedQty = itemActive.reduce((sum, a) => sum + a.quantity, 0);
+    const claimedQty = hasWholeOrderActive
+      ? item.quantity
+      : itemActive.reduce((sum, a) => sum + a.quantity, 0);
+    const claimedCents = itemActive.reduce((sum, a) => sum + toCents(a.refundAmount), 0);
     const remainingQty = hasWholeOrderActive
       ? 0
       : Math.max(0, item.quantity - claimedQty);
-    const eligible =
-      order.status !== "CLOSED" &&
-      !hasWholeOrderActive &&
-      remainingQty > 0 &&
-      remainingOrderAmount > 0;
-    const maxRefundAmount = eligible
-      ? Math.min(
-          remainingOrderAmount,
-          Number(Math.max(0.01, item.unitPrice * remainingQty * ratio).toFixed(2))
-        )
-      : 0;
+    const itemTotalCents = itemAllocationsCents.get(item.id) ?? 0;
+    const maxRefundCents =
+      order.status !== "CLOSED" && !hasWholeOrderActive && remainingQty > 0 && remainingOrderCents > 0
+        ? computeIncrementalItemRefundCents({
+            itemTotalCents,
+            totalQty: item.quantity,
+            claimedQty,
+            claimedCents,
+            requestQty: remainingQty,
+            remainingOrderCents,
+          })
+        : 0;
+    const eligible = maxRefundCents > 0;
     return {
       item,
       claimedQty,
       remainingQty,
       eligible,
-      maxRefundAmount,
+      maxRefundAmount: fromCents(maxRefundCents),
       activeAfterSales: itemActive,
     };
   });
@@ -119,11 +130,15 @@ function computeOrderRefundState(order: BuyerOrder): OrderRefundEligibility {
   const canWholeOrderRefund =
     order.status !== "CLOSED" &&
     activeAfterSales.length === 0 &&
-    remainingOrderAmount > 0;
+    remainingOrderCents > 0;
   const canRequestAnyRefund =
     order.status !== "CLOSED" &&
-    remainingOrderAmount > 0 &&
+    remainingOrderCents > 0 &&
     (canWholeOrderRefund || eligibleItems.length > 0);
+  const totalOrderedQty = order.items.reduce((sum, it) => sum + it.quantity, 0);
+  const totalRemainingShippableQty = itemEligibilities.reduce((sum, e) => sum + e.remainingQty, 0);
+  const totalClaimedQty = Math.max(0, totalOrderedQty - totalRemainingShippableQty);
+  const isPartiallyRefunded = activeAfterSales.length > 0 && totalRemainingShippableQty > 0;
 
   return {
     activeAfterSales,
@@ -133,6 +148,10 @@ function computeOrderRefundState(order: BuyerOrder): OrderRefundEligibility {
     itemEligibilities,
     eligibleItems,
     canRequestAnyRefund,
+    totalOrderedQty,
+    totalClaimedQty,
+    totalRemainingShippableQty,
+    isPartiallyRefunded,
   };
 }
 
@@ -622,6 +641,24 @@ export default function StoreOrdersPage() {
                       </div>
                     )}
 
+                    {/* Partial Refund Fulfillment Summary */}
+                    {refundState.isPartiallyRefunded && (
+                      <div
+                        data-testid="partial-refund-fulfillment-banner"
+                        className="px-3.5 py-2 rounded-xl bg-blue-500/8 border border-blue-500/20 flex flex-wrap items-center justify-between gap-2 text-xs text-blue-700 dark:text-blue-300"
+                      >
+                        <span>
+                          部分售后中：实际剩余发货{" "}
+                          <strong>{refundState.totalRemainingShippableQty}</strong> 件（已售后{" "}
+                          {refundState.totalClaimedQty} 件）· 剩余有效实付{" "}
+                          <strong>{formatCurrency(refundState.remainingOrderAmount)}</strong>
+                        </span>
+                        <span className="text-[11px] opacity-85">
+                          未退商品保留正常履约与发货资格
+                        </span>
+                      </div>
+                    )}
+
                     {/* Items */}
                     <div className="space-y-2.5">
                       {o.items.map((it) => (
@@ -650,8 +687,23 @@ export default function StoreOrdersPage() {
                                 </span>
                                 {(() => {
                                   const elig = refundState.itemEligibilities.find((e) => e.item.id === it.id);
-                                  if (!elig || elig.claimedQty <= 0) return null;
+                                  if (!elig) return null;
+                                  if (elig.claimedQty <= 0) {
+                                    if (!refundState.isPartiallyRefunded) return null;
+                                    return (
+                                      <span className="inline-flex items-center px-1.5 py-0.5 rounded text-[10px] font-medium bg-emerald-500/12 text-emerald-700 dark:text-emerald-300">
+                                        正常保留发货 {elig.remainingQty} 件
+                                      </span>
+                                    );
+                                  }
                                   const isDone = elig.remainingQty === 0;
+                                  const hasCompleted = elig.activeAfterSales.some((a) => a.status === "COMPLETED");
+                                  const hasPending = elig.activeAfterSales.some((a) => a.status === "PENDING");
+                                  const statusTag = hasPending && hasCompleted
+                                    ? "售后处理中/已完成"
+                                    : hasCompleted
+                                      ? "售后已完成"
+                                      : "售后审核中";
                                   return (
                                     <span
                                       className={`inline-flex items-center px-1.5 py-0.5 rounded text-[10px] font-medium ${
@@ -661,8 +713,8 @@ export default function StoreOrdersPage() {
                                       }`}
                                     >
                                       {isDone
-                                        ? `已申请售后 (${elig.claimedQty}/${it.quantity})`
-                                        : `已退 ${elig.claimedQty} 件 · 剩余可退 ${elig.remainingQty} 件`}
+                                        ? `${statusTag} (${elig.claimedQty}/${it.quantity} · 无需发货)`
+                                        : `${statusTag} · 已退 ${elig.claimedQty} 件 · 实际剩余发货 ${elig.remainingQty} 件`}
                                     </span>
                                   );
                                 })()}

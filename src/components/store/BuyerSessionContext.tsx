@@ -19,10 +19,18 @@ export interface BuyerProfile {
   role: string;
 }
 
+export interface LogoutResult {
+  ok: boolean;
+  error?: string;
+}
+
 interface BuyerSessionContextValue {
   buyer: BuyerProfile | null;
   loading: boolean;
-  logout: () => Promise<void>;
+  loggingOut: boolean;
+  logoutError: string | null;
+  clearLogoutError: () => void;
+  logout: () => Promise<LogoutResult>;
   refresh: () => Promise<BuyerProfile | null>;
   redirectToLogin: (targetPath?: string) => void;
 }
@@ -48,7 +56,13 @@ export function buildSafeLoginUrl(targetPath?: string): string {
 export function BuyerSessionProvider({ children }: { children: React.ReactNode }) {
   const [buyer, setBuyer] = useState<BuyerProfile | null>(null);
   const [loading, setLoading] = useState(true);
+  const [loggingOut, setLoggingOut] = useState(false);
+  const [logoutError, setLogoutError] = useState<string | null>(null);
   const sessionGenRef = useRef(0);
+
+  const clearLogoutError = useCallback(() => {
+    setLogoutError(null);
+  }, []);
 
   const refresh = useCallback(async (): Promise<BuyerProfile | null> => {
     const reqGen = ++sessionGenRef.current;
@@ -90,13 +104,35 @@ export function BuyerSessionProvider({ children }: { children: React.ReactNode }
     refresh();
   }, [refresh]);
 
-  const logout = useCallback(async () => {
+  const logout = useCallback(async (): Promise<LogoutResult> => {
     sessionGenRef.current += 1;
+    // 立即清理前端内存态，但绝不在 DELETE 失败或离线时假称服务端 Cookie 已清除
     setBuyer(null);
+    setLoggingOut(true);
+    setLogoutError(null);
     try {
-      await fetch("/api/auth/session", { method: "DELETE" });
+      const res = await fetch("/api/auth/session", {
+        method: "DELETE",
+        cache: "no-store",
+      });
+      if (!res.ok) {
+        const data = await res.json().catch(() => ({}));
+        const msg =
+          typeof data?.error === "string" && data.error.trim()
+            ? `服务端退出登录失败（${data.error}），登录 Cookie 可能尚未清除，请点击重试退出`
+            : `服务端退出登录失败（HTTP ${res.status}），登录 Cookie 可能尚未清除，请点击重试退出`;
+        setLogoutError(msg);
+        return { ok: false, error: msg };
+      }
+      setLogoutError(null);
+      return { ok: true };
     } catch {
-      // ignore network error on sign-out
+      const msg =
+        "网络异常或处于离线状态，服务端登出未完成（登录 Cookie 可能尚未失效），已清除本地页面状态，恢复网络后请点击重试退出";
+      setLogoutError(msg);
+      return { ok: false, error: msg };
+    } finally {
+      setLoggingOut(false);
     }
   }, []);
 
@@ -112,11 +148,14 @@ export function BuyerSessionProvider({ children }: { children: React.ReactNode }
     () => ({
       buyer,
       loading,
+      loggingOut,
+      logoutError,
+      clearLogoutError,
       logout,
       refresh,
       redirectToLogin,
     }),
-    [buyer, loading, logout, refresh, redirectToLogin]
+    [buyer, loading, loggingOut, logoutError, clearLogoutError, logout, refresh, redirectToLogin]
   );
 
   return (

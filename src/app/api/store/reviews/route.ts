@@ -17,7 +17,20 @@ export async function GET(req: NextRequest) {
     const { searchParams } = new URL(req.url);
     const productId = searchParams.get("productId")?.trim();
 
-    const where: Record<string, unknown> = {};
+    const hiddenCategories = await prisma.category.findMany({
+      where: { status: "HIDDEN" },
+      select: { name: true },
+    });
+    const hiddenCategoryList = hiddenCategories.map((c) => c.name);
+
+    const where: Record<string, unknown> = {
+      product: {
+        status: "ON_SALE",
+        ...(hiddenCategoryList.length > 0
+          ? { category: { notIn: hiddenCategoryList } }
+          : {}),
+      },
+    };
     if (productId) {
       where.productId = productId;
     }

@@ -2,6 +2,12 @@ import crypto from "crypto";
 import { NextRequest, NextResponse } from "next/server";
 import { Prisma } from "@prisma/client";
 import { prisma } from "@/lib/prisma";
+import {
+  allocateOrderItemCents,
+  computeIncrementalItemRefundCents,
+  fromCents,
+  toCents,
+} from "@/components/store/refund-allocation";
 import { requireSignedBuyerSession } from "../_lib/buyer-session";
 import {
   encodeReasonWithOrderItemId,
@@ -85,13 +91,10 @@ export async function POST(req: NextRequest) {
       const activeAfterSales = order.afterSales.filter(
         (a) => a.status === "PENDING" || a.status === "COMPLETED"
       );
-      const activeTotalAmount = Number(
-        activeAfterSales.reduce((sum, a) => sum + a.refundAmount, 0).toFixed(2)
-      );
-      const remainingRefundable = Math.max(
-        0,
-        Number((order.totalAmount - activeTotalAmount).toFixed(2))
-      );
+      const orderTotalCents = toCents(order.totalAmount);
+      const activeTotalCents = activeAfterSales.reduce((sum, a) => sum + toCents(a.refundAmount), 0);
+      const remainingOrderCents = Math.max(0, orderTotalCents - activeTotalCents);
+      const itemAllocationsCents = allocateOrderItemCents(order.items, order.totalAmount);
 
       let productName: string;
       let spec: string;
@@ -116,10 +119,15 @@ export async function POST(req: NextRequest) {
           );
         }
 
-        // 按持久 orderItemId 统计该明细已占用数量，支持同名同规格不同 SKU 各自精准申请
-        const claimedQtyForItem = activeAfterSales
-          .filter((a) => extractOrderItemIdFromReason(a.reason) === targetItem.id)
-          .reduce((sum, a) => sum + a.quantity, 0);
+        // 按持久 orderItemId 统计该明细已占用数量与已退整数分，支持同名同规格不同 SKU 各自精准申请
+        const itemActiveSales = activeAfterSales.filter(
+          (a) => extractOrderItemIdFromReason(a.reason) === targetItem.id
+        );
+        const claimedQtyForItem = itemActiveSales.reduce((sum, a) => sum + a.quantity, 0);
+        const claimedCentsForItem = itemActiveSales.reduce(
+          (sum, a) => sum + toCents(a.refundAmount),
+          0
+        );
         const remainingQtyForItem = Math.max(0, targetItem.quantity - claimedQtyForItem);
 
         if (remainingQtyForItem <= 0) {
@@ -137,24 +145,27 @@ export async function POST(req: NextRequest) {
           );
         }
 
-        if (remainingRefundable <= 0) {
+        if (remainingOrderCents <= 0) {
           throw new AfterSaleError("该订单可退金额已全部申请完毕", 409);
         }
 
-        const itemsSubtotal = order.items.reduce(
-          (sum, it) => sum + it.unitPrice * it.quantity,
-          0
-        );
-        const itemGross = targetItem.unitPrice * reqQty;
-        const ratio = itemsSubtotal > 0 ? Math.min(1, order.totalAmount / itemsSubtotal) : 1;
+        const itemTotalCents = itemAllocationsCents.get(targetItem.id) ?? 0;
+        const refundCents = computeIncrementalItemRefundCents({
+          itemTotalCents,
+          totalQty: targetItem.quantity,
+          claimedQty: claimedQtyForItem,
+          claimedCents: claimedCentsForItem,
+          requestQty: reqQty,
+          remainingOrderCents,
+        });
+        if (refundCents <= 0) {
+          throw new AfterSaleError("该商品明细剩余可退金额已为 0，请勿重复提交", 409);
+        }
 
         productName = targetItem.productName;
         spec = targetItem.spec;
         quantity = reqQty;
-        refundAmount = Math.min(
-          remainingRefundable,
-          Number(Math.max(0.01, itemGross * ratio).toFixed(2))
-        );
+        refundAmount = fromCents(refundCents);
         persistedOrderItemId = targetItem.id;
       } else {
         // 整单售后：若该订单已有任何进行中或已完成售后（整单或单品），阻止重复整单申请
