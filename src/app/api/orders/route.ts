@@ -34,10 +34,10 @@ function isValidStatus(s: unknown): s is OrderStatus {
   return typeof s === "string" && (VALID_ORDER_STATUSES as readonly string[]).includes(s);
 }
 
-function makeLedgerNo(prefix: string): string {
+function makeLedgerNo(prefix: string, seq = 0): string {
   const datePart = new Date().toISOString().slice(0, 10).replace(/-/g, "");
   const rand = Math.floor(10000 + Math.random() * 89999);
-  return `SL-${prefix}-${datePart}-${rand}`;
+  return `SL-${prefix}-${datePart}-${rand}${seq > 0 ? `-${seq}` : ""}`;
 }
 
 export async function GET(req: NextRequest) {
@@ -48,8 +48,15 @@ export async function GET(req: NextRequest) {
     const paymentMethod = searchParams.get("paymentMethod") || "ALL";
     const region = searchParams.get("region") || "ALL";
     const q = searchParams.get("q")?.trim() || "";
+    const isBuyerHeader = req.headers.get("x-user-role") === "BUYER";
+    const headerUserId = req.headers.get("x-user-id")?.trim() || "";
+    if (isBuyerHeader && !headerUserId) {
+      return NextResponse.json({ error: "缺少买家身份标识" }, { status: 403 });
+    }
+    const buyerScopeId = isBuyerHeader ? headerUserId : searchParams.get("userId")?.trim() || "";
 
     const where: Record<string, unknown> = {};
+    if (buyerScopeId) where.userId = buyerScopeId;
     if (status !== "ALL") where.status = status;
     if (channel !== "ALL") where.channel = channel;
     if (paymentMethod !== "ALL") where.paymentMethod = paymentMethod;
@@ -62,6 +69,8 @@ export async function GET(req: NextRequest) {
       ];
     }
 
+    const summaryWhere = buyerScopeId ? { userId: buyerScopeId } : {};
+
     const [orders, allOrders] = await Promise.all([
       prisma.order.findMany({
         where,
@@ -72,7 +81,7 @@ export async function GET(req: NextRequest) {
         },
         orderBy: { createdAt: "desc" },
       }),
-      prisma.order.findMany(),
+      prisma.order.findMany({ where: summaryWhere }),
     ]);
 
     const activeOrders = allOrders.filter((o) => o.status !== "CLOSED");
@@ -128,32 +137,68 @@ export async function GET(req: NextRequest) {
   }
 }
 
-// C 端下单（事务内原子扣减库存 + 创建订单 + 写入库存流水与动态）
+// C 端下单（事务内原子扣减库存 + 创建订单 + 写入库存流水与动态，兼容单品与多商品 items）
 export async function POST(req: NextRequest) {
   try {
     const body = await req.json();
     const {
       productId,
       quantity = 1,
+      items: rawItems,
+      userId,
       customerName = "青柠气泡水",
       shippingAddr,
       paymentMethod = "微信支付",
-    } = body;
+    } = body as {
+      productId?: string;
+      quantity?: number;
+      items?: Array<{ productId: string; quantity: number }>;
+      userId?: string;
+      customerName?: string;
+      shippingAddr?: string;
+      paymentMethod?: string;
+    };
 
-    const qty = Number(quantity);
-    if (!productId || !Number.isInteger(qty) || qty <= 0) {
+    const lineInputs: Array<{ productId: string; quantity: number }> =
+      Array.isArray(rawItems) && rawItems.length > 0
+        ? rawItems.map((it) => ({ productId: String(it.productId || ""), quantity: Number(it.quantity) }))
+        : [{ productId: String(productId || ""), quantity: Number(quantity) }];
+
+    if (
+      lineInputs.length === 0 ||
+      lineInputs.some((it) => !it.productId || !Number.isInteger(it.quantity) || it.quantity <= 0)
+    ) {
       return NextResponse.json({ error: "商品 ID 或下单数量无效" }, { status: 400 });
     }
 
-    const product = await prisma.product.findUnique({ where: { id: productId } });
-    if (!product) {
-      return NextResponse.json({ error: "商品不存在" }, { status: 404 });
+    // 合并重复 productId
+    const mergedMap = new Map<string, number>();
+    for (const it of lineInputs) {
+      mergedMap.set(it.productId, (mergedMap.get(it.productId) || 0) + it.quantity);
     }
-    if (product.stock < qty) {
-      return NextResponse.json({ error: "商品库存不足" }, { status: 400 });
+    const mergedLines = Array.from(mergedMap.entries()).map(([pid, qty]) => ({
+      productId: pid,
+      quantity: qty,
+    }));
+
+    const products = await prisma.product.findMany({
+      where: { id: { in: mergedLines.map((l) => l.productId) } },
+    });
+    const prodMap = new Map(products.map((p) => [p.id, p]));
+
+    for (const line of mergedLines) {
+      const prod = prodMap.get(line.productId);
+      if (!prod) {
+        return NextResponse.json({ error: "商品不存在" }, { status: 404 });
+      }
+      if (prod.stock < line.quantity) {
+        return NextResponse.json({ error: `商品【${prod.name}】库存不足` }, { status: 400 });
+      }
     }
 
-    let buyer = await prisma.user.findFirst({ where: { role: "BUYER" } });
+    let buyer = userId
+      ? await prisma.user.findUnique({ where: { id: userId } })
+      : await prisma.user.findFirst({ where: { role: "BUYER" } });
     if (!buyer) {
       buyer = await prisma.user.create({
         data: {
@@ -166,27 +211,48 @@ export async function POST(req: NextRequest) {
     }
 
     const orderNo = `XL-${new Date().toISOString().slice(0, 10).replace(/-/g, "")}-${Math.floor(10000 + Math.random() * 89999)}`;
-    const totalAmount = Number((product.price * qty).toFixed(2));
+    const totalAmount = Number(
+      mergedLines
+        .reduce((sum, l) => sum + (prodMap.get(l.productId)?.price || 0) * l.quantity, 0)
+        .toFixed(2)
+    );
 
     const order = await prisma.$transaction(async (tx) => {
-      const deducted = await tx.product.updateMany({
-        where: { id: product.id, stock: { gte: qty } },
-        data: {
-          stock: { decrement: qty },
-          totalSales: { increment: qty },
-        },
-      });
-      if (deducted.count === 0) {
-        throw new Error("INSUFFICIENT_STOCK");
-      }
+      const ledgerPayloads: Array<{
+        skuCode: string;
+        productName: string;
+        warehouse: string;
+        qty: number;
+        balanceAfter: number;
+      }> = [];
 
-      const freshProduct = await tx.product.findUnique({ where: { id: product.id } });
+      for (const line of mergedLines) {
+        const prod = prodMap.get(line.productId)!;
+        const deducted = await tx.product.updateMany({
+          where: { id: prod.id, stock: { gte: line.quantity } },
+          data: {
+            stock: { decrement: line.quantity },
+            totalSales: { increment: line.quantity },
+          },
+        });
+        if (deducted.count === 0) {
+          throw new Error("INSUFFICIENT_STOCK");
+        }
+        const freshProd = await tx.product.findUnique({ where: { id: prod.id } });
+        ledgerPayloads.push({
+          skuCode: prod.skuCode,
+          productName: prod.name,
+          warehouse: prod.warehouse,
+          qty: line.quantity,
+          balanceAfter: freshProd?.stock ?? Math.max(0, prod.stock - line.quantity),
+        });
+      }
 
       const created = await tx.order.create({
         data: {
           orderNo,
           userId: buyer.id,
-          customerName,
+          customerName: customerName || buyer.nickname,
           region: buyer.region || "华东区",
           channel: "线上商城",
           paymentMethod,
@@ -195,39 +261,48 @@ export async function POST(req: NextRequest) {
           salesRep: "线上自营",
           shippingAddr: shippingAddr || "上海市浦东新区张江高科技园区",
           items: {
-            create: [
-              {
-                productId: product.id,
-                productName: product.name,
-                spec: product.spec,
-                unitPrice: product.price,
-                quantity: qty,
-              },
-            ],
+            create: mergedLines.map((line) => {
+              const prod = prodMap.get(line.productId)!;
+              return {
+                productId: prod.id,
+                productName: prod.name,
+                spec: prod.spec,
+                unitPrice: prod.price,
+                quantity: line.quantity,
+              };
+            }),
           },
         },
         include: { items: true },
       });
 
-      await tx.stockLedger.create({
-        data: {
-          ledgerNo: makeLedgerNo("OD"),
-          skuCode: product.skuCode,
-          productName: product.name,
-          warehouse: product.warehouse,
-          changeType: "ORDER_DEDUCT",
-          delta: -qty,
-          balanceAfter: freshProduct?.stock ?? Math.max(0, product.stock - qty),
-          refNo: orderNo,
-          operator: "系统自动",
-        },
-      });
+      for (let i = 0; i < ledgerPayloads.length; i++) {
+        const lp = ledgerPayloads[i];
+        await tx.stockLedger.create({
+          data: {
+            ledgerNo: makeLedgerNo("OD", i + 1),
+            skuCode: lp.skuCode,
+            productName: lp.productName,
+            warehouse: lp.warehouse,
+            changeType: "ORDER_DEDUCT",
+            delta: -lp.qty,
+            balanceAfter: lp.balanceAfter,
+            refNo: orderNo,
+            operator: "系统自动",
+          },
+        });
+      }
+
+      const summaryTitle =
+        mergedLines.length === 1
+          ? `${prodMap.get(mergedLines[0].productId)!.name} × ${mergedLines[0].quantity}`
+          : `${prodMap.get(mergedLines[0].productId)!.name} 等 ${mergedLines.length} 件商品`;
 
       await tx.activityLog.create({
         data: {
           type: "ORDER",
           title: "C 端商城新订单",
-          detail: `买家【${customerName}】下单 ${product.name} × ${qty}，金额 ¥${totalAmount}`,
+          detail: `买家【${created.customerName}】下单 ${summaryTitle}，金额 ¥${totalAmount}`,
           timeLabel: "刚刚",
         },
       });
@@ -245,7 +320,7 @@ export async function POST(req: NextRequest) {
   }
 }
 
-// B 端订单状态流转（支持单笔与批量，强制状态机校验 + 取消回补库存 + 写入 ActivityLog）
+// B 端订单状态流转（严格状态机 + 已完成无运单号仅补录物流 + 取消按未回补差额恢复库存 + 写 ActivityLog）
 export async function PATCH(req: NextRequest) {
   try {
     const body = await req.json();
@@ -253,6 +328,7 @@ export async function PATCH(req: NextRequest) {
       id,
       ids,
       status,
+      action,
       carrier,
       trackingNo,
       note,
@@ -260,12 +336,16 @@ export async function PATCH(req: NextRequest) {
       id?: string;
       ids?: string[];
       status?: string;
+      action?: string;
       carrier?: string;
       trackingNo?: string;
       note?: string;
     };
 
-    if (!isValidStatus(status)) {
+    const isBackfillTracking = action === "BACKFILL_TRACKING";
+    const resolvedStatus = isBackfillTracking ? "COMPLETED" : status;
+
+    if (!isValidStatus(resolvedStatus)) {
       return NextResponse.json({ error: "无效的目标订单状态" }, { status: 400 });
     }
 
@@ -283,7 +363,11 @@ export async function PATCH(req: NextRequest) {
       });
 
       if (orders.length === 0) {
-        return { notFound: true as const, updated: [], skipped: [] as Array<{ id: string; orderNo: string; reason: string }> };
+        return {
+          notFound: true as const,
+          updated: [],
+          skipped: [] as Array<{ id: string; orderNo: string; reason: string }>,
+        };
       }
 
       const updated: Array<{ id: string; orderNo: string; status: string }> = [];
@@ -291,10 +375,65 @@ export async function PATCH(req: NextRequest) {
 
       for (const order of orders) {
         const current = order.status as OrderStatus;
-        const allowed = ALLOWED_TRANSITIONS[current] || [];
 
-        if (!allowed.includes(status)) {
-          const reason = `订单 ${order.orderNo} 当前状态为「${STATUS_ZH[current] || current}」，不允许流转至「${STATUS_ZH[status]}」`;
+        // 计算已完成的累计退款额（用于防全额退款后再次发货）
+        const completedRefundAmt = order.afterSales
+          .filter((a) => a.status === "COMPLETED")
+          .reduce((s, a) => s + a.refundAmount, 0);
+        const isFullyRefunded = completedRefundAmt >= Number((order.totalAmount - 0.01).toFixed(2));
+
+        // 场景 A：已完成订单且无运单号，仅允许补录物流单号（不改状态、不重复扣库存）
+        const wantsTrackingBackfill =
+          current === "COMPLETED" &&
+          resolvedStatus === "COMPLETED" &&
+          (isBackfillTracking || Boolean(trackingNo?.trim()) || Boolean(carrier?.trim()));
+
+        if (wantsTrackingBackfill) {
+          if (isFullyRefunded) {
+            const reason = `订单 ${order.orderNo} 已全额退款，禁止补录发货物流`;
+            if (!isBatch) throw new Error(`INVALID_TRANSITION:${reason}`);
+            skipped.push({ id: order.id, orderNo: order.orderNo, reason });
+            continue;
+          }
+          if (order.trackingNo) {
+            const reason = `订单 ${order.orderNo} 已录入物流单号（${order.trackingNo}），禁止重复发货或覆盖`;
+            if (!isBatch) throw new Error(`CONFLICT:${reason}`);
+            skipped.push({ id: order.id, orderNo: order.orderNo, reason });
+            continue;
+          }
+          const finalCarrier = carrier?.trim() || order.carrier || "顺丰速运";
+          const finalTracking =
+            trackingNo?.trim() ||
+            `SF${Date.now().toString().slice(-8)}${Math.floor(10 + Math.random() * 89)}`;
+
+          const lock = await tx.order.updateMany({
+            where: { id: order.id, status: "COMPLETED", trackingNo: null },
+            data: { carrier: finalCarrier, trackingNo: finalTracking },
+          });
+          if (lock.count === 0) {
+            const reason = `订单 ${order.orderNo} 物流单号已被其他操作更新，请刷新重试`;
+            if (!isBatch) throw new Error(`CONFLICT:${reason}`);
+            skipped.push({ id: order.id, orderNo: order.orderNo, reason });
+            continue;
+          }
+
+          await tx.activityLog.create({
+            data: {
+              type: "ORDER",
+              title: "补录订单物流单号",
+              detail: `订单号 ${order.orderNo}（已完成）补录物流 ${finalCarrier} ${finalTracking}（仅补录单号，不扣减库存）`,
+              timeLabel: "刚刚",
+            },
+          });
+
+          updated.push({ id: order.id, orderNo: order.orderNo, status: "COMPLETED" });
+          continue;
+        }
+
+        // 场景 B：标准状态机流转校验
+        const allowed = ALLOWED_TRANSITIONS[current] || [];
+        if (!allowed.includes(resolvedStatus)) {
+          const reason = `订单 ${order.orderNo} 当前状态为「${STATUS_ZH[current] || current}」，不允许流转至「${STATUS_ZH[resolvedStatus]}」`;
           if (!isBatch) {
             throw new Error(`INVALID_TRANSITION:${reason}`);
           }
@@ -302,9 +441,9 @@ export async function PATCH(req: NextRequest) {
           continue;
         }
 
-        // 若存在待审核售后单且准备关闭订单，先拦截要求处理售后，避免状态割裂
+        // 若存在待审核售后单且准备关闭订单，拦截要求先处理售后
         if (
-          status === "CLOSED" &&
+          resolvedStatus === "CLOSED" &&
           order.afterSales.some((a) => a.status === "PENDING")
         ) {
           const reason = `订单 ${order.orderNo} 存在待审核售后单，请先在售后管理处理后再关闭订单`;
@@ -315,12 +454,12 @@ export async function PATCH(req: NextRequest) {
           continue;
         }
 
-        // 若存在已完成退款且准备发货，禁止发货
+        // 若存在全额退款或存在待审核售后，禁止发货
         if (
-          (status === "COMPLETED" || status === "PARTIAL_SHIPPED") &&
-          order.afterSales.some((a) => a.status === "COMPLETED")
+          (resolvedStatus === "COMPLETED" || resolvedStatus === "PARTIAL_SHIPPED") &&
+          (isFullyRefunded || order.afterSales.some((a) => a.status === "COMPLETED" || a.status === "PENDING"))
         ) {
-          const reason = `订单 ${order.orderNo} 已存在已完成退款记录，禁止发货`;
+          const reason = `订单 ${order.orderNo} 存在待审核或已完成退款记录，禁止发货`;
           if (!isBatch) {
             throw new Error(`INVALID_TRANSITION:${reason}`);
           }
@@ -328,8 +467,8 @@ export async function PATCH(req: NextRequest) {
           continue;
         }
 
-        const updateData: Record<string, unknown> = { status };
-        if (status === "COMPLETED" || status === "PARTIAL_SHIPPED") {
+        const updateData: Record<string, unknown> = { status: resolvedStatus };
+        if (resolvedStatus === "COMPLETED" || resolvedStatus === "PARTIAL_SHIPPED") {
           updateData.carrier = carrier?.trim() || order.carrier || "顺丰速运";
           updateData.trackingNo =
             trackingNo?.trim() ||
@@ -352,29 +491,46 @@ export async function PATCH(req: NextRequest) {
           continue;
         }
 
-        // 取消/关闭未发货订单时回补库存并写入库存流水
-        if (status === "CLOSED") {
+        // 取消/关闭未发货订单时按「未曾回补过的剩余数量」回补库存，彻底杜绝与售后退款重复回补
+        let restoredTotalUnits = 0;
+        if (resolvedStatus === "CLOSED") {
+          const refNos = [order.orderNo, ...order.afterSales.map((a) => a.refundNo)];
+          const existingRestocks = await tx.stockLedger.findMany({
+            where: { refNo: { in: refNos }, delta: { gt: 0 } },
+          });
+          const restockedBySku = new Map<string, number>();
+          for (const sl of existingRestocks) {
+            restockedBySku.set(sl.skuCode, (restockedBySku.get(sl.skuCode) || 0) + sl.delta);
+          }
+
+          let seq = 0;
           for (const item of order.items) {
             const prod = await tx.product.findUnique({ where: { id: item.productId } });
-            if (prod) {
-              const updatedProd = await tx.product.update({
-                where: { id: prod.id },
-                data: { stock: { increment: item.quantity } },
-              });
-              await tx.stockLedger.create({
-                data: {
-                  ledgerNo: makeLedgerNo("CL"),
-                  skuCode: prod.skuCode,
-                  productName: prod.name,
-                  warehouse: prod.warehouse,
-                  changeType: "ADJUST",
-                  delta: item.quantity,
-                  balanceAfter: updatedProd.stock,
-                  refNo: order.orderNo,
-                  operator: "订单关闭回补",
-                },
-              });
-            }
+            if (!prod) continue;
+            const alreadyRestocked = restockedBySku.get(prod.skuCode) || 0;
+            const remainingToRestore = Math.max(0, item.quantity - alreadyRestocked);
+            // 先扣减本次已消耗的已回补额度，防止同一订单同 SKU 多行重复计算
+            restockedBySku.set(prod.skuCode, Math.max(0, alreadyRestocked - item.quantity));
+            if (remainingToRestore <= 0) continue;
+            const updatedProd = await tx.product.update({
+              where: { id: prod.id },
+              data: { stock: { increment: remainingToRestore } },
+            });
+            seq += 1;
+            restoredTotalUnits += remainingToRestore;
+            await tx.stockLedger.create({
+              data: {
+                ledgerNo: makeLedgerNo("CL", seq),
+                skuCode: prod.skuCode,
+                productName: prod.name,
+                warehouse: prod.warehouse,
+                changeType: "ADJUST",
+                delta: remainingToRestore,
+                balanceAfter: updatedProd.stock,
+                refNo: order.orderNo,
+                operator: "订单关闭回补",
+              },
+            });
           }
         }
 
@@ -389,13 +545,13 @@ export async function PATCH(req: NextRequest) {
 
         const detailParts = [
           `订单号 ${order.orderNo}`,
-          `状态由「${STATUS_ZH[current] || current}」变更为「${STATUS_ZH[status]}」`,
+          `状态由「${STATUS_ZH[current] || current}」变更为「${STATUS_ZH[resolvedStatus]}」`,
         ];
         if (updateData.carrier && updateData.trackingNo) {
           detailParts.push(`物流 ${String(updateData.carrier)} ${String(updateData.trackingNo)}`);
         }
-        if (status === "CLOSED" && order.items.length > 0) {
-          detailParts.push("已自动回补商品库存");
+        if (resolvedStatus === "CLOSED" && restoredTotalUnits > 0) {
+          detailParts.push(`已自动回补商品库存 +${restoredTotalUnits}`);
         }
         if (note?.trim()) {
           detailParts.push(`备注：${note.trim()}`);
@@ -404,13 +560,13 @@ export async function PATCH(req: NextRequest) {
         await tx.activityLog.create({
           data: {
             type: "ORDER",
-            title: actionTitleMap[status],
+            title: actionTitleMap[resolvedStatus],
             detail: detailParts.join(" · "),
             timeLabel: "刚刚",
           },
         });
 
-        updated.push({ id: order.id, orderNo: order.orderNo, status });
+        updated.push({ id: order.id, orderNo: order.orderNo, status: resolvedStatus });
       }
 
       return { notFound: false as const, updated, skipped };

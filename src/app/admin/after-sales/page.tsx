@@ -126,9 +126,17 @@ export default function AdminAfterSalesPage() {
       }
 
       if (nextStatus === "COMPLETED") {
-        const restockTip = data.restocked
-          ? `，并已自动回补「${data.restocked.productName}」库存 +${data.restocked.quantity}（结余 ${data.restocked.balanceAfter}）`
-          : "";
+        const restockedList = Array.isArray(data.restockedItems) && data.restockedItems.length > 0
+          ? data.restockedItems
+          : data.restocked
+          ? [data.restocked]
+          : [];
+        const restockTip =
+          restockedList.length > 0
+            ? `，已自动回补库存：${restockedList
+                .map((r: { productName: string; quantity: number; balanceAfter: number }) => `${r.productName} +${r.quantity}（结余 ${r.balanceAfter}）`)
+                .join("、")}`
+            : "";
         showToast("success", `已同意退款${restockTip}`);
       } else {
         showToast("success", "已驳回该售后申请");
@@ -475,14 +483,26 @@ export default function AdminAfterSalesPage() {
                 </div>
               </div>
 
-              {activeItem.refundType === "RETURN_REFUND" && activeItem.status === "PENDING" && (
-                <div className="flex items-start gap-2 p-3 rounded-xl bg-emerald-50 border border-emerald-200 text-emerald-700 [html.dark_&]:bg-emerald-950/40 [html.dark_&]:border-emerald-800/60 [html.dark_&]:text-emerald-300">
-                  <PackageCheck className="w-4 h-4 shrink-0 mt-0.5" />
-                  <span>
-                    本单为<strong>退货退款</strong>，点击「同意退款」后系统将在数据库事务内自动回补对应商品库存 +{activeItem.quantity}，并同步写入库存流水（StockLedger）与业务动态。
-                  </span>
-                </div>
-              )}
+              {activeItem.status === "PENDING" &&
+                (activeItem.refundType === "RETURN_REFUND" ||
+                  ["PENDING_AUDIT", "PENDING_CONFIRM", "PENDING_SHIP"].includes(
+                    activeItem.order.status
+                  )) && (
+                  <div className="flex items-start gap-2 p-3 rounded-xl bg-emerald-50 border border-emerald-200 text-emerald-700 [html.dark_&]:bg-emerald-950/40 [html.dark_&]:border-emerald-800/60 [html.dark_&]:text-emerald-300">
+                    <PackageCheck className="w-4 h-4 shrink-0 mt-0.5" />
+                    <span>
+                      {activeItem.refundType === "RETURN_REFUND" ? (
+                        <>
+                          本单为<strong>退货退款</strong>，同意后系统将在事务内自动按商品回补库存并写入入库流水（StockLedger）。
+                        </>
+                      ) : (
+                        <>
+                          本单为<strong>未发货仅退款</strong>，同意后系统将在事务内自动释放下单时已扣减的库存并写入库存流水（StockLedger）；已发货仅退款不回补库存。
+                        </>
+                      )}
+                    </span>
+                  </div>
+                )}
 
               {/* AI 审核建议 */}
               <div className="space-y-2">

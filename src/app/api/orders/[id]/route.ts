@@ -59,7 +59,7 @@ function buildStatusTimeline(order: {
         order.carrier && order.trackingNo
           ? `${order.carrier} · 单号 ${order.trackingNo}`
           : order.status === "COMPLETED"
-          ? "已发货完成"
+          ? "已完成（待补录物流单号）"
           : "暂无物流单号",
     },
   ];
@@ -82,11 +82,19 @@ function buildStatusTimeline(order: {
 }
 
 export async function GET(
-  _req: NextRequest,
+  req: NextRequest,
   context: { params: { id: string } }
 ) {
   try {
     const id = context.params.id;
+    const { searchParams } = new URL(req.url);
+    const isBuyerHeader = req.headers.get("x-user-role") === "BUYER";
+    const headerUserId = req.headers.get("x-user-id")?.trim() || "";
+    if (isBuyerHeader && !headerUserId) {
+      return NextResponse.json({ error: "缺少买家身份标识" }, { status: 403 });
+    }
+    const requesterUserId = isBuyerHeader ? headerUserId : searchParams.get("userId")?.trim() || "";
+
     const order = await prisma.order.findUnique({
       where: { id },
       include: {
@@ -121,6 +129,11 @@ export async function GET(
 
     if (!order) {
       return NextResponse.json({ error: "订单不存在" }, { status: 404 });
+    }
+
+    // 买家作用域防越权查询其他买家订单（真实登录态门禁由 Agent 6 与 Master 统一接入）
+    if (requesterUserId && order.userId !== requesterUserId) {
+      return NextResponse.json({ error: "无权查看其他买家的订单详情" }, { status: 403 });
     }
 
     const [logs, stockLedgers] = await Promise.all([

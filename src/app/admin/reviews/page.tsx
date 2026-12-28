@@ -1,6 +1,6 @@
 "use client";
 
-import React, { useCallback, useEffect, useState } from "react";
+import React, { useCallback, useEffect, useRef, useState } from "react";
 import {
   AlertCircle,
   CheckCircle2,
@@ -50,8 +50,29 @@ export default function AdminReviewsPage() {
   const [submitting, setSubmitting] = useState(false);
   const [aiGeneratingId, setAiGeneratingId] = useState<string | null>(null);
   const [editingId, setEditingId] = useState<string | null>(null);
-  const [replyText, setReplyText] = useState("");
+  const [draftsByReviewId, setDraftsByReviewId] = useState<Record<string, string>>({});
   const [feedback, setFeedback] = useState<{ type: "success" | "error"; text: string } | null>(null);
+
+  // 严格绑定当前正在编辑的 reviewId 与递增请求 token，切换编辑或取消后立即丢弃旧异步 AI 响应
+  const activeEditIdRef = useRef<string | null>(null);
+  const aiRequestTokenRef = useRef<number>(0);
+
+  const openEditor = useCallback((reviewId: string, initialText?: string) => {
+    aiRequestTokenRef.current += 1;
+    activeEditIdRef.current = reviewId;
+    setEditingId(reviewId);
+    setAiGeneratingId(null);
+    if (initialText !== undefined) {
+      setDraftsByReviewId((prev) => ({ ...prev, [reviewId]: initialText }));
+    }
+  }, []);
+
+  const closeEditor = useCallback(() => {
+    aiRequestTokenRef.current += 1;
+    activeEditIdRef.current = null;
+    setEditingId(null);
+    setAiGeneratingId(null);
+  }, []);
 
   const showToast = useCallback((type: "success" | "error", text: string) => {
     setFeedback({ type, text });
@@ -95,7 +116,8 @@ export default function AdminReviewsPage() {
   }, [load]);
 
   async function submitReply(id: string) {
-    if (!replyText.trim()) {
+    const currentDraft = (draftsByReviewId[id] || "").trim();
+    if (!currentDraft) {
       showToast("error", "请输入回复内容");
       return;
     }
@@ -104,15 +126,19 @@ export default function AdminReviewsPage() {
       const res = await fetch("/api/trade/reviews", {
         method: "PATCH",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ id, reply: replyText.trim() }),
+        body: JSON.stringify({ id, reply: currentDraft }),
       });
       const data = await res.json();
       if (!res.ok) {
         showToast("error", data.error || "保存回复失败");
         return;
       }
-      setEditingId(null);
-      setReplyText("");
+      closeEditor();
+      setDraftsByReviewId((prev) => {
+        const next = { ...prev };
+        delete next[id];
+        return next;
+      });
       showToast("success", "商家回复已保存并同步入库");
       await load();
     } catch {
@@ -123,8 +149,16 @@ export default function AdminReviewsPage() {
   }
 
   async function generateAiReply(review: ReviewRow) {
-    setEditingId(review.id);
-    setAiGeneratingId(review.id);
+    const targetReviewId = review.id;
+    const requestToken = ++aiRequestTokenRef.current;
+    activeEditIdRef.current = targetReviewId;
+    setEditingId(targetReviewId);
+    setAiGeneratingId(targetReviewId);
+
+    const isStillCurrent = () =>
+      aiRequestTokenRef.current === requestToken &&
+      activeEditIdRef.current === targetReviewId;
+
     try {
       const prompt = `请以电商客服口吻，为买家「${review.user.nickname}」对商品「${review.product.name}」的 ${review.rating} 星评价（内容：“${review.content}”）撰写一条简短真诚、礼貌得体的商家回复（80字以内，直接输出回复正文）。`;
       const res = await fetch("/api/ai/chat", {
@@ -133,16 +167,26 @@ export default function AdminReviewsPage() {
         body: JSON.stringify({ message: prompt, pageContext: "交易评价" }),
       });
       const data = await res.json();
-      // 当配置了真实 LLM 时直接使用模型生成的回复；若降级到本地经营查数引擎，则使用针对评价语境定制的礼貌回复模板
-      if (res.ok && data.mode === "llm" && typeof data.reply === "string" && data.reply.trim()) {
-        setReplyText(data.reply.trim());
-      } else {
-        setReplyText(buildPoliteFallbackReply(review));
-      }
+
+      // 若期间用户已切换到其他评价或关闭了编辑框，直接丢弃旧响应
+      if (!isStillCurrent()) return;
+
+      const generatedText =
+        res.ok && data.mode === "llm" && typeof data.reply === "string" && data.reply.trim()
+          ? data.reply.trim()
+          : buildPoliteFallbackReply(review);
+
+      setDraftsByReviewId((prev) => ({ ...prev, [targetReviewId]: generatedText }));
     } catch {
-      setReplyText(buildPoliteFallbackReply(review));
+      if (!isStillCurrent()) return;
+      setDraftsByReviewId((prev) => ({
+        ...prev,
+        [targetReviewId]: buildPoliteFallbackReply(review),
+      }));
     } finally {
-      setAiGeneratingId(null);
+      if (aiRequestTokenRef.current === requestToken) {
+        setAiGeneratingId(null);
+      }
     }
   }
 
@@ -308,6 +352,7 @@ export default function AdminReviewsPage() {
           <div className="space-y-3">
             {items.map((r) => {
               const isEditing = editingId === r.id;
+              const currentDraft = draftsByReviewId[r.id] ?? "";
               return (
                 <div
                   key={r.id}
@@ -351,8 +396,13 @@ export default function AdminReviewsPage() {
                     <div className="space-y-2 pt-1">
                       <textarea
                         rows={3}
-                        value={replyText}
-                        onChange={(e) => setReplyText(e.target.value)}
+                        value={currentDraft}
+                        onChange={(e) =>
+                          setDraftsByReviewId((prev) => ({
+                            ...prev,
+                            [r.id]: e.target.value,
+                          }))
+                        }
                         placeholder="输入商家回复内容..."
                         className="w-full px-3 py-2 text-xs border border-[var(--el-border-color-light)] rounded-lg bg-[var(--el-bg-color)] text-[var(--el-text-color-primary)] focus:outline-none focus:border-[#409eff]"
                       />
@@ -371,17 +421,14 @@ export default function AdminReviewsPage() {
                         <div className="flex items-center gap-2">
                           <button
                             type="button"
-                            onClick={() => {
-                              setEditingId(null);
-                              setReplyText("");
-                            }}
+                            onClick={closeEditor}
                             className="px-3 py-1.5 rounded-lg border border-[var(--el-border-color-light)] text-xs text-[var(--el-text-color-secondary)]"
                           >
                             取消
                           </button>
                           <button
                             type="button"
-                            disabled={submitting || !replyText.trim()}
+                            disabled={submitting || !currentDraft.trim()}
                             onClick={() => submitReply(r.id)}
                             className="px-3.5 py-1.5 rounded-lg bg-[#409eff] text-white text-xs font-medium hover:bg-[#1677ff] disabled:opacity-50"
                           >
@@ -398,10 +445,7 @@ export default function AdminReviewsPage() {
                       </div>
                       <button
                         type="button"
-                        onClick={() => {
-                          setEditingId(r.id);
-                          setReplyText(r.reply || "");
-                        }}
+                        onClick={() => openEditor(r.id, r.reply || "")}
                         className="inline-flex items-center gap-1 text-[#409eff] hover:underline shrink-0"
                       >
                         <Edit3 className="w-3.5 h-3.5" />
@@ -412,10 +456,7 @@ export default function AdminReviewsPage() {
                     <div className="flex flex-wrap items-center gap-3 pt-1">
                       <button
                         type="button"
-                        onClick={() => {
-                          setEditingId(r.id);
-                          setReplyText("");
-                        }}
+                        onClick={() => openEditor(r.id, draftsByReviewId[r.id] ?? "")}
                         className="text-xs text-[#409eff] font-medium hover:underline"
                       >
                         回复此评价

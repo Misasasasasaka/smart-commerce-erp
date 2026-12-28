@@ -239,7 +239,7 @@ export default function AdminOrdersPage() {
   async function updateSingleStatus(
     id: string,
     next: string,
-    extra?: { carrier?: string; trackingNo?: string }
+    extra?: { carrier?: string; trackingNo?: string; action?: string }
   ) {
     setSubmitting(true);
     try {
@@ -780,6 +780,47 @@ export default function AdminOrdersPage() {
                       </div>
                     </div>
                   </div>
+
+                  {/* 已完成无运单号仅补录物流（不扣减库存） */}
+                  {detail.order.status === "COMPLETED" && !detail.order.trackingNo && (
+                    <div className="p-3.5 rounded-xl border border-[var(--el-color-primary-light-5)] bg-[var(--el-color-primary-light-9)] space-y-2.5">
+                      <div className="font-semibold text-[#409eff]">
+                        补录物流单号（已完成订单仅补录运单，不重复扣库存）
+                      </div>
+                      <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                        <select
+                          value={shipCarrier}
+                          onChange={(e) => setShipCarrier(e.target.value)}
+                          className="px-3 py-1.5 rounded-lg border border-[var(--el-border-color-light)] bg-[var(--el-bg-color)] text-[var(--el-text-color-primary)]"
+                        >
+                          <option value="顺丰速运">顺丰速运</option>
+                          <option value="京东物流">京东物流</option>
+                          <option value="中通快递">中通快递</option>
+                          <option value="圆通速递">圆通速递</option>
+                        </select>
+                        <input
+                          value={shipTrackingNo}
+                          onChange={(e) => setShipTrackingNo(e.target.value)}
+                          placeholder="输入物流单号（留空将自动生成）"
+                          className="px-3 py-1.5 rounded-lg border border-[var(--el-border-color-light)] bg-[var(--el-bg-color)] text-[var(--el-text-color-primary)]"
+                        />
+                      </div>
+                      <button
+                        type="button"
+                        disabled={submitting}
+                        onClick={() =>
+                          updateSingleStatus(detail.order.id, "COMPLETED", {
+                            action: "BACKFILL_TRACKING",
+                            carrier: shipCarrier,
+                            trackingNo: shipTrackingNo,
+                          })
+                        }
+                        className="px-3 py-1.5 rounded-lg bg-[#409eff] text-white font-medium hover:bg-[#1677ff] disabled:opacity-50"
+                      >
+                        仅补录物流单号
+                      </button>
+                    </div>
+                  )}
 
                   {/* 快速发货表单（待发货/部分发货可见） */}
                   {(detail.order.status === "PENDING_SHIP" ||
