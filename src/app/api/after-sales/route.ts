@@ -18,6 +18,58 @@ function fromCents(cents: number): number {
   return Number((cents / 100).toFixed(2));
 }
 
+/**
+ * 确定性最大余数法（Largest Remainder Method）按整数分将订单实付总额分配至每条 OrderItem：
+ * - 严格按 item.id 升序预排序，与退款申请顺序完全无关
+ * - 所有明细配额之和严格等于 orderTotalCents，绝不超付或少一分
+ */
+function allocateOrderItemCents(
+  orderTotalCents: number,
+  items: Array<{ id: string; unitPrice: number; quantity: number }>
+): Map<string, number> {
+  const result = new Map<string, number>();
+  if (items.length === 0 || orderTotalCents <= 0) {
+    for (const it of items) result.set(it.id, 0);
+    return result;
+  }
+
+  const sorted = [...items].sort((a, b) => a.id.localeCompare(b.id));
+  const entries = sorted.map((it) => {
+    const grossCents = Math.max(0, toCents(it.unitPrice) * it.quantity);
+    return { id: it.id, grossCents };
+  });
+  const grossTotal = entries.reduce((sum, e) => sum + e.grossCents, 0);
+
+  if (grossTotal <= 0) {
+    entries.forEach((e, idx) => result.set(e.id, idx === 0 ? orderTotalCents : 0));
+    return result;
+  }
+
+  const totalBig = BigInt(orderTotalCents);
+  const grossTotalBig = BigInt(grossTotal);
+  const parts = entries.map((e) => {
+    const num = totalBig * BigInt(e.grossCents);
+    const floorVal = Number(num / grossTotalBig);
+    const remainder = num % grossTotalBig;
+    return { id: e.id, grossCents: e.grossCents, floorVal, remainder };
+  });
+
+  const floorSum = parts.reduce((sum, pt) => sum + pt.floorVal, 0);
+  const leftover = orderTotalCents - floorSum;
+
+  const ranked = [...parts].sort((a, b) => {
+    if (a.remainder !== b.remainder) return b.remainder > a.remainder ? 1 : -1;
+    if (a.grossCents !== b.grossCents) return b.grossCents - a.grossCents;
+    return a.id.localeCompare(b.id);
+  });
+
+  const bonusSet = new Set(ranked.slice(0, Math.max(0, leftover)).map((pt) => pt.id));
+  for (const pt of parts) {
+    result.set(pt.id, pt.floorVal + (bonusSet.has(pt.id) ? 1 : 0));
+  }
+  return result;
+}
+
 function makeRestockLedgerNo(prefix: string, seq = 0): string {
   const datePart = new Date().toISOString().slice(0, 10).replace(/-/g, "");
   const rand = Math.floor(10000 + Math.random() * 89999);
@@ -117,17 +169,20 @@ export async function POST(req: NextRequest) {
     const body = await req.json();
     const {
       orderId,
-      itemId,
+      orderItemId: rawOrderItemId,
+      itemId: rawItemId,
       quantity,
       refundType = "RETURN_REFUND",
       reason = "商品尺码/规格不合适",
     } = body as {
       orderId?: string;
+      orderItemId?: string;
       itemId?: string;
       quantity?: number;
       refundType?: string;
       reason?: string;
     };
+    const itemId = String(rawOrderItemId || rawItemId || "").trim() || undefined;
 
     if (!orderId) {
       return NextResponse.json({ error: "缺少订单 ID" }, { status: 400 });
@@ -187,18 +242,37 @@ export async function POST(req: NextRequest) {
           (it) => it.productName === targetItem.productName && it.spec === targetItem.spec
         ).length;
 
-        // 优先按稳定 orderItemId 核算已退/申请中数量，绝不将同名同规格不同 SKU 合并核算
+        // 若订单已存在无 orderItemId 绑定的整单售后单，禁止再拆单提交
+        const wholeOrderActive = activeAfterSales.find(
+          (a) => !a.orderItemId && !a.productId && toCents(a.refundAmount) >= orderTotalCents
+        );
+        if (wholeOrderActive) {
+          throw new Error(
+            `CONFLICT:该订单已存在整单售后单（${wholeOrderActive.refundNo}），请勿重复提交`
+          );
+        }
+
+        // 优先按稳定 orderItemId 核算已退/申请中数量与累计已退整数分，绝不将同名同规格不同 SKU 合并核算
         let sameItemRefundedQty = 0;
+        let sameItemRefundedCents = 0;
         for (const a of activeAfterSales) {
           if (a.orderItemId) {
             if (a.orderItemId === targetItem.id) {
               sameItemRefundedQty += a.quantity;
+              sameItemRefundedCents += toCents(a.refundAmount);
             }
             continue;
           }
           if (a.productId) {
+            const sameProdCount = order.items.filter((it) => it.productId === a.productId).length;
             if (a.productId === targetItem.productId) {
+              if (sameProdCount > 1) {
+                throw new Error(
+                  "CONFLICT:该订单存在缺少 orderItemId 的历史同商品多明细售后记录，无法自动核算可退数量，请人工核对处理"
+                );
+              }
               sameItemRefundedQty += a.quantity;
+              sameItemRefundedCents += toCents(a.refundAmount);
             }
             continue;
           }
@@ -209,10 +283,12 @@ export async function POST(req: NextRequest) {
               );
             }
             sameItemRefundedQty += a.quantity;
+            sameItemRefundedCents += toCents(a.refundAmount);
           }
         }
 
-        if (sameItemRefundedQty + reqQty > targetItem.quantity) {
+        const nextTotalQty = sameItemRefundedQty + reqQty;
+        if (nextTotalQty > targetItem.quantity) {
           throw new Error(
             `CONFLICT:商品「${targetItem.productName}」当前明细已申请/完成退款 ${sameItemRefundedQty} 件，超出购买数量 ${targetItem.quantity} 件`
           );
@@ -222,14 +298,21 @@ export async function POST(req: NextRequest) {
           throw new Error("CONFLICT:该订单已全额申请或完成售后退款，请勿重复提交");
         }
 
+        // 确定性最大余数法分配明细实付配额，同明细多次部分退款按累计目标差额计算（顺序无关，零尾差）
+        const itemQuotaMap = allocateOrderItemCents(orderTotalCents, order.items);
+        const itemQuotaCents = itemQuotaMap.get(targetItem.id) ?? 0;
+        const targetCumulativeCents = Math.round(
+          (itemQuotaCents * nextTotalQty) / targetItem.quantity
+        );
+        const itemDiffCents = Math.max(0, targetCumulativeCents - sameItemRefundedCents);
+
         persistedOrderItemId = targetItem.id;
         persistedProductId = targetItem.productId;
         persistedSkuCode = targetItem.product?.skuCode || null;
         productName = targetItem.productName;
         spec = targetItem.spec;
         refundQty = reqQty;
-        const itemSubtotalCents = toCents(targetItem.unitPrice) * reqQty;
-        refundAmountCents = Math.min(remainingRefundableCents, itemSubtotalCents);
+        refundAmountCents = Math.min(remainingRefundableCents, itemDiffCents);
       } else {
         const existingActive = activeAfterSales[0];
         if (existingActive) {

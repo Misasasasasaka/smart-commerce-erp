@@ -43,6 +43,105 @@ function fromCents(cents: number): number {
   return Number((cents / 100).toFixed(2));
 }
 
+interface RemainingShipItem {
+  orderItemId: string;
+  productId: string;
+  productName: string;
+  spec: string;
+  orderedQuantity: number;
+  refundedQuantity: number;
+  remainingQuantity: number;
+}
+
+/**
+ * 按稳定 orderItemId 计算订单各商品明细的未退款剩余可发件数。
+ * - 若存在缺失 orderItemId/productId 且无法唯一归属的历史已完成售后记录，fail-closed 抛出 CONFLICT。
+ */
+function resolveRemainingShippableItems(order: {
+  orderNo: string;
+  totalAmount: number;
+  items: Array<{
+    id: string;
+    productId: string;
+    productName: string;
+    spec: string;
+    quantity: number;
+  }>;
+  afterSales: Array<{
+    id: string;
+    refundNo: string;
+    status: string;
+    orderItemId?: string | null;
+    productId?: string | null;
+    productName: string;
+    spec: string;
+    quantity: number;
+    refundAmount: number;
+  }>;
+}): RemainingShipItem[] {
+  const completed = order.afterSales.filter((a) => a.status === "COMPLETED");
+  const refundedByItemId = new Map<string, number>();
+
+  for (const a of completed) {
+    if (a.orderItemId) {
+      const target = order.items.find((it) => it.id === a.orderItemId);
+      if (!target) {
+        throw new Error(
+          `CONFLICT:订单 ${order.orderNo} 售后单 ${a.refundNo} 绑定的 orderItemId 不存在于订单明细中，无法确认剩余可发货商品，请人工核对`
+        );
+      }
+      refundedByItemId.set(target.id, (refundedByItemId.get(target.id) || 0) + a.quantity);
+      continue;
+    }
+
+    if (a.productId) {
+      const matched = order.items.filter((it) => it.productId === a.productId);
+      if (matched.length !== 1) {
+        throw new Error(
+          `CONFLICT:订单 ${order.orderNo} 历史售后单 ${a.refundNo} 缺少 orderItemId 且无法唯一匹配商品明细，已拒绝自动发货，请人工核对`
+        );
+      }
+      refundedByItemId.set(matched[0].id, (refundedByItemId.get(matched[0].id) || 0) + a.quantity);
+      continue;
+    }
+
+    // 历史遗留记录无 orderItemId/productId
+    if (order.items.length === 1) {
+      const only = order.items[0];
+      refundedByItemId.set(only.id, (refundedByItemId.get(only.id) || 0) + a.quantity);
+      continue;
+    }
+
+    const exactMatches = order.items.filter(
+      (it) => it.productName === a.productName && it.spec === a.spec
+    );
+    if (exactMatches.length === 1) {
+      refundedByItemId.set(
+        exactMatches[0].id,
+        (refundedByItemId.get(exactMatches[0].id) || 0) + a.quantity
+      );
+      continue;
+    }
+
+    throw new Error(
+      `CONFLICT:订单 ${order.orderNo} 存在无法唯一归属明细的历史售后单 ${a.refundNo}（缺少 orderItemId），已按 fail-closed 策略拒绝发货，请人工核对`
+    );
+  }
+
+  return order.items.map((it) => {
+    const refundedQty = Math.min(it.quantity, refundedByItemId.get(it.id) || 0);
+    return {
+      orderItemId: it.id,
+      productId: it.productId,
+      productName: it.productName,
+      spec: it.spec,
+      orderedQuantity: it.quantity,
+      refundedQuantity: refundedQty,
+      remainingQuantity: Math.max(0, it.quantity - refundedQty),
+    };
+  });
+}
+
 function makeLedgerNo(prefix: string, seq = 0): string {
   const datePart = new Date().toISOString().slice(0, 10).replace(/-/g, "");
   const rand = Math.floor(10000 + Math.random() * 89999);
@@ -388,7 +487,7 @@ export async function PATCH(req: NextRequest) {
         };
       }
 
-      const updated: Array<{ id: string; orderNo: string; status: string }> = [];
+      const updated: Array<{ id: string; orderNo: string; status: string; shippedItems?: RemainingShipItem[] }> = [];
       const skipped: Array<{ id: string; orderNo: string; reason: string }> = [];
 
       for (const order of orders) {
@@ -474,16 +573,57 @@ export async function PATCH(req: NextRequest) {
         }
 
         // 若存在全额退款或存在待审核售后，禁止发货
+        // 存在待审核售后时必须先处理售后，禁止发货
         if (
           (resolvedStatus === "COMPLETED" || resolvedStatus === "PARTIAL_SHIPPED") &&
-          (isFullyRefunded || order.afterSales.some((a) => a.status === "COMPLETED" || a.status === "PENDING"))
+          order.afterSales.some((a) => a.status === "PENDING")
         ) {
-          const reason = `订单 ${order.orderNo} 存在待审核或已完成退款记录，禁止发货`;
+          const reason = `订单 ${order.orderNo} 存在待审核售后单，请先处理售后后再发货`;
+          if (!isBatch) {
+            throw new Error(`CONFLICT:${reason}`);
+          }
+          skipped.push({ id: order.id, orderNo: order.orderNo, reason });
+          continue;
+        }
+
+        // 全额退款订单禁止发货
+        if (
+          (resolvedStatus === "COMPLETED" || resolvedStatus === "PARTIAL_SHIPPED") &&
+          isFullyRefunded
+        ) {
+          const reason = `订单 ${order.orderNo} 已全额退款，禁止发货`;
           if (!isBatch) {
             throw new Error(`INVALID_TRANSITION:${reason}`);
           }
           skipped.push({ id: order.id, orderNo: order.orderNo, reason });
           continue;
+        }
+
+        // 未发货完成部分退款后：按稳定 orderItemId 核算未退款剩余件数，仅发剩余商品；历史无法确认明细时 fail-closed 拦截
+        let remainingShipItems: RemainingShipItem[] = [];
+        if (resolvedStatus === "COMPLETED" || resolvedStatus === "PARTIAL_SHIPPED") {
+          try {
+            const allItemStates = resolveRemainingShippableItems(order);
+            remainingShipItems = allItemStates.filter((it) => it.remainingQuantity > 0);
+          } catch (e) {
+            const msg = e instanceof Error ? e.message : "CONFLICT:无法确认剩余可发货商品";
+            if (!isBatch) throw new Error(msg);
+            skipped.push({
+              id: order.id,
+              orderNo: order.orderNo,
+              reason: msg.replace(/^(CONFLICT|INVALID_TRANSITION):/, ""),
+            });
+            continue;
+          }
+
+          if (order.items.length > 0 && remainingShipItems.length === 0) {
+            const reason = `订单 ${order.orderNo} 所有商品均已退款，无可发货剩余件数，禁止发货`;
+            if (!isBatch) {
+              throw new Error(`INVALID_TRANSITION:${reason}`);
+            }
+            skipped.push({ id: order.id, orderNo: order.orderNo, reason });
+            continue;
+          }
         }
 
         const updateData: Record<string, unknown> = { status: resolvedStatus };
@@ -510,9 +650,17 @@ export async function PATCH(req: NextRequest) {
           continue;
         }
 
-        // 取消/关闭未发货订单时按「未曾回补过的剩余数量」回补库存，彻底杜绝与售后退款重复回补
+        // 取消/关闭未发货订单时按「稳定 orderItemId 未退剩余件数与未回补流水差额」回补库存，历史歧义 fail-closed
         let restoredTotalUnits = 0;
         if (resolvedStatus === "CLOSED") {
+          const remainingQtyByItemId = new Map<string, number>();
+          if (order.afterSales.some((a) => a.status === "COMPLETED")) {
+            const itemStates = resolveRemainingShippableItems(order);
+            for (const st of itemStates) {
+              remainingQtyByItemId.set(st.orderItemId, st.remainingQuantity);
+            }
+          }
+
           const refNos = [order.orderNo, ...order.afterSales.map((a) => a.refundNo)];
           const existingRestocks = await tx.stockLedger.findMany({
             where: { refNo: { in: refNos }, delta: { gt: 0 } },
@@ -527,7 +675,13 @@ export async function PATCH(req: NextRequest) {
             const prod = await tx.product.findUnique({ where: { id: item.productId } });
             if (!prod) continue;
             const alreadyRestocked = restockedBySku.get(prod.skuCode) || 0;
-            const remainingToRestore = Math.max(0, item.quantity - alreadyRestocked);
+            const unrefundedCap = remainingQtyByItemId.has(item.id)
+              ? remainingQtyByItemId.get(item.id)!
+              : item.quantity;
+            const remainingToRestore = Math.min(
+              unrefundedCap,
+              Math.max(0, item.quantity - alreadyRestocked)
+            );
             // 先扣减本次已消耗的已回补额度，防止同一订单同 SKU 多行重复计算
             restockedBySku.set(prod.skuCode, Math.max(0, alreadyRestocked - item.quantity));
             if (remainingToRestore <= 0) continue;
@@ -569,6 +723,16 @@ export async function PATCH(req: NextRequest) {
         if (updateData.carrier && updateData.trackingNo) {
           detailParts.push(`物流 ${String(updateData.carrier)} ${String(updateData.trackingNo)}`);
         }
+        if (
+          (resolvedStatus === "COMPLETED" || resolvedStatus === "PARTIAL_SHIPPED") &&
+          remainingShipItems.length > 0 &&
+          order.afterSales.some((a) => a.status === "COMPLETED")
+        ) {
+          const shippedDesc = remainingShipItems
+            .map((it) => `${it.productName} × ${it.remainingQuantity}`)
+            .join("、");
+          detailParts.push(`部分退款后仅发剩余未退商品：${shippedDesc}`);
+        }
         if (resolvedStatus === "CLOSED" && restoredTotalUnits > 0) {
           detailParts.push(`已自动回补商品库存 +${restoredTotalUnits}`);
         }
@@ -585,7 +749,7 @@ export async function PATCH(req: NextRequest) {
           },
         });
 
-        updated.push({ id: order.id, orderNo: order.orderNo, status: resolvedStatus });
+        updated.push({ id: order.id, orderNo: order.orderNo, status: resolvedStatus, ...(remainingShipItems.length > 0 ? { shippedItems: remainingShipItems } : {}) });
       }
 
       return { notFound: false as const, updated, skipped };
@@ -600,7 +764,8 @@ export async function PATCH(req: NextRequest) {
         where: { id: targetIds[0] },
         include: { items: true, afterSales: true },
       });
-      return NextResponse.json({ order: freshOrder });
+      const firstUpdated = result.updated[0];
+      return NextResponse.json({ order: freshOrder, ...(firstUpdated?.shippedItems ? { shippedItems: firstUpdated.shippedItems } : {}) });
     }
 
     return NextResponse.json({
