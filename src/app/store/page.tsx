@@ -59,6 +59,10 @@ export default function StorefrontPage() {
           paymentMethod,
         }),
       });
+      if (res.status === 401) {
+        window.location.href = "/login?redirect=/store";
+        return;
+      }
       const data = await res.json();
       if (res.ok) {
         setOrderSuccess(data.order.orderNo);
