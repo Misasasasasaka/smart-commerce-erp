@@ -49,7 +49,7 @@ export async function POST(req: NextRequest) {
     const afterSale = await prisma.$transaction(async (tx) => {
       const order = await tx.order.findUnique({
         where: { id: orderId },
-        include: { items: true, afterSales: true },
+        include: { items: { include: { product: { select: { skuCode: true } } } }, afterSales: true },
       });
 
       if (!order) {
@@ -84,6 +84,9 @@ export async function POST(req: NextRequest) {
       let spec: string;
       let quantity: number;
       let refundAmount: number;
+      let boundOrderItemId: string | null = null;
+      let boundProductId: string | null = null;
+      let boundSkuCode: string | null = null;
 
       if (itemId) {
         const targetItem = order.items.find((it) => it.id === itemId);
@@ -98,6 +101,9 @@ export async function POST(req: NextRequest) {
         const itemGross = targetItem.unitPrice * targetItem.quantity;
         const ratio = itemsSubtotal > 0 ? Math.min(1, order.totalAmount / itemsSubtotal) : 1;
 
+        boundOrderItemId = targetItem.id;
+        boundProductId = targetItem.productId;
+        boundSkuCode = targetItem.product?.skuCode ?? null;
         productName = targetItem.productName;
         spec = targetItem.spec;
         quantity = targetItem.quantity;
@@ -107,6 +113,9 @@ export async function POST(req: NextRequest) {
         );
       } else if (order.items.length === 1) {
         const onlyItem = order.items[0];
+        boundOrderItemId = onlyItem.id;
+        boundProductId = onlyItem.productId;
+        boundSkuCode = onlyItem.product?.skuCode ?? null;
         productName = onlyItem.productName;
         spec = onlyItem.spec;
         quantity = onlyItem.quantity;
@@ -133,6 +142,9 @@ export async function POST(req: NextRequest) {
           refundNo,
           orderId: order.id,
           userId: buyer.id,
+          orderItemId: boundOrderItemId,
+          productId: boundProductId,
+          skuCode: boundSkuCode,
           productName,
           spec,
           quantity,

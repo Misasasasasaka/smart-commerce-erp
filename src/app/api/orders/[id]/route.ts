@@ -1,3 +1,4 @@
+import { hasAnyRequiredPermission, requireAuthAndPermission } from "@/lib/auth";
 import { NextRequest, NextResponse } from "next/server";
 import { prisma } from "@/lib/prisma";
 
@@ -87,13 +88,12 @@ export async function GET(
 ) {
   try {
     const id = context.params.id;
-    const { searchParams } = new URL(req.url);
-    const isBuyerHeader = req.headers.get("x-user-role") === "BUYER";
-    const headerUserId = req.headers.get("x-user-id")?.trim() || "";
-    if (isBuyerHeader && !headerUserId) {
-      return NextResponse.json({ error: "缺少买家身份标识" }, { status: 403 });
-    }
-    const requesterUserId = isBuyerHeader ? headerUserId : searchParams.get("userId")?.trim() || "";
+    const __auth = await requireAuthAndPermission(req, []);
+    if (!__auth.ok) return __auth.response;
+    const __isStaff = hasAnyRequiredPermission(__auth.auth.permissions, [
+      "trade:order", "orders:read", "orders:*", "warehouse:shipment", "warehouse:*", "dashboard:view", "dashboard:read",
+    ]);
+    const requesterUserId = __isStaff ? "" : __auth.auth.user.id;
 
     const order = await prisma.order.findUnique({
       where: { id },

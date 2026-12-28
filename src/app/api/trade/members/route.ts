@@ -1,3 +1,4 @@
+import { requireAuthAndPermission } from "@/lib/auth";
 import { NextRequest, NextResponse } from "next/server";
 import { prisma } from "@/lib/prisma";
 
@@ -17,6 +18,9 @@ function resolveMemberTier(totalSpent: number): {
 }
 
 export async function GET(req: NextRequest) {
+  const __auth = await requireAuthAndPermission(req, ["trade:member", "trade:read", "trade:*"]);
+  if (!__auth.ok) return __auth.response;
+
   try {
     const { searchParams } = new URL(req.url);
     const q = searchParams.get("q")?.trim().toLowerCase() || "";

@@ -1,3 +1,4 @@
+import { requireAuthAndPermission } from "@/lib/auth";
 import { NextRequest, NextResponse } from "next/server";
 import { prisma } from "@/lib/prisma";
 
@@ -23,6 +24,9 @@ function escapeCsvCell(value: unknown): string {
 }
 
 export async function GET(req: NextRequest) {
+  const __auth = await requireAuthAndPermission(req, ["trade:order", "orders:read", "orders:*"]);
+  if (!__auth.ok) return __auth.response;
+
   try {
     const { searchParams } = new URL(req.url);
     const status = searchParams.get("status") || "ALL";

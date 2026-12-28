@@ -341,6 +341,7 @@ export async function collectScopedBusinessSnapshot(
     "warehouse:ledger",
     "procurement:order",
     "ai:action",
+    "warehouse:shipment",
   ]);
   const canCatalog = hasAnyRequiredPermission(permissions, [
     "catalog:product",
@@ -472,7 +473,10 @@ export async function collectScopedBusinessSnapshot(
       : undefined,
     budgetSummary,
     topProducts: canCatalog
-      ? products.slice(0, 5).map((p) => ({
+      ? [
+          ...products.filter((p) => p.stock > 0).slice(0, 5),
+          ...products.filter((p) => p.stock <= 0).slice(0, 3),
+        ].slice(0, 8).map((p) => ({
           id: p.id,
           skuCode: p.skuCode,
           name: p.name,

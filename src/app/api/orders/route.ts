@@ -61,12 +61,12 @@ export async function GET(req: NextRequest) {
     const paymentMethod = searchParams.get("paymentMethod") || "ALL";
     const region = searchParams.get("region") || "ALL";
     const q = searchParams.get("q")?.trim() || "";
-    const isBuyerHeader = req.headers.get("x-user-role") === "BUYER";
-    const headerUserId = req.headers.get("x-user-id")?.trim() || "";
-    if (isBuyerHeader && !headerUserId) {
-      return NextResponse.json({ error: "缺少买家身份标识" }, { status: 403 });
-    }
-    const buyerScopeId = isBuyerHeader ? headerUserId : searchParams.get("userId")?.trim() || "";
+    const __auth = await requireAuthAndPermission(req, []);
+    if (!__auth.ok) return __auth.response;
+    const __isStaff = hasAnyRequiredPermission(__auth.auth.permissions, [
+      "trade:order", "orders:read", "orders:*", "warehouse:shipment", "warehouse:*", "dashboard:view", "dashboard:read",
+    ]);
+    const buyerScopeId = __isStaff ? (searchParams.get("userId")?.trim() || "") : __auth.auth.user.id;
 
     const where: Record<string, unknown> = {};
     if (buyerScopeId) where.userId = buyerScopeId;
@@ -152,6 +152,8 @@ export async function GET(req: NextRequest) {
 
 // C 端下单（事务内原子扣减库存 + 创建订单 + 写入库存流水与动态，兼容单品与多商品 items）
 export async function POST(req: NextRequest) {
+  const __postAuth = await requireAuthAndPermission(req, []);
+  if (!__postAuth.ok) return __postAuth.response;
   try {
     const body = await req.json();
     const {
@@ -335,6 +337,8 @@ export async function POST(req: NextRequest) {
 
 // B 端订单状态流转（严格状态机 + 已完成无运单号仅补录物流 + 取消按未回补差额恢复库存 + 写 ActivityLog）
 export async function PATCH(req: NextRequest) {
+  const __patchAuth = await requireAuthAndPermission(req, ["trade:order", "trade:*", "orders:write", "orders:*"]);
+  if (!__patchAuth.ok) return __patchAuth.response;
   try {
     const body = await req.json();
     const {

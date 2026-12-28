@@ -1,3 +1,4 @@
+import { requireAuthAndPermission } from "@/lib/auth";
 import { NextRequest, NextResponse } from "next/server";
 import { prisma } from "@/lib/prisma";
 
@@ -15,6 +16,9 @@ export async function GET(
   _req: NextRequest,
   context: { params: { id: string } }
 ) {
+  const __auth = await requireAuthAndPermission(_req, ["trade:member", "trade:read", "trade:*"]);
+  if (!__auth.ok) return __auth.response;
+
   try {
     const id = context.params.id;
     const member = await prisma.user.findUnique({

@@ -1,3 +1,4 @@
+import { USER_PUBLIC_SELECT } from "@/lib/auth";
 import { NextRequest, NextResponse } from "next/server";
 import { prisma } from "@/lib/prisma";
 import { requireSignedBuyerSession } from "../_lib/buyer-session";
@@ -84,7 +85,7 @@ export async function POST(req: NextRequest) {
     const review = await prisma.$transaction(async (tx) => {
       const order = await tx.order.findUnique({
         where: { id: orderId },
-        include: { items: true, user: true },
+        include: { items: true, user: { select: USER_PUBLIC_SELECT } },
       });
 
       if (!order) {

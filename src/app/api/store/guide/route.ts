@@ -31,11 +31,20 @@ export async function POST(req: NextRequest) {
       }
     }
 
+    const hiddenCats = await prisma.category.findMany({
+      where: { status: "HIDDEN" },
+      select: { name: true },
+    });
+    const hiddenCatNames = hiddenCats.map((c) => c.name);
+
     const products = await prisma.product.findMany({
       where: {
         status: "ON_SALE",
         stock: { gt: 0 },
-        ...(category ? { category: { contains: category } } : {}),
+        AND: [
+          ...(hiddenCatNames.length > 0 ? [{ category: { notIn: hiddenCatNames } }] : []),
+          ...(category ? [{ category: { contains: category } }] : []),
+        ],
         ...(maxBudget ? { price: { lte: maxBudget } } : {}),
       },
       orderBy: { totalSales: "desc" },

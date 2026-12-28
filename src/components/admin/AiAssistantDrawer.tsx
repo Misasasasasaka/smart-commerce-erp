@@ -303,6 +303,7 @@ export function AiAssistantDrawer({ open, onClose, pageContext }: AiAssistantDra
   const [input, setInput] = useState("");
   const [loading, setLoading] = useState(false);
   const [hydrated, setHydrated] = useState(false);
+  const [sessionUserId, setSessionUserId] = useState<string | null>(null);
   const [messages, setMessages] = useState<ChatMessage[]>(() => [createWelcomeMessage(pageContext)]);
   const [actionStates, setActionStates] = useState<Record<string, ActionExecutionRecord>>({});
   const [submittingActionId, setSubmittingActionId] = useState<string | null>(null);
@@ -310,41 +311,81 @@ export function AiAssistantDrawer({ open, onClose, pageContext }: AiAssistantDra
 
   const quickPrompts = useMemo(() => getContextQuickPrompts(pageContext), [pageContext]);
 
+  // 每次打开抽屉或组件挂载时核验当前服务端登录账号，按用户隔离 localStorage 并清除旧共享缓存，杜绝跨账号信息泄漏
   useEffect(() => {
+    let active = true;
     try {
-      const savedMessages = window.localStorage.getItem(STORAGE_KEY);
-      if (savedMessages) {
-        const parsed = JSON.parse(savedMessages);
-        if (Array.isArray(parsed) && parsed.length > 0) {
-          setMessages(parsed);
-        }
-      }
-      const savedActions = window.localStorage.getItem(ACTION_STATE_KEY);
-      if (savedActions) {
-        const parsedActions = JSON.parse(savedActions);
-        if (parsedActions && typeof parsedActions === "object") {
-          setActionStates(parsedActions);
-        }
-      }
+      if (sessionUserId) window.localStorage.removeItem(`${STORAGE_KEY}:${sessionUserId}`);
+      window.localStorage.removeItem(ACTION_STATE_KEY);
     } catch {
-      // 忽略损坏的本地缓存
-    } finally {
-      setHydrated(true);
+      // ignore
     }
-  }, []);
+
+    fetch("/api/auth/session", { cache: "no-store" })
+      .then((res) => (res.ok ? res.json() : null))
+      .then((data) => {
+        if (!active) return;
+        const uid: string | null = data?.authenticated && data?.user?.id ? String(data.user.id) : null;
+        setSessionUserId(uid);
+        if (!uid) {
+          setMessages([createWelcomeMessage(pageContext)]);
+          setActionStates({});
+          setHydrated(true);
+          return;
+        }
+        try {
+          const userMsgKey = `${STORAGE_KEY}:${uid}`;
+          const userActKey = `${ACTION_STATE_KEY}:${uid}`;
+          const savedMessages = window.localStorage.getItem(userMsgKey);
+          if (savedMessages) {
+            const parsed = JSON.parse(savedMessages);
+            if (Array.isArray(parsed) && parsed.length > 0) {
+              setMessages(parsed);
+            } else {
+              setMessages([createWelcomeMessage(pageContext)]);
+            }
+          } else {
+            setMessages([createWelcomeMessage(pageContext)]);
+          }
+          const savedActions = window.localStorage.getItem(userActKey);
+          if (savedActions) {
+            const parsedActions = JSON.parse(savedActions);
+            setActionStates(parsedActions && typeof parsedActions === "object" ? parsedActions : {});
+          } else {
+            setActionStates({});
+          }
+        } catch {
+          setMessages([createWelcomeMessage(pageContext)]);
+          setActionStates({});
+        } finally {
+          setHydrated(true);
+        }
+      })
+      .catch(() => {
+        if (!active) return;
+        setSessionUserId(null);
+        setMessages([createWelcomeMessage(pageContext)]);
+        setActionStates({});
+        setHydrated(true);
+      });
+
+    return () => {
+      active = false;
+    };
+  }, [open, pageContext]);
 
   useEffect(() => {
-    if (!hydrated) return;
+    if (!hydrated || !sessionUserId) return;
     try {
-      window.localStorage.setItem(STORAGE_KEY, JSON.stringify(messages.slice(-40)));
+      window.localStorage.setItem(`${STORAGE_KEY}:${sessionUserId}`, JSON.stringify(messages.slice(-40)));
     } catch {
       // 忽略
     }
-  }, [messages, hydrated]);
+  }, [messages, hydrated, sessionUserId]);
 
-  // 仅持久化已最终确认完成的 action 状态，避免将临时错误或处理中状态永久锁定
+  // 仅持久化已最终确认完成的 action 状态（按用户隔离），避免将临时错误或处理中状态永久锁定
   useEffect(() => {
-    if (!hydrated) return;
+    if (!hydrated || !sessionUserId) return;
     try {
       const confirmedOnly: Record<string, ActionExecutionRecord> = {};
       for (const [k, v] of Object.entries(actionStates)) {
@@ -352,11 +393,11 @@ export function AiAssistantDrawer({ open, onClose, pageContext }: AiAssistantDra
           confirmedOnly[k] = v;
         }
       }
-      window.localStorage.setItem(ACTION_STATE_KEY, JSON.stringify(confirmedOnly));
+      window.localStorage.setItem(`${ACTION_STATE_KEY}:${sessionUserId}`, JSON.stringify(confirmedOnly));
     } catch {
       // 忽略
     }
-  }, [actionStates, hydrated]);
+  }, [actionStates, hydrated, sessionUserId]);
 
   useEffect(() => {
     if (open) {
@@ -370,7 +411,7 @@ export function AiAssistantDrawer({ open, onClose, pageContext }: AiAssistantDra
     const initial = [createWelcomeMessage(pageContext)];
     setMessages(initial);
     try {
-      window.localStorage.removeItem(STORAGE_KEY);
+      if (sessionUserId) window.localStorage.removeItem(`${STORAGE_KEY}:${sessionUserId}`);
     } catch {
       // 忽略
     }

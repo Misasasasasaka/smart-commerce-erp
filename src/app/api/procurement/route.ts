@@ -1,3 +1,4 @@
+import { requireAuthAndPermission } from "@/lib/auth";
 import { NextRequest, NextResponse } from "next/server";
 import { prisma } from "@/lib/prisma";
 import {
@@ -50,6 +51,9 @@ function findReliableProductMatch<T extends MatchableProduct>(
 }
 
 export async function GET(req: NextRequest) {
+  const __auth = await requireAuthAndPermission(req, ["procurement:order", "procurement:read", "procurement:*"]);
+  if (!__auth.ok) return __auth.response;
+
   try {
     const { searchParams } = new URL(req.url);
     const status = searchParams.get("status") || "ALL";
@@ -132,6 +136,9 @@ export async function GET(req: NextRequest) {
 }
 
 export async function POST(req: NextRequest) {
+  const __auth = await requireAuthAndPermission(req, ["procurement:order", "procurement:write", "procurement:*"]);
+  if (!__auth.ok) return __auth.response;
+
   try {
     const body = await req.json();
     const materialName = typeof body.materialName === "string" ? body.materialName.trim() : "";
@@ -203,6 +210,9 @@ export async function POST(req: NextRequest) {
 }
 
 export async function PATCH(req: NextRequest) {
+  const __auth = await requireAuthAndPermission(req, ["procurement:order", "procurement:write", "procurement:*"]);
+  if (!__auth.ok) return __auth.response;
+
   try {
     const body = await req.json();
     const id = typeof body.id === "string" ? body.id.trim() : "";

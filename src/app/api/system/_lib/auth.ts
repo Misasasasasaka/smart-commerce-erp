@@ -388,7 +388,7 @@ export function attachSessionCookie(res: NextResponse, token: string, req: NextR
     sameSite: "lax",
     path: "/",
     maxAge: SESSION_TTL_SECONDS,
-    secure: isProductionRuntime() && !isLocal,
+    secure: isProductionRuntime() && process.env.ALLOW_INSECURE_LOCAL_COOKIE !== "true",
   });
 }
 

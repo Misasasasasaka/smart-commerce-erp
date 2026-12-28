@@ -258,33 +258,14 @@ export function StoreNavbar() {
             className="flex items-center gap-2 px-3 py-2 rounded-lg text-sm font-medium text-[var(--el-text-color-primary)] hover:bg-[var(--el-fill-color-light)]"
           >
             <PackageCheck className="w-4 h-4 text-[#1677ff]" />
-            <span className="hidden sm:inline">我的订单与售后</span>
+            我的订单与售后
           </Link>
-          {user ? (
-            <button
-              type="button"
-              onClick={handleLogout}
-              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-sm text-slate-600 hover:bg-slate-100 font-medium"
-              title={`已登录：${user.nickname}（点击退出）`}
-            >
-              <LogOut className="w-4 h-4 text-slate-500" />
-              <span className="hidden sm:inline">{user.nickname}</span>
-            </button>
-          ) : (
-            <Link
-              href="/login?redirect=/store"
-              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-slate-200 text-sm text-slate-700 hover:bg-slate-50 font-medium"
-            >
-              <LogIn className="w-4 h-4 text-[#1677ff]" />
-              登录
-            </Link>
-          )}
           <Link
             href="/admin"
             className="flex items-center gap-2 px-3 py-2 rounded-lg text-sm font-medium bg-[#1677ff] text-white"
           >
             <LayoutDashboard className="w-4 h-4" />
-            <span className="hidden sm:inline">进入 B 端运营后台</span>
+            进入 B 端运营后台
           </Link>
         </div>
       )}

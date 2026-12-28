@@ -1,3 +1,4 @@
+import { requireAuthAndPermission } from "@/lib/auth";
 import { NextRequest, NextResponse } from "next/server";
 import { prisma } from "@/lib/prisma";
 import { formatNowLabel } from "@/app/api/warehouse/_shared";
@@ -5,6 +6,9 @@ import { formatNowLabel } from "@/app/api/warehouse/_shared";
 export const dynamic = "force-dynamic";
 
 export async function GET(req: NextRequest) {
+  const __auth = await requireAuthAndPermission(req, ["procurement:supplier", "procurement:order", "procurement:read", "procurement:*"]);
+  if (!__auth.ok) return __auth.response;
+
   try {
     const { searchParams } = new URL(req.url);
     const q = searchParams.get("q")?.trim() || "";
@@ -85,6 +89,9 @@ export async function GET(req: NextRequest) {
 }
 
 export async function POST(req: NextRequest) {
+  const __auth = await requireAuthAndPermission(req, ["procurement:supplier", "procurement:write", "procurement:*"]);
+  if (!__auth.ok) return __auth.response;
+
   try {
     const body = await req.json();
     const name = typeof body.name === "string" ? body.name.trim() : "";
@@ -149,6 +156,9 @@ export async function POST(req: NextRequest) {
 }
 
 export async function PATCH(req: NextRequest) {
+  const __auth = await requireAuthAndPermission(req, ["procurement:supplier", "procurement:write", "procurement:*"]);
+  if (!__auth.ok) return __auth.response;
+
   try {
     const body = await req.json();
     const id = typeof body.id === "string" ? body.id.trim() : "";
@@ -233,6 +243,9 @@ export async function PATCH(req: NextRequest) {
 }
 
 export async function DELETE(req: NextRequest) {
+  const __auth = await requireAuthAndPermission(req, ["procurement:supplier", "procurement:write", "procurement:*"]);
+  if (!__auth.ok) return __auth.response;
+
   try {
     const id = new URL(req.url).searchParams.get("id")?.trim() || "";
     if (!id) {

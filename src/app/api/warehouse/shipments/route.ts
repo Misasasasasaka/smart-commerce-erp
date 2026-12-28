@@ -1,3 +1,4 @@
+import { requireAuthAndPermission } from "@/lib/auth";
 import { NextRequest, NextResponse } from "next/server";
 import { Prisma } from "@prisma/client";
 import { prisma } from "@/lib/prisma";
@@ -248,6 +249,9 @@ async function executeOrderShipmentInTx(
 }
 
 export async function GET(req: NextRequest) {
+  const __auth = await requireAuthAndPermission(req, ["warehouse:shipment", "warehouse:read", "warehouse:*"]);
+  if (!__auth.ok) return __auth.response;
+
   try {
     const { searchParams } = new URL(req.url);
     const status = searchParams.get("status") || "ALL"; // ALL | PENDING_SHIP | MISSING_TRACKING | SHIPPED | PENDING_AUDIT | BLOCKED
@@ -336,6 +340,9 @@ export async function GET(req: NextRequest) {
 
 // 单笔录入运单发货 / 已完成缺运单补录（事务防重 + 与 ORDER_DEDUCT 余额流水一致）
 export async function PATCH(req: NextRequest) {
+  const __auth = await requireAuthAndPermission(req, ["warehouse:shipment", "warehouse:write", "warehouse:*"]);
+  if (!__auth.ok) return __auth.response;
+
   try {
     const body = await req.json();
     const id = typeof body.id === "string" ? body.id.trim() : "";
@@ -423,6 +430,9 @@ export async function PATCH(req: NextRequest) {
 
 // 批量一键生成运单发货 / 批量补录缺失运单（事务内逐单校验防重 + 复用 ORDER_DEDUCT 不重扣）
 export async function POST(req: NextRequest) {
+  const __auth = await requireAuthAndPermission(req, ["warehouse:shipment", "warehouse:write", "warehouse:*"]);
+  if (!__auth.ok) return __auth.response;
+
   try {
     const body = await req.json();
     const rawIds: unknown[] = Array.isArray(body.orderIds) ? body.orderIds : [];

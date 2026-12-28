@@ -1,3 +1,4 @@
+import { requireAuthAndPermission, USER_PUBLIC_SELECT } from "@/lib/auth";
 import { NextRequest, NextResponse } from "next/server";
 import { prisma } from "@/lib/prisma";
 import {
@@ -44,6 +45,9 @@ const PO_STATUS_TEXT: Record<string, { label: string; tone: PendingBusinessItem[
 };
 
 export async function GET(req: NextRequest) {
+  const __auth = await requireAuthAndPermission(req, ["dashboard:view", "dashboard:read", "dashboard:*"]);
+  if (!__auth.ok) return __auth.response;
+
   try {
     const { searchParams } = new URL(req.url);
     const parsedRange = parseTimeRange(searchParams.get("range"));

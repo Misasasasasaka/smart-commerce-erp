@@ -39,12 +39,12 @@ export async function GET(req: NextRequest) {
     const status = searchParams.get("status") || "ALL";
     const refundType = searchParams.get("refundType") || "ALL";
     const q = searchParams.get("q")?.trim() || "";
-    const isBuyerHeader = req.headers.get("x-user-role") === "BUYER";
-    const headerUserId = req.headers.get("x-user-id")?.trim() || "";
-    if (isBuyerHeader && !headerUserId) {
-      return NextResponse.json({ error: "缺少买家身份标识" }, { status: 403 });
-    }
-    const buyerScopeId = isBuyerHeader ? headerUserId : searchParams.get("userId")?.trim() || "";
+    const __auth = await requireAuthAndPermission(req, []);
+    if (!__auth.ok) return __auth.response;
+    const __isStaff = hasAnyRequiredPermission(__auth.auth.permissions, [
+      "trade:aftersale", "trade:order", "trade:*", "orders:read", "orders:*", "dashboard:view", "dashboard:read",
+    ]);
+    const buyerScopeId = __isStaff ? (searchParams.get("userId")?.trim() || "") : __auth.auth.user.id;
 
     const where: Record<string, unknown> = {};
     if (buyerScopeId) where.userId = buyerScopeId;
@@ -125,12 +125,12 @@ export async function POST(req: NextRequest) {
       reason?: string;
     };
 
-    const isBuyerHeader = req.headers.get("x-user-role") === "BUYER";
-    const headerUserId = req.headers.get("x-user-id")?.trim() || "";
-    if (isBuyerHeader && !headerUserId) {
-      return NextResponse.json({ error: "缺少买家身份标识" }, { status: 403 });
-    }
-    const requesterUserId = isBuyerHeader ? headerUserId : userId?.trim() || "";
+    const __postAuth = await requireAuthAndPermission(req, []);
+    if (!__postAuth.ok) return __postAuth.response;
+    const __isStaff = hasAnyRequiredPermission(__postAuth.auth.permissions, [
+      "trade:aftersale", "trade:order", "trade:*", "orders:write", "orders:*",
+    ]);
+    const requesterUserId = __isStaff ? (userId?.trim() || "") : __postAuth.auth.user.id;
 
     if (!orderId) {
       return NextResponse.json({ error: "缺少订单 ID" }, { status: 400 });
@@ -142,7 +142,7 @@ export async function POST(req: NextRequest) {
     const record = await prisma.$transaction(async (tx) => {
       const order = await tx.order.findUnique({
         where: { id: orderId },
-        include: { items: true, afterSales: true },
+        include: { items: { include: { product: { select: { skuCode: true } } } }, afterSales: true },
       });
 
       if (!order) {
@@ -170,6 +170,9 @@ export async function POST(req: NextRequest) {
       let spec: string;
       let refundQty: number;
       let refundAmount: number;
+      let boundOrderItemId: string | null = null;
+      let boundProductId: string | null = null;
+      let boundSkuCode: string | null = null;
 
       if (itemId) {
         const targetItem = order.items.find((it) => it.id === itemId);
@@ -196,6 +199,9 @@ export async function POST(req: NextRequest) {
           throw new Error("CONFLICT:该订单已全额申请或完成售后退款，请勿重复提交");
         }
 
+        boundOrderItemId = targetItem.id;
+        boundProductId = targetItem.productId;
+        boundSkuCode = targetItem.product?.skuCode ?? null;
         productName = targetItem.productName;
         spec = targetItem.spec;
         refundQty = reqQty;
@@ -211,6 +217,11 @@ export async function POST(req: NextRequest) {
         }
 
         const firstItem = order.items[0];
+        if (order.items.length === 1 && firstItem) {
+          boundOrderItemId = firstItem.id;
+          boundProductId = firstItem.productId;
+          boundSkuCode = firstItem.product?.skuCode ?? null;
+        }
         const totalQty = order.items.reduce((s, it) => s + it.quantity, 0) || 1;
         productName =
           order.items.length > 1 && firstItem
@@ -235,6 +246,9 @@ export async function POST(req: NextRequest) {
           refundNo,
           orderId: order.id,
           userId: order.userId,
+          orderItemId: boundOrderItemId,
+          productId: boundProductId,
+          skuCode: boundSkuCode,
           productName,
           spec,
           quantity: refundQty,
@@ -281,6 +295,8 @@ export async function POST(req: NextRequest) {
 
 // B 端售后审核（原子乐观锁防重复退款 + 未发货仅退款与退货退款精准逐商品回补库存 + 已发货仅退款不回库存 + 写 StockLedger & ActivityLog）
 export async function PATCH(req: NextRequest) {
+  const __patchAuth = await requireAuthAndPermission(req, ["trade:aftersale", "trade:order", "trade:*", "orders:write", "orders:*"]);
+  if (!__patchAuth.ok) return __patchAuth.response;
   try {
     const body = await req.json();
     const { id, status, auditNote } = body as {
@@ -303,7 +319,7 @@ export async function PATCH(req: NextRequest) {
               afterSales: true,
             },
           },
-          user: true,
+          user: { select: USER_PUBLIC_SELECT },
         },
       });
 
@@ -400,12 +416,14 @@ export async function PATCH(req: NextRequest) {
               restockedBySku.set(sl.skuCode, (restockedBySku.get(sl.skuCode) || 0) + sl.delta);
             }
 
-            // 识别是「单商品明细退款」还是「多商品整单全额退款」
+            // 严格优先按持久化稳定外键 orderItemId / productId 匹配，拒绝模糊名称自动回库
             const matchedOrderItem =
-              current.order.items.find(
-                (it) => it.productName === current.productName && it.spec === current.spec
-              ) ||
-              current.order.items.find((it) => it.productName === current.productName);
+              (current.orderItemId
+                ? current.order.items.find((it) => it.id === current.orderItemId)
+                : undefined) ||
+              (current.productId
+                ? current.order.items.find((it) => it.productId === current.productId)
+                : undefined);
 
             const isMultiItemFullRefund =
               current.order.items.length > 1 &&
@@ -555,7 +573,7 @@ export async function PATCH(req: NextRequest) {
 
       const updated = await tx.afterSale.findUnique({
         where: { id: current.id },
-        include: { order: true, user: true },
+        include: { order: true, user: { select: USER_PUBLIC_SELECT } },
       });
 
       return {

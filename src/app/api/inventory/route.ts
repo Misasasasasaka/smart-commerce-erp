@@ -1,3 +1,4 @@
+import { requireAuthAndPermission } from "@/lib/auth";
 import { NextRequest, NextResponse } from "next/server";
 import { prisma } from "@/lib/prisma";
 import { formatNowLabel, generateBusinessNo, parseStrictInteger } from "@/app/api/warehouse/_shared";
@@ -5,6 +6,9 @@ import { formatNowLabel, generateBusinessNo, parseStrictInteger } from "@/app/ap
 export const dynamic = "force-dynamic";
 
 export async function GET(req: NextRequest) {
+  const __auth = await requireAuthAndPermission(req, ["warehouse:stock", "warehouse:read", "warehouse:*"]);
+  if (!__auth.ok) return __auth.response;
+
   try {
     const { searchParams } = new URL(req.url);
     const warehouse = searchParams.get("warehouse") || "ALL";
@@ -73,6 +77,9 @@ export async function GET(req: NextRequest) {
 }
 
 export async function PATCH(req: NextRequest) {
+  const __auth = await requireAuthAndPermission(req, ["warehouse:stock", "warehouse:write", "warehouse:*"]);
+  if (!__auth.ok) return __auth.response;
+
   try {
     const body = await req.json();
     const productId = typeof body.productId === "string" ? body.productId.trim() : "";

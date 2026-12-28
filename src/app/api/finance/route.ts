@@ -1,3 +1,4 @@
+import { requireAuthAndPermission, USER_PUBLIC_SELECT } from "@/lib/auth";
 import { NextRequest, NextResponse } from "next/server";
 import { prisma } from "@/lib/prisma";
 import {
@@ -70,6 +71,9 @@ function parseLedgerType(raw: string | null): { valid: boolean; type: LedgerFilt
 }
 
 export async function GET(req: NextRequest) {
+  const __auth = await requireAuthAndPermission(req, ["finance:view", "finance:read", "finance:*"]);
+  if (!__auth.ok) return __auth.response;
+
   try {
     const { searchParams } = new URL(req.url);
     const parsedRange = parseTimeRange(searchParams.get("range"));
@@ -98,7 +102,7 @@ export async function GET(req: NextRequest) {
     const [budgets, campaigns, reviews, orders, afterSales, purchaseOrders] = await Promise.all([
       prisma.budgetItem.findMany({ orderBy: { id: "asc" } }),
       prisma.campaign.findMany(),
-      prisma.review.findMany({ include: { product: true, user: true }, orderBy: { createdAt: "desc" } }),
+      prisma.review.findMany({ include: { product: true, user: { select: USER_PUBLIC_SELECT } }, orderBy: { createdAt: "desc" } }),
       prisma.order.findMany({
         include: {
           items: {
@@ -457,6 +461,9 @@ export async function GET(req: NextRequest) {
 }
 
 export async function PATCH(req: NextRequest) {
+  const __auth = await requireAuthAndPermission(req, ["finance:write", "finance:budget", "finance:*"]);
+  if (!__auth.ok) return __auth.response;
+
   try {
     const body = await req.json().catch(() => null);
     if (!body || typeof body !== "object") {
@@ -572,6 +579,9 @@ export async function PATCH(req: NextRequest) {
 }
 
 export async function POST(req: NextRequest) {
+  const __auth = await requireAuthAndPermission(req, ["finance:write", "finance:budget", "finance:*"]);
+  if (!__auth.ok) return __auth.response;
+
   try {
     const body = await req.json().catch(() => null);
     if (!body || typeof body !== "object") {

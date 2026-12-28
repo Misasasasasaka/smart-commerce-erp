@@ -59,6 +59,13 @@ export async function GET(req: NextRequest) {
     // 公开 C 端模式（匿名或无商品目录读权限的已登录买家/其他角色）：
     // 强制仅返回 ON_SALE 商品、过滤 HIDDEN 分类（含显式指定隐藏分类时返回空）、且仅返回最小公共字段
     if (!adminAuth.authorized) {
+      const explicitStatus = searchParams.get("status")?.trim().toUpperCase() || "";
+      if (explicitStatus !== "ON_SALE") {
+        return NextResponse.json(
+          { error: "权限不足：非授权管理账号仅允许显式查询公开在售商品（status=ON_SALE）", code: "FORBIDDEN" },
+          { status: 403 }
+        );
+      }
       const [categoryRows, allOnSalePublic] = await Promise.all([
         prisma.category.findMany({
           select: { name: true, status: true },
