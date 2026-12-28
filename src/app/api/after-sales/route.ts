@@ -17,6 +17,49 @@ function fromCents(cents: number): number {
   return Number((cents / 100).toFixed(2));
 }
 
+function allocateOrderItemCents(
+  orderTotalCents: number,
+  items: Array<{ id: string; unitPrice: number; quantity: number }>
+): Map<string, number> {
+  const result = new Map<string, number>();
+  if (items.length === 0 || orderTotalCents <= 0) {
+    for (const it of items) result.set(it.id, 0);
+    return result;
+  }
+  const sorted = [...items].sort((a, b) => a.id.localeCompare(b.id));
+  const entries = sorted.map((it) => ({
+    id: it.id,
+    grossCents: Math.max(0, toCents(it.unitPrice) * it.quantity),
+  }));
+  const grossTotal = entries.reduce((sum, e) => sum + e.grossCents, 0);
+  if (grossTotal <= 0) {
+    entries.forEach((e, idx) => result.set(e.id, idx === 0 ? orderTotalCents : 0));
+    return result;
+  }
+  const totalBig = BigInt(orderTotalCents);
+  const grossTotalBig = BigInt(grossTotal);
+  const parts = entries.map((e) => {
+    const num = totalBig * BigInt(e.grossCents);
+    return {
+      id: e.id,
+      grossCents: e.grossCents,
+      floorVal: Number(num / grossTotalBig),
+      remainder: num % grossTotalBig,
+    };
+  });
+  const leftover = orderTotalCents - parts.reduce((sum, pt) => sum + pt.floorVal, 0);
+  const ranked = [...parts].sort((a, b) => {
+    if (a.remainder !== b.remainder) return b.remainder > a.remainder ? 1 : -1;
+    if (a.grossCents !== b.grossCents) return b.grossCents - a.grossCents;
+    return a.id.localeCompare(b.id);
+  });
+  const bonusSet = new Set(ranked.slice(0, Math.max(0, leftover)).map((pt) => pt.id));
+  for (const pt of parts) {
+    result.set(pt.id, pt.floorVal + (bonusSet.has(pt.id) ? 1 : 0));
+  }
+  return result;
+}
+
 function makeRestockLedgerNo(prefix: string, seq = 0): string {
   const datePart = new Date().toISOString().slice(0, 10).replace(/-/g, "");
   const rand = Math.floor(10000 + Math.random() * 89999);
@@ -163,10 +206,16 @@ export async function POST(req: NextRequest) {
         }
 
         // 检查同一商品是否已有待审核或已超额退款
-        const sameItemRefundedQty = activeAfterSales
-          .filter((a) => a.productName === targetItem.productName && a.spec === targetItem.spec)
-          .reduce((s, a) => s + a.quantity, 0);
-        if (sameItemRefundedQty + reqQty > targetItem.quantity) {
+        const sameItemRecords = activeAfterSales.filter(
+          (a) => a.productName === targetItem.productName && a.spec === targetItem.spec
+        );
+        const sameItemRefundedQty = sameItemRecords.reduce((s, a) => s + a.quantity, 0);
+        const sameItemRefundedCents = sameItemRecords.reduce(
+          (s, a) => s + toCents(a.refundAmount),
+          0
+        );
+        const nextTotalQty = sameItemRefundedQty + reqQty;
+        if (nextTotalQty > targetItem.quantity) {
           throw new Error(
             `CONFLICT:商品「${targetItem.productName}」已申请/完成退款 ${sameItemRefundedQty} 件，超出购买数量 ${targetItem.quantity} 件`
           );
@@ -177,11 +226,17 @@ export async function POST(req: NextRequest) {
           throw new Error("CONFLICT:该订单已全额申请或完成售后退款，请勿重复提交");
         }
 
+        const itemQuotaMap = allocateOrderItemCents(orderTotalCents, order.items);
+        const itemQuotaCents = itemQuotaMap.get(targetItem.id) ?? 0;
+        const targetCumulativeCents = Math.round(
+          (itemQuotaCents * nextTotalQty) / targetItem.quantity
+        );
+        const itemDiffCents = Math.max(0, targetCumulativeCents - sameItemRefundedCents);
+
         productName = targetItem.productName;
         spec = targetItem.spec;
         refundQty = reqQty;
-        const itemSubtotalCents = toCents(targetItem.unitPrice) * reqQty;
-        refundAmountCents = Math.min(remainingRefundableCents, itemSubtotalCents);
+        refundAmountCents = Math.min(remainingRefundableCents, itemDiffCents);
       } else {
         // 整单申请：若已有任何进行中或已完成售后，防重复提交
         const existingActive = activeAfterSales[0];
