@@ -4,6 +4,7 @@ import React, { Suspense, useEffect, useState } from "react";
 import Link from "next/link";
 import { useRouter, useSearchParams } from "next/navigation";
 import { AlertTriangle, Loader2, Lock, ShieldCheck, ShoppingBag, User } from "lucide-react";
+import { initThemeTransition } from "@/lib/theme-animation";
 
 interface SessionStatusResponse {
   authenticated?: boolean;
@@ -52,6 +53,10 @@ function LoginFormContent() {
   const [submitting, setSubmitting] = useState(false);
   const [errorMsg, setErrorMsg] = useState("");
   const [status, setStatus] = useState<SessionStatusResponse | null>(null);
+
+  useEffect(() => {
+    initThemeTransition();
+  }, []);
 
   useEffect(() => {
     fetch("/api/auth/session", { cache: "no-store" })

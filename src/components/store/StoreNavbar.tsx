@@ -1,6 +1,6 @@
 "use client";
 
-import React, { useEffect, useState } from "react";
+import React, { useEffect, useRef, useState } from "react";
 import Link from "next/link";
 import { usePathname } from "next/navigation";
 import {
@@ -37,6 +37,32 @@ export function StoreNavbar() {
   const [theme, setTheme] = useState<ThemeMode>("light");
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
   const [accountMenuOpen, setAccountMenuOpen] = useState(false);
+  const accountMenuRef = useRef<HTMLDivElement>(null);
+
+  useEffect(() => {
+    if (!accountMenuOpen && !mobileMenuOpen) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        setAccountMenuOpen(false);
+        setMobileMenuOpen(false);
+      }
+    };
+    const onPointerDown = (e: MouseEvent) => {
+      if (
+        accountMenuOpen &&
+        accountMenuRef.current &&
+        !accountMenuRef.current.contains(e.target as Node)
+      ) {
+        setAccountMenuOpen(false);
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    document.addEventListener("mousedown", onPointerDown);
+    return () => {
+      window.removeEventListener("keydown", onKeyDown);
+      document.removeEventListener("mousedown", onPointerDown);
+    };
+  }, [accountMenuOpen, mobileMenuOpen]);
 
   useEffect(() => {
     const initial = initThemeTransition();
@@ -133,9 +159,11 @@ export function StoreNavbar() {
         <div className="flex items-center gap-1.5 sm:gap-2 shrink-0">
           {/* Unified Auth Entry */}
           {buyer ? (
-            <div className="relative">
+            <div className="relative" ref={accountMenuRef}>
               <button
                 type="button"
+                aria-expanded={accountMenuOpen}
+                aria-haspopup="menu"
                 onClick={() => setAccountMenuOpen((v) => !v)}
                 className="inline-flex items-center gap-1.5 px-2.5 h-9 rounded-lg border border-[var(--el-border-color-light)] bg-[var(--el-bg-color)] text-xs font-medium text-[var(--el-text-color-primary)] hover:border-[#1677ff] transition"
               >
@@ -223,6 +251,7 @@ export function StoreNavbar() {
           {/* Mobile Menu Toggle */}
           <button
             type="button"
+            aria-expanded={mobileMenuOpen}
             onClick={() => setMobileMenuOpen((v) => !v)}
             aria-label="展开导航菜单"
             className="md:hidden inline-flex items-center justify-center w-9 h-9 rounded-lg border border-[var(--el-border-color-light)] bg-[var(--el-bg-color)] text-[var(--el-text-color-regular)]"
@@ -305,7 +334,7 @@ export function StoreNavbar() {
           </div>
         </div>
       )}
-          {logoutError && (
+      {logoutError && (
         <div
           role="alert"
           data-testid="logout-error-banner"

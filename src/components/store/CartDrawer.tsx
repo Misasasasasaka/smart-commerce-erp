@@ -4,6 +4,7 @@ import React from "react";
 import Link from "next/link";
 import { ArrowRight, Minus, Plus, ShoppingCart, Trash2, X } from "lucide-react";
 import { getMaxPurchasableQty, useCart } from "./CartContext";
+import { useAccessibleDialog } from "@/hooks/useAccessibleDialog";
 import { STORE_COUPONS } from "./coupons";
 import { formatCurrency } from "@/lib/format";
 
@@ -23,6 +24,12 @@ export function CartDrawer() {
     toggleSelectAll,
   } = useCart();
 
+  const drawerDialogRef = useAccessibleDialog<HTMLElement>({
+    open: drawerOpen,
+    onClose: () => setDrawerOpen(false),
+    canClose: true,
+  });
+
   if (!drawerOpen) return null;
 
   const availableItems = items.filter((i) => !i.unavailable && i.stock > 0);
@@ -36,6 +43,11 @@ export function CartDrawer() {
       onClick={() => setDrawerOpen(false)}
     >
       <aside
+        ref={drawerDialogRef}
+        tabIndex={-1}
+        role="dialog"
+        aria-modal="true"
+        aria-label="购物车抽屉"
         onClick={(e) => e.stopPropagation()}
         className="w-full max-w-md h-full bg-[var(--el-bg-color)] border-l border-[var(--el-border-color-light)] shadow-2xl flex flex-col"
       >
@@ -189,7 +201,8 @@ export function CartDrawer() {
                             type="button"
                             onClick={() => updateQuantity(item.productId, item.quantity - 1)}
                             disabled={checkoutLocked || isUnavailable || item.quantity <= 1}
-                            className="p-1 text-[var(--el-text-color-regular)] disabled:opacity-40 hover:bg-[var(--el-fill-color-light)]"
+                            aria-label="减少数量"
+                            className="p-1 text-[var(--el-text-color-regular)] disabled:opacity-40 disabled:cursor-not-allowed hover:bg-[var(--el-fill-color-light)]"
                           >
                             <Minus className="w-3 h-3" />
                           </button>
@@ -200,7 +213,8 @@ export function CartDrawer() {
                             type="button"
                             onClick={() => updateQuantity(item.productId, item.quantity + 1)}
                             disabled={checkoutLocked || isUnavailable || item.quantity >= getMaxPurchasableQty(item.stock)}
-                            className="p-1 text-[var(--el-text-color-regular)] disabled:opacity-40 hover:bg-[var(--el-fill-color-light)]"
+                            aria-label="增加数量"
+                            className="p-1 text-[var(--el-text-color-regular)] disabled:opacity-40 disabled:cursor-not-allowed hover:bg-[var(--el-fill-color-light)]"
                           >
                             <Plus className="w-3 h-3" />
                           </button>

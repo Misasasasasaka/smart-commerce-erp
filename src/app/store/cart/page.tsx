@@ -497,7 +497,8 @@ export default function StoreCartPage() {
                               type="button"
                               onClick={() => updateQuantity(item.productId, item.quantity - 1)}
                               disabled={checkoutLocked || isUnavailable || item.quantity <= 1}
-                              className="px-2.5 py-1.5 text-[var(--el-text-color-regular)] disabled:opacity-40 hover:bg-[var(--el-fill-color-light)]"
+                              aria-label="减少数量"
+                              className="px-2.5 py-1.5 text-[var(--el-text-color-regular)] disabled:opacity-40 disabled:cursor-not-allowed hover:bg-[var(--el-fill-color-light)]"
                             >
                               <Minus className="w-3.5 h-3.5" />
                             </button>
@@ -508,7 +509,8 @@ export default function StoreCartPage() {
                               type="button"
                               onClick={() => updateQuantity(item.productId, item.quantity + 1)}
                               disabled={checkoutLocked || isUnavailable || item.quantity >= getMaxPurchasableQty(item.stock)}
-                              className="px-2.5 py-1.5 text-[var(--el-text-color-regular)] disabled:opacity-40 hover:bg-[var(--el-fill-color-light)]"
+                              aria-label="增加数量"
+                              className="px-2.5 py-1.5 text-[var(--el-text-color-regular)] disabled:opacity-40 disabled:cursor-not-allowed hover:bg-[var(--el-fill-color-light)]"
                             >
                               <Plus className="w-3.5 h-3.5" />
                             </button>
@@ -527,7 +529,7 @@ export default function StoreCartPage() {
           </section>
 
           {/* Right: Checkout Form */}
-          <form onSubmit={handleCheckout} className="saas-card p-5 space-y-5">
+          <form onSubmit={handleCheckout} className="saas-card p-5 space-y-5 lg:sticky lg:top-20">
             <h2 className="text-base font-bold text-[var(--el-text-color-primary)] flex items-center gap-2">
               <CreditCard className="w-4 h-4 text-[#1677ff]" />
               确认结算信息

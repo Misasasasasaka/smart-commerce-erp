@@ -1,6 +1,7 @@
 "use client";
 
 import Link from "next/link";
+import { useAccessibleDialog } from "@/hooks/useAccessibleDialog";
 
 import React, { useCallback, useEffect, useRef, useState } from "react";
 import {
@@ -288,6 +289,24 @@ export default function AdminProductsPage() {
     invalidateEditorSession();
     setDrawerOpen(false);
   }
+
+  const drawerDialogRef = useAccessibleDialog<HTMLDivElement>({
+    open: drawerOpen,
+    canClose: !saving,
+    onClose: closeDrawer,
+  });
+
+  const batchDialogRef = useAccessibleDialog<HTMLFormElement>({
+    open: batchModalOpen,
+    canClose: !saving,
+    onClose: () => setBatchModalOpen(false),
+  });
+
+  const deleteDialogRef = useAccessibleDialog<HTMLDivElement>({
+    open: Boolean(deleteTarget),
+    canClose: !saving,
+    onClose: () => setDeleteTarget(null),
+  });
 
   function openCreateDrawer() {
     invalidateEditorSession();
@@ -999,8 +1018,17 @@ export default function AdminProductsPage() {
 
       {/* Create / Edit Slide-over Drawer */}
       {drawerOpen && (
-        <div className="fixed inset-0 z-50 bg-black/50 flex justify-end">
+        <div
+          className="fixed inset-0 z-50 bg-black/50 flex justify-end"
+          onClick={() => !saving && closeDrawer()}
+        >
           <div
+            ref={drawerDialogRef}
+            tabIndex={-1}
+            role="dialog"
+            aria-modal="true"
+            aria-label={editingId ? "编辑商品档案" : "新增商品档案"}
+            onClick={(e) => e.stopPropagation()}
             className="w-full max-w-xl h-full overflow-y-auto shadow-2xl border-l border-[var(--el-border-color-light)] flex flex-col"
             style={{ backgroundColor: "var(--el-bg-color)" }}
           >
@@ -1018,8 +1046,10 @@ export default function AdminProductsPage() {
               </div>
               <button
                 type="button"
-                onClick={closeDrawer}
-                className="p-1.5 rounded-lg hover:bg-[var(--el-fill-color-light)] text-[var(--el-text-color-secondary)]"
+                aria-label="关闭商品编辑抽屉"
+                disabled={saving}
+                onClick={() => !saving && closeDrawer()}
+                className="p-1.5 rounded-lg hover:bg-[var(--el-fill-color-light)] text-[var(--el-text-color-secondary)] disabled:opacity-40 disabled:cursor-not-allowed"
               >
                 <X className="w-4 h-4" />
               </button>
@@ -1268,8 +1298,9 @@ export default function AdminProductsPage() {
               <div className="flex justify-end gap-2 pt-3 border-t border-[var(--el-border-color-light)]">
                 <button
                   type="button"
-                  onClick={closeDrawer}
-                  className="px-4 py-2 rounded-lg border border-[var(--el-border-color-light)] text-xs text-[var(--el-text-color-regular)]"
+                  disabled={saving}
+                  onClick={() => !saving && closeDrawer()}
+                  className="px-4 py-2 rounded-lg border border-[var(--el-border-color-light)] text-xs text-[var(--el-text-color-regular)] disabled:opacity-40 disabled:cursor-not-allowed"
                 >
                   取消
                 </button>
@@ -1289,16 +1320,30 @@ export default function AdminProductsPage() {
 
       {/* Batch Price / Stock Adjust Modal */}
       {batchModalOpen && (
-        <div className="fixed inset-0 z-50 bg-black/50 flex items-center justify-center p-4">
-          <form onSubmit={handleBatchAdjustSubmit} className="saas-card max-w-md w-full max-h-[90vh] overflow-y-auto p-6 space-y-4 shadow-xl">
+        <div
+          className="fixed inset-0 z-50 bg-black/50 flex items-center justify-center p-4"
+          onClick={() => !saving && setBatchModalOpen(false)}
+        >
+          <form
+            ref={batchDialogRef}
+            tabIndex={-1}
+            role="dialog"
+            aria-modal="true"
+            aria-label="批量改价与改库存"
+            onSubmit={handleBatchAdjustSubmit}
+            onClick={(e) => e.stopPropagation()}
+            className="saas-card max-w-md w-full max-h-[90dvh] overflow-y-auto p-5 sm:p-6 space-y-4 shadow-xl"
+          >
             <div className="flex items-center justify-between">
               <h3 className="text-base font-bold text-[var(--el-text-color-primary)]">
                 批量改价 / 改库存（已选 {selected.length} 款）
               </h3>
               <button
                 type="button"
-                onClick={() => setBatchModalOpen(false)}
-                className="text-[var(--el-text-color-secondary)] hover:text-[var(--el-text-color-primary)]"
+                aria-label="关闭批量调整弹窗"
+                disabled={saving}
+                onClick={() => !saving && setBatchModalOpen(false)}
+                className="text-[var(--el-text-color-secondary)] hover:text-[var(--el-text-color-primary)] disabled:opacity-40 disabled:cursor-not-allowed"
               >
                 <X className="w-4 h-4" />
               </button>
@@ -1380,8 +1425,9 @@ export default function AdminProductsPage() {
             <div className="flex justify-end gap-2 pt-2">
               <button
                 type="button"
-                onClick={() => setBatchModalOpen(false)}
-                className="px-4 py-2 rounded-lg border border-[var(--el-border-color-light)] text-xs text-[var(--el-text-color-regular)]"
+                disabled={saving}
+                onClick={() => !saving && setBatchModalOpen(false)}
+                className="px-4 py-2 rounded-lg border border-[var(--el-border-color-light)] text-xs text-[var(--el-text-color-regular)] disabled:opacity-40 disabled:cursor-not-allowed"
               >
                 取消
               </button>
@@ -1400,8 +1446,19 @@ export default function AdminProductsPage() {
 
       {/* Delete Confirm Modal */}
       {deleteTarget && (
-        <div className="fixed inset-0 z-50 bg-black/50 flex items-center justify-center p-4">
-          <div className="saas-card max-w-sm w-full max-h-[90vh] overflow-y-auto p-6 space-y-4 shadow-xl">
+        <div
+          className="fixed inset-0 z-50 bg-black/50 flex items-center justify-center p-4"
+          onClick={() => !saving && setDeleteTarget(null)}
+        >
+          <div
+            ref={deleteDialogRef}
+            tabIndex={-1}
+            role="dialog"
+            aria-modal="true"
+            aria-label="确认删除商品"
+            onClick={(e) => e.stopPropagation()}
+            className="saas-card max-w-sm w-full max-h-[90dvh] overflow-y-auto p-5 sm:p-6 space-y-4 shadow-xl"
+          >
             <h3 className="text-base font-bold text-[var(--el-text-color-primary)]">确认删除商品？</h3>
             <p className="text-xs text-[var(--el-text-color-regular)] leading-relaxed">
               即将删除商品 <span className="font-semibold text-[var(--el-text-color-primary)]">【{deleteTarget.name}】</span>（{deleteTarget.skuCode}）。
@@ -1410,8 +1467,9 @@ export default function AdminProductsPage() {
             <div className="flex justify-end gap-2">
               <button
                 type="button"
-                onClick={() => setDeleteTarget(null)}
-                className="px-4 py-2 rounded-lg border border-[var(--el-border-color-light)] text-xs text-[var(--el-text-color-regular)]"
+                disabled={saving}
+                onClick={() => !saving && setDeleteTarget(null)}
+                className="px-4 py-2 rounded-lg border border-[var(--el-border-color-light)] text-xs text-[var(--el-text-color-regular)] disabled:opacity-40 disabled:cursor-not-allowed"
               >
                 取消
               </button>

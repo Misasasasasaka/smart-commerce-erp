@@ -11,6 +11,7 @@ import {
 } from "lucide-react";
 import { DonutChart } from "@/components/admin/MiniCharts";
 import { formatCurrency } from "@/lib/format";
+import { useAccessibleDialog } from "@/hooks/useAccessibleDialog";
 import {
   HeatmapBinItem,
   InteractiveWarehouseHeatmap,
@@ -90,6 +91,18 @@ export default function AdminInventoryPage() {
   const [adjustError, setAdjustError] = useState<string | null>(null);
 
   const [toast, setToast] = useState<{ type: "success" | "error"; text: string } | null>(null);
+
+  const binDialogRef = useAccessibleDialog<HTMLFormElement>({
+    open: Boolean(editingBin),
+    canClose: !binSubmitting,
+    onClose: () => setEditingBin(null),
+  });
+
+  const adjustDialogRef = useAccessibleDialog<HTMLFormElement>({
+    open: Boolean(adjustProduct),
+    canClose: !adjustSubmitting,
+    onClose: () => setAdjustProduct(null),
+  });
 
   const showToast = useCallback((type: "success" | "error", text: string) => {
     setToast({ type, text });
@@ -351,7 +364,7 @@ export default function AdminInventoryPage() {
             </div>
             <div className="flex items-center gap-1.5 text-[11px] text-[var(--el-text-color-secondary)]">
               <span>空闲</span>
-              <span className="w-3 h-3 rounded bg-[#e0f2fe]" />
+              <span className="w-3 h-3 rounded bg-[#e0f2fe] dark:bg-sky-900/70 border border-sky-200/70 dark:border-sky-700/70" />
               <span className="w-3 h-3 rounded bg-[#93c5fd]" />
               <span className="w-3 h-3 rounded bg-[#3b82f6]" />
               <span className="w-3 h-3 rounded bg-[#1d4ed8]" />
@@ -551,10 +564,19 @@ export default function AdminInventoryPage() {
 
       {/* 库位详情与利用率调整弹窗 */}
       {editingBin && (
-        <div className="fixed inset-0 z-50 bg-black/50 flex items-center justify-center p-4">
+        <div
+          className="fixed inset-0 z-50 bg-black/50 flex items-center justify-center p-4"
+          onClick={() => !binSubmitting && setEditingBin(null)}
+        >
           <form
+            ref={binDialogRef}
+            tabIndex={-1}
+            role="dialog"
+            aria-modal="true"
+            aria-label="库位详情与利用率调整"
             onSubmit={handleSaveBin}
-            className="saas-card max-w-md w-full p-6 space-y-4 shadow-xl"
+            onClick={(e) => e.stopPropagation()}
+            className="saas-card max-w-md w-full max-h-[90dvh] overflow-y-auto p-5 sm:p-6 space-y-4 shadow-xl"
           >
             <div className="flex items-center justify-between">
               <div>
@@ -567,8 +589,10 @@ export default function AdminInventoryPage() {
               </div>
               <button
                 type="button"
-                onClick={() => setEditingBin(null)}
-                className="text-[var(--el-text-color-secondary)]"
+                aria-label="关闭库位弹窗"
+                disabled={binSubmitting}
+                onClick={() => !binSubmitting && setEditingBin(null)}
+                className="text-[var(--el-text-color-secondary)] disabled:opacity-40 disabled:cursor-not-allowed"
               >
                 <X className="w-4 h-4" />
               </button>
@@ -642,8 +666,9 @@ export default function AdminInventoryPage() {
             <div className="flex justify-end gap-2 pt-2">
               <button
                 type="button"
-                onClick={() => setEditingBin(null)}
-                className="px-4 py-2 rounded-lg border border-[var(--el-border-color-light)] text-xs text-[var(--el-text-color-regular)]"
+                disabled={binSubmitting}
+                onClick={() => !binSubmitting && setEditingBin(null)}
+                className="px-4 py-2 rounded-lg border border-[var(--el-border-color-light)] text-xs text-[var(--el-text-color-regular)] disabled:opacity-40 disabled:cursor-not-allowed"
               >
                 取消
               </button>
@@ -661,10 +686,19 @@ export default function AdminInventoryPage() {
 
       {/* 自定义入库 / 出库 / 盘点调账弹窗 */}
       {adjustProduct && (
-        <div className="fixed inset-0 z-50 bg-black/50 flex items-center justify-center p-4">
+        <div
+          className="fixed inset-0 z-50 bg-black/50 flex items-center justify-center p-4"
+          onClick={() => !adjustSubmitting && setAdjustProduct(null)}
+        >
           <form
+            ref={adjustDialogRef}
+            tabIndex={-1}
+            role="dialog"
+            aria-modal="true"
+            aria-label="库存入库出库盘点调账"
             onSubmit={handleSubmitAdjust}
-            className="saas-card max-w-md w-full p-6 space-y-4 shadow-xl"
+            onClick={(e) => e.stopPropagation()}
+            className="saas-card max-w-md w-full max-h-[90dvh] overflow-y-auto p-5 sm:p-6 space-y-4 shadow-xl"
           >
             <div className="flex items-center justify-between">
               <div>
@@ -678,8 +712,10 @@ export default function AdminInventoryPage() {
               </div>
               <button
                 type="button"
-                onClick={() => setAdjustProduct(null)}
-                className="text-[var(--el-text-color-secondary)]"
+                aria-label="关闭库存调账弹窗"
+                disabled={adjustSubmitting}
+                onClick={() => !adjustSubmitting && setAdjustProduct(null)}
+                className="text-[var(--el-text-color-secondary)] disabled:opacity-40 disabled:cursor-not-allowed"
               >
                 <X className="w-4 h-4" />
               </button>
@@ -775,8 +811,9 @@ export default function AdminInventoryPage() {
             <div className="flex justify-end gap-2 pt-2">
               <button
                 type="button"
-                onClick={() => setAdjustProduct(null)}
-                className="px-4 py-2 rounded-lg border border-[var(--el-border-color-light)] text-xs text-[var(--el-text-color-regular)]"
+                disabled={adjustSubmitting}
+                onClick={() => !adjustSubmitting && setAdjustProduct(null)}
+                className="px-4 py-2 rounded-lg border border-[var(--el-border-color-light)] text-xs text-[var(--el-text-color-regular)] disabled:opacity-40 disabled:cursor-not-allowed"
               >
                 取消
               </button>

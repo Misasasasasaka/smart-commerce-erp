@@ -17,6 +17,7 @@ import {
   RotateCcw,
 } from "lucide-react";
 import { formatCurrency, formatDateTime, ORDER_STATUS_LABEL } from "@/lib/format";
+import { useAccessibleDialog } from "@/hooks/useAccessibleDialog";
 
 interface OrderItemRow {
   id: string;
@@ -177,6 +178,12 @@ export default function AdminOrdersPage() {
     setDetailLoading(false);
     setDetail(null);
   }, []);
+
+  const detailDialogRef = useAccessibleDialog<HTMLDivElement>({
+    open: detailOpen,
+    canClose: !submitting,
+    onClose: closeDetail,
+  });
 
   const showToast = useCallback((type: "success" | "error", text: string) => {
     setFeedback({ type, text });
@@ -744,9 +751,14 @@ export default function AdminOrdersPage() {
       {detailOpen && (
         <div
           className="fixed inset-0 z-50 flex justify-end bg-slate-900/45 backdrop-blur-[1px]"
-          onClick={closeDetail}
+          onClick={() => !submitting && closeDetail()}
         >
           <div
+            ref={detailDialogRef}
+            tabIndex={-1}
+            role="dialog"
+            aria-modal="true"
+            aria-label="订单详情"
             className="w-full max-w-2xl h-full bg-[var(--el-bg-color)] text-[var(--el-text-color-primary)] border-l border-[var(--el-border-color-light)] shadow-2xl flex flex-col"
             onClick={(e) => e.stopPropagation()}
           >
@@ -773,8 +785,10 @@ export default function AdminOrdersPage() {
               </div>
               <button
                 type="button"
-                onClick={closeDetail}
-                className="p-1.5 rounded-lg text-[var(--el-text-color-secondary)] hover:bg-[var(--el-fill-color-light)]"
+                aria-label="关闭订单详情抽屉"
+                disabled={submitting}
+                onClick={() => !submitting && closeDetail()}
+                className="p-1.5 rounded-lg text-[var(--el-text-color-secondary)] hover:bg-[var(--el-fill-color-light)] disabled:opacity-40 disabled:cursor-not-allowed"
               >
                 <X className="w-5 h-5" />
               </button>
@@ -1167,8 +1181,9 @@ export default function AdminOrdersPage() {
                 )}
                 <button
                   type="button"
-                  onClick={closeDetail}
-                  className="px-3.5 py-1.5 rounded-lg border border-[var(--el-border-color-light)] text-xs text-[var(--el-text-color-regular)] hover:bg-[var(--el-fill-color-light)]"
+                  disabled={submitting}
+                  onClick={() => !submitting && closeDetail()}
+                  className="px-3.5 py-1.5 rounded-lg border border-[var(--el-border-color-light)] text-xs text-[var(--el-text-color-regular)] hover:bg-[var(--el-fill-color-light)] disabled:opacity-40 disabled:cursor-not-allowed"
                 >
                   关闭抽屉
                 </button>

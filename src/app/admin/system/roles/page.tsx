@@ -11,6 +11,7 @@ import {
   X,
 } from "lucide-react";
 import { SessionUser, SystemAuthPanel } from "../_components/SystemAuthPanel";
+import { useAccessibleDialog } from "@/hooks/useAccessibleDialog";
 
 interface RoleRow {
   id: string;
@@ -101,16 +102,11 @@ export default function AdminSystemRolesPage() {
     load();
   }, [loadSession, load]);
 
-  useEffect(() => {
-    if (!modalMode) return;
-    const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === "Escape" && !submitting) {
-        setModalMode(null);
-      }
-    };
-    window.addEventListener("keydown", onKeyDown);
-    return () => window.removeEventListener("keydown", onKeyDown);
-  }, [modalMode, submitting]);
+  const roleDialogRef = useAccessibleDialog<HTMLFormElement>({
+    open: Boolean(modalMode),
+    canClose: !submitting,
+    onClose: () => setModalMode(null),
+  });
 
   function handleAuthChanged() {
     loadSession();
@@ -420,10 +416,19 @@ export default function AdminSystemRolesPage() {
 
       {/* Add / Edit Role & Permissions Modal */}
       {modalMode && (
-        <div className="fixed inset-0 z-50 bg-slate-950/50 flex items-center justify-center p-4">
+        <div
+          className="fixed inset-0 z-50 bg-slate-950/50 flex items-center justify-center p-4"
+          onClick={() => !submitting && setModalMode(null)}
+        >
           <form
+            ref={roleDialogRef}
+            tabIndex={-1}
+            role="dialog"
+            aria-modal="true"
+            aria-label={modalMode === "create" ? "新增 RBAC 角色" : "编辑角色权限"}
             onSubmit={handleSubmit}
-            className="saas-card max-w-2xl w-full max-h-[90vh] flex flex-col shadow-xl overflow-hidden"
+            onClick={(e) => e.stopPropagation()}
+            className="saas-card max-w-2xl w-full max-h-[90dvh] flex flex-col shadow-xl overflow-hidden"
           >
             <div
               className="px-6 py-4 border-b flex items-center justify-between"
@@ -436,7 +441,10 @@ export default function AdminSystemRolesPage() {
               </h3>
               <button
                 type="button"
-                onClick={() => setModalMode(null)}
+                aria-label="关闭角色权限弹窗"
+                disabled={submitting}
+                onClick={() => !submitting && setModalMode(null)}
+                className="disabled:opacity-40 disabled:cursor-not-allowed"
                 style={{ color: "var(--el-text-color-secondary)" }}
               >
                 <X className="w-4 h-4" />
@@ -586,8 +594,9 @@ export default function AdminSystemRolesPage() {
             >
               <button
                 type="button"
-                onClick={() => setModalMode(null)}
-                className="px-4 py-2 rounded-lg border text-xs"
+                disabled={submitting}
+                onClick={() => !submitting && setModalMode(null)}
+                className="px-4 py-2 rounded-lg border text-xs disabled:opacity-40 disabled:cursor-not-allowed"
                 style={{
                   borderColor: "var(--el-border-color-light)",
                   color: "var(--el-text-color-regular)",
