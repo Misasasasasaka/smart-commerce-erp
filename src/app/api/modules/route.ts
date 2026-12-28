@@ -1,8 +1,36 @@
 import { NextRequest, NextResponse } from "next/server";
 import { prisma } from "@/lib/prisma";
+import { requireAuthAndPermission } from "@/lib/auth";
+
+export const dynamic = "force-dynamic";
+
+const MODULE_PERMISSION_MAP: Record<string, string[]> = {
+  categories: ["catalog:category", "catalog:*"],
+  brands: ["catalog:brand", "catalog:*"],
+  suppliers: ["procurement:supplier", "procurement:*"],
+  shipments: ["warehouse:shipment", "warehouse:*"],
+  "stock-ledger": ["warehouse:ledger", "warehouse:*"],
+  members: ["trade:member", "trade:*"],
+  reviews: ["trade:review", "trade:*"],
+  users: ["system:user"],
+  roles: ["system:role"],
+};
+
+const VALID_CATEGORY_STATUSES = new Set(["ACTIVE", "HIDDEN"]);
+const VALID_USER_STATUSES = new Set(["ACTIVE", "DISABLED"]);
+const SHIPPABLE_ORDER_STATUSES = new Set(["PENDING_CONFIRM", "PENDING_SHIP", "PARTIAL_SHIPPED"]);
 
 export async function GET(req: NextRequest) {
-  const type = new URL(req.url).searchParams.get("type") || "";
+  const type = (new URL(req.url).searchParams.get("type") || "").trim();
+  const requiredPerms = MODULE_PERMISSION_MAP[type];
+  if (!requiredPerms) {
+    const authOnly = await requireAuthAndPermission(req, []);
+    if (!authOnly.ok) return authOnly.response;
+    return NextResponse.json({ error: "未知模块类型" }, { status: 400 });
+  }
+
+  const authCheck = await requireAuthAndPermission(req, requiredPerms);
+  if (!authCheck.ok) return authCheck.response;
 
   switch (type) {
     case "categories": {
@@ -43,7 +71,7 @@ export async function GET(req: NextRequest) {
 
     case "shipments": {
       const orders = await prisma.order.findMany({
-        include: { items: true },
+        include: { items: true, afterSales: true },
         orderBy: { createdAt: "desc" },
       });
       return NextResponse.json({ items: orders });
@@ -57,7 +85,17 @@ export async function GET(req: NextRequest) {
     case "members": {
       const members = await prisma.user.findMany({
         where: { role: "BUYER" },
-        include: { orders: true, afterSales: true },
+        select: {
+          id: true,
+          username: true,
+          nickname: true,
+          email: true,
+          region: true,
+          status: true,
+          createdAt: true,
+          orders: true,
+          afterSales: true,
+        },
         orderBy: { createdAt: "desc" },
       });
       return NextResponse.json({
@@ -78,14 +116,39 @@ export async function GET(req: NextRequest) {
 
     case "reviews": {
       const items = await prisma.review.findMany({
-        include: { product: true, user: true },
+        include: {
+          product: true,
+          user: {
+            select: {
+              id: true,
+              username: true,
+              nickname: true,
+              role: true,
+              region: true,
+              status: true,
+            },
+          },
+        },
         orderBy: { createdAt: "desc" },
       });
       return NextResponse.json({ items });
     }
 
     case "users": {
-      const items = await prisma.user.findMany({ orderBy: { createdAt: "desc" } });
+      const items = await prisma.user.findMany({
+        select: {
+          id: true,
+          username: true,
+          nickname: true,
+          email: true,
+          role: true,
+          region: true,
+          status: true,
+          avatar: true,
+          createdAt: true,
+        },
+        orderBy: { createdAt: "desc" },
+      });
       return NextResponse.json({ items });
     }
 
@@ -109,102 +172,25 @@ export async function GET(req: NextRequest) {
 }
 
 export async function POST(req: NextRequest) {
-  const body = await req.json();
-  const { type } = body;
-
-  if (type === "categories") {
-    const created = await prisma.category.create({
-      data: {
-        name: body.name,
-        code: body.code || `CAT-${Date.now().toString().slice(-4)}`,
-        parentName: body.parentName || "顶级分类",
-        sortOrder: Number(body.sortOrder) || 10,
-      },
-    });
-    return NextResponse.json({ item: created }, { status: 201 });
-  }
-
-  if (type === "brands") {
-    const created = await prisma.brand.create({
-      data: {
-        name: body.name,
-        logoEmoji: body.logoEmoji || "🏷️",
-        origin: body.origin || "中国",
-        description: body.description || "",
-      },
-    });
-    return NextResponse.json({ item: created }, { status: 201 });
-  }
-
-  if (type === "suppliers") {
-    const created = await prisma.supplier.create({
-      data: {
-        name: body.name,
-        category: body.category || "综合供应链",
-        contactName: body.contactName || "业务经理",
-        contactPhone: body.contactPhone || "138-0000-0000",
-        rating: Number(body.rating) || 95.0,
-        onTimeRate: Number(body.onTimeRate) || 96.0,
-      },
-    });
-    return NextResponse.json({ item: created }, { status: 201 });
-  }
-
-  if (type === "users") {
-    const created = await prisma.user.create({
-      data: {
-        username: body.username,
-        nickname: body.nickname || body.username,
-        email: body.email || `${body.username}@smartcommerce.local`,
-        role: body.role || "OPERATOR",
-        region: body.region || "华东区",
-      },
-    });
-    return NextResponse.json({ item: created }, { status: 201 });
-  }
-
-  return NextResponse.json({ error: "不支持的新增类型" }, { status: 400 });
+  const authCheck = await requireAuthAndPermission(req, []);
+  if (!authCheck.ok) return authCheck.response;
+  return NextResponse.json(
+    {
+      error: "旧版 /api/modules 写入入口已下线，请改用对应业务模块专用接口（含完整库存/售后/财务事务与 RBAC 守卫）",
+      code: "LEGACY_ENDPOINT_REMOVED",
+    },
+    { status: 410 }
+  );
 }
 
 export async function PATCH(req: NextRequest) {
-  const body = await req.json();
-  const { type } = body;
-
-  if (type === "shipments") {
-    const updated = await prisma.order.update({
-      where: { id: body.id },
-      data: {
-        carrier: body.carrier || "顺丰速运",
-        trackingNo: body.trackingNo || `SF${Date.now().toString().slice(-10)}`,
-        status: "COMPLETED",
-      },
-    });
-    return NextResponse.json({ item: updated });
-  }
-
-  if (type === "reviews") {
-    const updated = await prisma.review.update({
-      where: { id: body.id },
-      data: { reply: body.reply },
-    });
-    return NextResponse.json({ item: updated });
-  }
-
-  if (type === "categories") {
-    const updated = await prisma.category.update({
-      where: { id: body.id },
-      data: { status: body.status },
-    });
-    return NextResponse.json({ item: updated });
-  }
-
-  if (type === "users") {
-    const updated = await prisma.user.update({
-      where: { id: body.id },
-      data: { status: body.status },
-    });
-    return NextResponse.json({ item: updated });
-  }
-
-  return NextResponse.json({ error: "不支持的更新类型" }, { status: 400 });
+  const authCheck = await requireAuthAndPermission(req, []);
+  if (!authCheck.ok) return authCheck.response;
+  return NextResponse.json(
+    {
+      error: "旧版 /api/modules 变更入口已下线，请改用对应业务模块专用接口（含完整库存/售后/财务事务与 RBAC 守卫）",
+      code: "LEGACY_ENDPOINT_REMOVED",
+    },
+    { status: 410 }
+  );
 }

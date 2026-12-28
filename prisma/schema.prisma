@@ -9,15 +9,17 @@ datasource db {
 
 // 用户（买家 + 运营/管理员）
 model User {
-  id        String   @id @default(cuid())
-  username  String   @unique
-  nickname  String
-  email     String   @unique
-  role      String   @default("BUYER") // BUYER | OPERATOR | WAREHOUSE | SERVICE | ADMIN
-  region    String   @default("华东区")
-  status    String   @default("ACTIVE") // ACTIVE | DISABLED
-  avatar    String?
-  createdAt DateTime @default(now())
+  id                String    @id @default(cuid())
+  username          String    @unique
+  nickname          String
+  email             String    @unique
+  role              String    @default("BUYER") // BUYER | OPERATOR | WAREHOUSE | SERVICE | ADMIN
+  region            String    @default("华东区")
+  status            String    @default("ACTIVE") // ACTIVE | DISABLED
+  avatar            String?
+  passwordHash      String?   // scrypt$<saltHex>$<derivedKeyHex>，仅服务端读写，绝不回传客户端
+  passwordUpdatedAt DateTime?
+  createdAt         DateTime  @default(now())
 
   orders     Order[]
   afterSales AfterSale[]
@@ -126,6 +128,9 @@ model AfterSale {
   order         Order    @relation(fields: [orderId], references: [id])
   userId        String
   user          User     @relation(fields: [userId], references: [id])
+  orderItemId   String?  // 稳定绑定 OrderItem.id，供精准退货回库校验
+  productId     String?  // 稳定绑定 Product.id，禁止模糊名称回库
+  skuCode       String?  // 冗余记录 SKU 编码便于审计与库存流水对账
   productName   String
   spec          String
   quantity      Int      @default(1)
