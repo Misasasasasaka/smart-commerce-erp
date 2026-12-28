@@ -624,22 +624,127 @@ export async function PATCH(req: NextRequest) {
           }
         }
 
-        // 关闭前置校验：若存在已完成售后，先按稳定 orderItemId 核算未退上限（历史歧义 fail-closed，避免先改状态后失败）
+        // 关闭前置校验：
+        // 1) 若存在已完成售后，先按原生稳定绑定核算未退上限（历史歧义/超量退款 fail-closed）
+        // 2) 按 SKU 一次性汇总未退剩余量与真实订单扣减/回补台账证据；缺少 ORDER_DEDUCT/OUTBOUND 负向台账证据且仍有未退商品时按 409 fail-closed 拦截，绝不凭空回补库存
         const remainingQtyByItemId = new Map<string, number>();
-        if (resolvedStatus === "CLOSED" && order.afterSales.some((a) => a.status === "COMPLETED")) {
-          try {
-            const itemStates = resolveRemainingShippableItems(order);
-            for (const st of itemStates) {
-              remainingQtyByItemId.set(st.orderItemId, st.remainingQuantity);
+        const closeRestockPlan: Array<{
+          productId: string;
+          skuCode: string;
+          productName: string;
+          warehouse: string;
+          toRestore: number;
+        }> = [];
+        if (resolvedStatus === "CLOSED") {
+          if (order.afterSales.some((a) => a.status === "COMPLETED")) {
+            try {
+              const itemStates = resolveRemainingShippableItems(order);
+              for (const st of itemStates) {
+                remainingQtyByItemId.set(st.orderItemId, st.remainingQuantity);
+              }
+            } catch (e) {
+              const msg = e instanceof Error ? e.message : "CONFLICT:无法确认可回补库存明细";
+              if (!isBatch) throw new Error(msg);
+              skipped.push({
+                id: order.id,
+                orderNo: order.orderNo,
+                reason: msg.replace(/^(CONFLICT|INVALID_TRANSITION):/, ""),
+              });
+              continue;
             }
-          } catch (e) {
-            const msg = e instanceof Error ? e.message : "CONFLICT:无法确认可回补库存明细";
-            if (!isBatch) throw new Error(msg);
-            skipped.push({
-              id: order.id,
-              orderNo: order.orderNo,
-              reason: msg.replace(/^(CONFLICT|INVALID_TRANSITION):/, ""),
-            });
+          }
+
+          const refundRefSet = new Set(order.afterSales.map((a) => a.refundNo));
+          const refNos = [order.orderNo, ...Array.from(refundRefSet)];
+          const relatedLedgers = await tx.stockLedger.findMany({
+            where: { refNo: { in: refNos } },
+            select: { refNo: true, skuCode: true, changeType: true, delta: true },
+          });
+
+          const deductedBySku = new Map<string, number>();
+          const restockedBySku = new Map<string, number>();
+          for (const sl of relatedLedgers) {
+            if (
+              sl.refNo === order.orderNo &&
+              (sl.changeType === "ORDER_DEDUCT" || sl.changeType === "OUTBOUND") &&
+              sl.delta < 0
+            ) {
+              deductedBySku.set(sl.skuCode, (deductedBySku.get(sl.skuCode) || 0) + Math.abs(sl.delta));
+            } else if (
+              sl.delta > 0 &&
+              ((sl.refNo === order.orderNo && sl.changeType === "ADJUST") ||
+                (refundRefSet.has(sl.refNo) &&
+                  (sl.changeType === "INBOUND" || sl.changeType === "ADJUST")))
+            ) {
+              restockedBySku.set(sl.skuCode, (restockedBySku.get(sl.skuCode) || 0) + sl.delta);
+            }
+          }
+
+          const skuAgg = new Map<
+            string,
+            {
+              productId: string;
+              skuCode: string;
+              productName: string;
+              warehouse: string;
+              orderedQty: number;
+              unrefundedRemainingQty: number;
+            }
+          >();
+          for (const item of order.items) {
+            const prod =
+              item.product ||
+              (await tx.product.findUnique({
+                where: { id: item.productId },
+                select: { id: true, skuCode: true, name: true, warehouse: true },
+              }));
+            if (!prod) continue;
+            const itemRemaining = remainingQtyByItemId.has(item.id)
+              ? remainingQtyByItemId.get(item.id)!
+              : item.quantity;
+            const existing = skuAgg.get(prod.skuCode);
+            if (existing) {
+              existing.orderedQty += item.quantity;
+              existing.unrefundedRemainingQty += itemRemaining;
+            } else {
+              skuAgg.set(prod.skuCode, {
+                productId: prod.id,
+                skuCode: prod.skuCode,
+                productName: prod.name,
+                warehouse: prod.warehouse,
+                orderedQty: item.quantity,
+                unrefundedRemainingQty: itemRemaining,
+              });
+            }
+          }
+
+          let missingEvidenceSku: string | null = null;
+          for (const agg of Array.from(skuAgg.values())) {
+            const deductedQty = deductedBySku.get(agg.skuCode) || 0;
+            const alreadyRestocked = restockedBySku.get(agg.skuCode) || 0;
+            if (agg.unrefundedRemainingQty > 0 && deductedQty <= 0) {
+              missingEvidenceSku = agg.skuCode;
+              break;
+            }
+            const unrestockedCap = Math.max(0, deductedQty - alreadyRestocked);
+            const toRestore = Math.min(agg.unrefundedRemainingQty, unrestockedCap);
+            if (toRestore > 0) {
+              closeRestockPlan.push({
+                productId: agg.productId,
+                skuCode: agg.skuCode,
+                productName: agg.productName,
+                warehouse: agg.warehouse,
+                toRestore,
+              });
+            }
+          }
+
+          if (missingEvidenceSku) {
+            const reason = `订单 ${order.orderNo} 商品 ${missingEvidenceSku} 缺少有效的库存预扣/出库台账证据（ORDER_DEDUCT/OUTBOUND），无法安全回补库存，请人工核对后再关闭`;
+            if (!isBatch) {
+              throw new Error(`CONFLICT:${reason}`);
+            }
+            skipped.push({ id: order.id, orderNo: order.orderNo, reason });
             continue;
           }
         }
@@ -668,88 +773,25 @@ export async function PATCH(req: NextRequest) {
           continue;
         }
 
-        // 取消/关闭未发货订单时按 SKU 一次性汇总下单量、未退剩余总量、净负向预扣证据与正向回补证据，
-        // 彻底消除同 SKU 多条 OrderItem 遍历顺序依赖及重复扣除已退件数问题：
-        // toRestore(sku) = min(unrefundedRemainingTotal(sku), max(0, deductedBaseline(sku) - restockedTotal(sku)))
+        // 取消/关闭未发货订单时按已校验通过的 SKU 计划执行库存回补（严格受限于真实 ORDER_DEDUCT/OUTBOUND 扣减台账证据）
         let restoredTotalUnits = 0;
-        if (resolvedStatus === "CLOSED") {
-          const refNos = [order.orderNo, ...order.afterSales.map((a) => a.refundNo)];
-          const relatedLedgers = await tx.stockLedger.findMany({
-            where: { refNo: { in: refNos } },
-          });
-          const deductedBySku = new Map<string, number>();
-          const restockedBySku = new Map<string, number>();
-          for (const sl of relatedLedgers) {
-            if (sl.delta < 0) {
-              deductedBySku.set(sl.skuCode, (deductedBySku.get(sl.skuCode) || 0) + Math.abs(sl.delta));
-            } else if (sl.delta > 0) {
-              restockedBySku.set(sl.skuCode, (restockedBySku.get(sl.skuCode) || 0) + sl.delta);
-            }
-          }
-
-          const skuAgg = new Map<
-            string,
-            {
-              productId: string;
-              skuCode: string;
-              productName: string;
-              warehouse: string;
-              orderedQty: number;
-              unrefundedRemainingQty: number;
-            }
-          >();
-
-          for (const item of order.items) {
-            const prod =
-              item.product ||
-              (await tx.product.findUnique({
-                where: { id: item.productId },
-                select: { id: true, skuCode: true, name: true, warehouse: true },
-              }));
-            if (!prod) continue;
-            const itemRemaining = remainingQtyByItemId.has(item.id)
-              ? remainingQtyByItemId.get(item.id)!
-              : item.quantity;
-            const existing = skuAgg.get(prod.skuCode);
-            if (existing) {
-              existing.orderedQty += item.quantity;
-              existing.unrefundedRemainingQty += itemRemaining;
-            } else {
-              skuAgg.set(prod.skuCode, {
-                productId: prod.id,
-                skuCode: prod.skuCode,
-                productName: prod.name,
-                warehouse: prod.warehouse,
-                orderedQty: item.quantity,
-                unrefundedRemainingQty: itemRemaining,
-              });
-            }
-          }
-
+        if (resolvedStatus === "CLOSED" && closeRestockPlan.length > 0) {
           let seq = 0;
-          for (const agg of Array.from(skuAgg.values())) {
-            const deductedQty = deductedBySku.get(agg.skuCode) || 0;
-            const alreadyRestocked = restockedBySku.get(agg.skuCode) || 0;
-            // 若存在明确的负向扣减台账（如 ORDER_DEDUCT），以实际已扣减量为回补上限；无负向台账的兼容订单回退至下单总量
-            const deductedBaseline = deductedQty > 0 ? deductedQty : agg.orderedQty;
-            const unrestockedCap = Math.max(0, deductedBaseline - alreadyRestocked);
-            const remainingToRestore = Math.min(agg.unrefundedRemainingQty, unrestockedCap);
-            if (remainingToRestore <= 0) continue;
-
+          for (const plan of closeRestockPlan) {
             const updatedProd = await tx.product.update({
-              where: { id: agg.productId },
-              data: { stock: { increment: remainingToRestore } },
+              where: { id: plan.productId },
+              data: { stock: { increment: plan.toRestore } },
             });
             seq += 1;
-            restoredTotalUnits += remainingToRestore;
+            restoredTotalUnits += plan.toRestore;
             await tx.stockLedger.create({
               data: {
                 ledgerNo: makeLedgerNo("CL", seq),
-                skuCode: agg.skuCode,
-                productName: agg.productName,
-                warehouse: agg.warehouse,
+                skuCode: plan.skuCode,
+                productName: plan.productName,
+                warehouse: plan.warehouse,
                 changeType: "ADJUST",
-                delta: remainingToRestore,
+                delta: plan.toRestore,
                 balanceAfter: updatedProd.stock,
                 refNo: order.orderNo,
                 operator: "订单关闭回补",

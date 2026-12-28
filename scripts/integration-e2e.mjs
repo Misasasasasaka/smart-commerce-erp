@@ -1060,6 +1060,34 @@ async function main() {
     });
     const itemA = ord.items.find((i) => i.productId === p1.id);
 
+    // Record real ORDER_DEDUCT negative ledgers for both p1 (-2) and p2 (-2)
+    await prisma.stockLedger.createMany({
+      data: [
+        {
+          ledgerNo: `SL-DCAP-A-${Date.now()}`,
+          skuCode: p1.skuCode,
+          productName: p1.name,
+          warehouse: p1.warehouse,
+          changeType: "ORDER_DEDUCT",
+          delta: -2,
+          balanceAfter: 20,
+          refNo: ord.orderNo,
+          operator: "system",
+        },
+        {
+          ledgerNo: `SL-DCAP-B-${Date.now()}`,
+          skuCode: p2.skuCode,
+          productName: p2.name,
+          warehouse: p2.warehouse,
+          changeType: "ORDER_DEDUCT",
+          delta: -2,
+          balanceAfter: 30,
+          refNo: ord.orderNo,
+          operator: "system",
+        },
+      ],
+    });
+
     // Refund 1 of 2 for item A via orderItemId alias -> restocks p1 from 20 -> 21
     const refA = await api("/api/after-sales", {
       method: "POST",
@@ -1435,6 +1463,123 @@ async function main() {
       body: { id: overOrd.id, status: "COMPLETED", carrier: "顺丰速运" },
     });
     assert.equal(overShip.status, 409, `Over-refunded item must fail-closed 409 (not clamped), got ${overShip.status}`);
+
+    // Strict fail-closed 3: order with NO ORDER_DEDUCT/OUTBOUND ledger evidence MUST return 409 on close & NEVER invent stock
+    const noEvProd = await prisma.product.create({
+      data: {
+        skuCode: `E2E-NOEV-${Date.now()}`,
+        name: "无预扣证据防凭空加库存商品",
+        category: "服饰",
+        brand: "测试",
+        spec: "L",
+        price: 100,
+        originalPrice: 120,
+        costPrice: 50,
+        stock: 15,
+        safetyStock: 2,
+        status: "ON_SALE",
+        warehouse: "华东仓",
+      },
+    });
+    const noEvOrd = await prisma.order.create({
+      data: {
+        orderNo: `ORD-NOEV-${Date.now()}`,
+        userId: buyer.data.user.id,
+        customerName: buyer.data.user.nickname,
+        channel: "自营商城",
+        paymentMethod: "微信支付",
+        region: "华东区",
+        totalAmount: 200,
+        status: "PENDING_SHIP",
+        items: {
+          create: [{ productId: noEvProd.id, productName: noEvProd.name, spec: "L", quantity: 2, unitPrice: 100 }],
+        },
+      },
+    });
+    const noEvClose = await api("/api/orders", {
+      method: "PATCH",
+      cookie: operator.cookie,
+      body: { id: noEvOrd.id, status: "CLOSED" },
+    });
+    assert.equal(noEvClose.status, 409, `Cancel without ORDER_DEDUCT/OUTBOUND evidence must fail-closed 409, got ${noEvClose.status}`);
+    assert.equal((await prisma.product.findUnique({ where: { id: noEvProd.id } })).stock, 15, "No-evidence cancel must NOT invent stock");
+    assert.equal((await prisma.order.findUnique({ where: { id: noEvOrd.id } })).status, "PENDING_SHIP", "No-evidence cancel must NOT mutate order status");
+
+    // Partial pre-deduction conservation: ordered 5 (A×3 + B×2), only 3 pre-deducted (-3), B×2 refunded (+2) -> cancel restocks ONLY +1 (net delta 0)
+    const partProd = await prisma.product.create({
+      data: {
+        skuCode: `E2E-PARTDED-${Date.now()}`,
+        name: "部分预扣取消回补守恒商品",
+        category: "服饰",
+        brand: "测试",
+        spec: "均码",
+        price: 100,
+        originalPrice: 120,
+        costPrice: 50,
+        stock: 47, // 50 - 3 pre-deducted
+        safetyStock: 2,
+        status: "ON_SALE",
+        warehouse: "华东仓",
+      },
+    });
+    const partOrd = await prisma.order.create({
+      data: {
+        orderNo: `ORD-PARTDED-${Date.now()}`,
+        userId: buyer.data.user.id,
+        customerName: buyer.data.user.nickname,
+        channel: "自营商城",
+        paymentMethod: "微信支付",
+        region: "华东区",
+        totalAmount: 500,
+        status: "PENDING_SHIP",
+        items: {
+          create: [
+            { productId: partProd.id, productName: partProd.name, spec: "A", quantity: 3, unitPrice: 100 },
+            { productId: partProd.id, productName: partProd.name, spec: "B", quantity: 2, unitPrice: 100 },
+          ],
+        },
+      },
+      include: { items: true },
+    });
+    await prisma.stockLedger.create({
+      data: {
+        ledgerNo: `SL-PARTDED-${Date.now()}`,
+        skuCode: partProd.skuCode,
+        productName: partProd.name,
+        warehouse: partProd.warehouse,
+        changeType: "ORDER_DEDUCT",
+        delta: -3,
+        balanceAfter: 47,
+        refNo: partOrd.orderNo,
+        operator: "system",
+      },
+    });
+    const partItemB = partOrd.items.find((it) => it.spec === "B");
+    const partRef = await api("/api/after-sales", {
+      method: "POST",
+      cookie: buyer.cookie,
+      body: { orderId: partOrd.id, orderItemId: partItemB.id, quantity: 2, refundType: "REFUND_ONLY", reason: "部分预扣先退B" },
+    });
+    assert.equal(partRef.status, 201);
+    const partApp = await api("/api/after-sales", {
+      method: "PATCH",
+      cookie: service.cookie,
+      body: { id: partRef.json.afterSale.id, status: "COMPLETED" },
+    });
+    assert.equal(partApp.status, 200);
+    assert.equal((await prisma.product.findUnique({ where: { id: partProd.id } })).stock, 49);
+
+    const partClose = await api("/api/orders", {
+      method: "PATCH",
+      cookie: operator.cookie,
+      body: { id: partOrd.id, status: "CLOSED" },
+    });
+    assert.equal(partClose.status, 200, `Partial pre-deduct cancel failed: ${partClose.status} ${partClose.text}`);
+    assert.equal((await prisma.product.findUnique({ where: { id: partProd.id } })).stock, 50, "Partial pre-deduct cancel must restock ONLY +1 (49 -> 50)");
+    const partLedgers = await prisma.stockLedger.findMany({
+      where: { refNo: { in: [partOrd.orderNo, partRef.json.afterSale.refundNo] }, skuCode: partProd.skuCode },
+    });
+    assert.equal(partLedgers.reduce((s, l) => s + l.delta, 0), 0, "Partial pre-deduct ledger net delta must be 0 (-3 + 2 + 1)");
   });
 
   // 16. Auth rate limiter: concurrent burst slot cap, valid login unaffected before global cap, global spray fail-closed & locked account never evicted
