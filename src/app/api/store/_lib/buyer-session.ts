@@ -2,61 +2,59 @@ import { createHash, createHmac, randomBytes, timingSafeEqual } from "crypto";
 import { NextRequest, NextResponse } from "next/server";
 import { prisma } from "@/lib/prisma";
 
-/**
- * 与 Agent 6（src/app/api/system/_lib/auth.ts）保持 100% 协议兼容的签名会话工具：
- * - Cookie 名：sc_session（HttpOnly + SameSite=Lax + Path=/）
- * - 密钥派生：优先 SHA256(SESSION_SECRET)（>=16位），否则共享进程级随机内存密钥
- * - 签名载荷：base64url(JSON).base64url(HMAC-SHA256("session:" + payloadB64))
- * 待主审合入 PR #1 后，可由主审统一抽离至 src/lib/session.ts 供系统与商城共享。
- */
 export const SESSION_COOKIE_NAME = "sc_session";
-const SESSION_TTL_SECONDS = 8 * 60 * 60;
+export const MIN_PRODUCTION_SESSION_SECRET_LEN = 32;
+export const MIN_DEV_SESSION_SECRET_LEN = 16;
 
 const globalForSecret = globalThis as unknown as {
-  __smartCommerceEphemeralSessionSecret?: Buffer;
+  __smartCommerceDevOnlySessionSecret?: Buffer;
 };
 
-function getServerSigningSecret(): Buffer {
-  const envSecret = (process.env.SESSION_SECRET || "").trim();
-  if (envSecret.length >= 16) {
-    return createHash("sha256").update(envSecret, "utf8").digest();
-  }
-  if (!globalForSecret.__smartCommerceEphemeralSessionSecret) {
-    globalForSecret.__smartCommerceEphemeralSessionSecret = randomBytes(32);
-  }
-  return globalForSecret.__smartCommerceEphemeralSessionSecret;
+function isProductionRuntime(): boolean {
+  return process.env.NODE_ENV === "production";
 }
 
-interface SessionPayload {
+/**
+ * 读取服务端会话验签密钥（与主审 PR #7 src/lib/auth.ts 100% 字节级兼容，且生产环境严格 fail-closed）：
+ * - 生产环境必须配置 >= 32 字符的 SESSION_SECRET，缺失或过短时拒绝服务（503 AUTH_NOT_CONFIGURED）。
+ * - 非生产环境优先使用 SESSION_SECRET（>= 16 字符），与主审 #7 共享同一派生算法。
+ * - 本文件仅保留只读验签（不提供任何独立签发会话能力），待主审 PR #7 合入 main 后直接替换为
+ *   `import { requireAuthAndPermission } from "@/lib/auth"`。
+ */
+function getSigningSecret(): Buffer | null {
+  const envSecret = (process.env.SESSION_SECRET || "").trim();
+  if (isProductionRuntime()) {
+    if (envSecret.length < MIN_PRODUCTION_SESSION_SECRET_LEN) {
+      return null;
+    }
+    return createHash("sha256").update(envSecret, "utf8").digest();
+  }
+
+  if (envSecret.length >= MIN_DEV_SESSION_SECRET_LEN) {
+    return createHash("sha256").update(envSecret, "utf8").digest();
+  }
+
+  if (!globalForSecret.__smartCommerceDevOnlySessionSecret) {
+    globalForSecret.__smartCommerceDevOnlySessionSecret = randomBytes(32);
+  }
+  return globalForSecret.__smartCommerceDevOnlySessionSecret;
+}
+
+export interface SessionPayload {
   uid: string;
   iat: number;
   exp: number;
   nonce: string;
 }
 
-export function createBuyerSessionToken(userId: string): string {
-  const now = Math.floor(Date.now() / 1000);
-  const payload: SessionPayload = {
-    uid: userId,
-    iat: now,
-    exp: now + SESSION_TTL_SECONDS,
-    nonce: randomBytes(8).toString("hex"),
-  };
-  const payloadB64 = Buffer.from(JSON.stringify(payload), "utf8").toString("base64url");
-  const sig = createHmac("sha256", getServerSigningSecret())
-    .update(`session:${payloadB64}`, "utf8")
-    .digest("base64url");
-  return `${payloadB64}.${sig}`;
-}
-
-export function verifySessionToken(token: string): SessionPayload | null {
+function verifySessionToken(token: string, secret: Buffer): SessionPayload | null {
   if (!token || typeof token !== "string") return null;
   const parts = token.split(".");
   if (parts.length !== 2) return null;
   const [payloadB64, providedSig] = parts;
   if (!payloadB64 || !providedSig) return null;
 
-  const expectedSig = createHmac("sha256", getServerSigningSecret())
+  const expectedSig = createHmac("sha256", secret)
     .update(`session:${payloadB64}`, "utf8")
     .digest("base64url");
 
@@ -66,72 +64,66 @@ export function verifySessionToken(token: string): SessionPayload | null {
   if (!timingSafeEqual(providedBuf, expectedBuf)) return null;
 
   try {
-    const parsed = JSON.parse(Buffer.from(payloadB64, "base64url").toString("utf8")) as SessionPayload;
+    const parsed = JSON.parse(
+      Buffer.from(payloadB64, "base64url").toString("utf8")
+    ) as SessionPayload;
     const now = Math.floor(Date.now() / 1000);
-    if (!parsed?.uid || typeof parsed.exp !== "number" || parsed.exp <= now) {
-      return null;
-    }
+    if (!parsed || typeof parsed.uid !== "string" || !parsed.uid) return null;
+    if (typeof parsed.exp !== "number" || parsed.exp <= now) return null;
     return parsed;
   } catch {
     return null;
   }
 }
 
-export function attachBuyerSessionCookie(
-  res: NextResponse,
-  token: string,
-  req: NextRequest
-): void {
-  const host = req.headers.get("host") || "";
-  const isLocal = host.startsWith("localhost") || host.startsWith("127.0.0.1");
-  res.cookies.set(SESSION_COOKIE_NAME, token, {
-    httpOnly: true,
-    sameSite: "lax",
-    path: "/",
-    maxAge: SESSION_TTL_SECONDS,
-    secure: process.env.NODE_ENV === "production" && !isLocal,
-  });
-}
-
-export function clearBuyerSessionCookie(res: NextResponse): void {
-  res.cookies.set(SESSION_COOKIE_NAME, "", {
-    httpOnly: true,
-    sameSite: "lax",
-    path: "/",
-    maxAge: 0,
-  });
-}
-
-export interface SessionBuyer {
+export interface AuthenticatedBuyer {
   id: string;
   username: string;
   nickname: string;
-  region: string;
+  email: string;
   role: string;
+  region: string;
   status: string;
 }
 
 /**
- * 严格校验服务端签名 HttpOnly Cookie，绝不信任客户端传参 userId / Header。
+ * 严格校验服务端签名 HttpOnly sc_session Cookie（只读验签，绝不信任客户端传参 userId）：
+ * - 未配置合法生产密钥 -> 503 AUTH_NOT_CONFIGURED
+ * - 缺失或签名无效/过期 -> 401 UNAUTHENTICATED
+ * - 账号已停用 -> 403 ACCOUNT_DISABLED
  */
 export async function requireSignedBuyerSession(
   req: NextRequest
 ): Promise<
-  | { ok: true; buyer: SessionBuyer }
+  | { ok: true; buyer: AuthenticatedBuyer }
   | { ok: false; response: NextResponse }
 > {
+  const secret = getSigningSecret();
+  if (!secret) {
+    return {
+      ok: false,
+      response: NextResponse.json(
+        {
+          error: `生产环境未配置合法的 SESSION_SECRET（至少 ${MIN_PRODUCTION_SESSION_SECRET_LEN} 位），认证服务已按安全失败策略拒绝访问`,
+          code: "AUTH_NOT_CONFIGURED",
+        },
+        { status: 503 }
+      ),
+    };
+  }
+
   const rawToken = req.cookies.get(SESSION_COOKIE_NAME)?.value || "";
   if (!rawToken) {
     return {
       ok: false,
       response: NextResponse.json(
-        { error: "请先登录买家账号后再操作", code: "UNAUTHENTICATED" },
+        { error: "请先登录账号后再执行此操作", code: "UNAUTHENTICATED" },
         { status: 401 }
       ),
     };
   }
 
-  const payload = verifySessionToken(rawToken);
+  const payload = verifySessionToken(rawToken, secret);
   if (!payload) {
     return {
       ok: false,
@@ -148,8 +140,9 @@ export async function requireSignedBuyerSession(
       id: true,
       username: true,
       nickname: true,
-      region: true,
+      email: true,
       role: true,
+      region: true,
       status: true,
     },
   });
@@ -158,7 +151,7 @@ export async function requireSignedBuyerSession(
     return {
       ok: false,
       response: NextResponse.json(
-        { error: "账号不存在，请重新登录", code: "UNAUTHENTICATED" },
+        { error: "当前会话账号不存在，请重新登录", code: "UNAUTHENTICATED" },
         { status: 401 }
       ),
     };

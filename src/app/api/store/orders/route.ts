@@ -1,6 +1,10 @@
 import { NextRequest, NextResponse } from "next/server";
 import { prisma } from "@/lib/prisma";
 import { requireSignedBuyerSession } from "../_lib/buyer-session";
+import {
+  extractOrderItemIdFromReason,
+  stripOrderItemIdTag,
+} from "../_lib/after-sale-item";
 
 export const dynamic = "force-dynamic";
 
@@ -37,7 +41,7 @@ export async function GET(req: NextRequest) {
           items: {
             include: {
               product: {
-                select: { id: true, imageEmoji: true, skuCode: true, status: true },
+                select: { id: true, imageEmoji: true, skuCode: true },
               },
             },
           },
@@ -105,7 +109,11 @@ export async function GET(req: NextRequest) {
       trackingNo: order.trackingNo,
       createdAt: order.createdAt,
       updatedAt: order.updatedAt,
-      afterSales: order.afterSales,
+      afterSales: order.afterSales.map((a) => ({
+        ...a,
+        orderItemId: extractOrderItemIdFromReason(a.reason),
+        reason: stripOrderItemIdTag(a.reason),
+      })),
       items: order.items.map((it) => {
         const existingReview = reviewByProduct.get(it.productId) || null;
         return {
@@ -123,6 +131,7 @@ export async function GET(req: NextRequest) {
     }));
 
     return NextResponse.json({
+      buyerId: buyer.id,
       orders: enrichedOrders,
       counts,
       buyer: {
@@ -133,6 +142,6 @@ export async function GET(req: NextRequest) {
       },
     });
   } catch {
-    return NextResponse.json({ error: "加载买家订单列表失败，请稍后重试" }, { status: 500 });
+    return NextResponse.json({ error: "加载订单列表失败，请稍后重试" }, { status: 500 });
   }
 }

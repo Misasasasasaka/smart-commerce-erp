@@ -18,7 +18,7 @@ import {
   UserCheck,
 } from "lucide-react";
 import { useCart } from "@/components/store/CartContext";
-import { useBuyerSession } from "@/components/store/BuyerSessionContext";
+import { buildSafeLoginUrl, useBuyerSession } from "@/components/store/BuyerSessionContext";
 import { calculateCouponDiscount, STORE_COUPONS } from "@/components/store/coupons";
 import { formatCurrency } from "@/lib/format";
 
@@ -69,7 +69,7 @@ export default function StoreCartPage() {
     showToast,
   } = useCart();
 
-  const { buyer, demoBuyers, loginAs } = useBuyerSession();
+  const { buyer, redirectToLogin } = useBuyerSession();
 
   const [customerName, setCustomerName] = useState("青柠气泡水");
   const [region, setRegion] = useState("华东区");
@@ -167,21 +167,11 @@ export default function StoreCartPage() {
   const availableItems = items.filter((i) => !i.unavailable && i.stock > 0);
   const allSelected = availableItems.length > 0 && availableItems.every((i) => i.selected);
 
-  async function handleQuickLogin(username: string, nickname: string) {
-    const res = await loginAs(username);
-    if (res.ok) {
-      showToast(`已登录买家账号：${nickname}`);
-      setError(null);
-    } else {
-      setError(res.error || "登录失败");
-    }
-  }
-
   async function handleCheckout(e: React.FormEvent) {
     e.preventDefault();
     if (submitting || checkoutLocked || selectedItems.length === 0) return;
     if (!buyer) {
-      setError("请先登录买家签名会话后再提交订单");
+      redirectToLogin("/store/cart");
       return;
     }
 
@@ -212,7 +202,11 @@ export default function StoreCartPage() {
           idempotencyKey: idempotencyKeyRef.current,
         }),
       });
-      const data = await res.json();
+      const data = await res.json().catch(() => ({}));
+      if (res.status === 401) {
+        redirectToLogin("/store/cart");
+        return;
+      }
       if (!res.ok) {
         setError(data.error || "下单失败，请检查库存与填写信息");
         return;
@@ -498,23 +492,18 @@ export default function StoreCartPage() {
                 </span>
               </div>
             ) : (
-              <div className="p-3 rounded-xl bg-amber-500/10 border border-amber-500/25 space-y-2 text-xs">
+              <div className="p-3 rounded-xl bg-amber-500/10 border border-amber-500/25 flex items-center justify-between gap-2 text-xs">
                 <div className="flex items-center gap-1.5 font-semibold text-amber-700 dark:text-amber-300">
-                  <Lock className="w-3.5 h-3.5" />
-                  请先选择买家账号建立签名会话后下单
+                  <Lock className="w-3.5 h-3.5 shrink-0" />
+                  <span>下单前请先完成统一安全登录</span>
                 </div>
-                <div className="flex flex-wrap gap-1.5">
-                  {demoBuyers.slice(0, 4).map((db) => (
-                    <button
-                      key={db.username}
-                      type="button"
-                      onClick={() => handleQuickLogin(db.username, db.nickname)}
-                      className="px-2.5 py-1 rounded-lg bg-[var(--el-bg-color)] border border-[var(--el-border-color-light)] text-[var(--el-text-color-primary)] hover:border-[#1677ff] hover:text-[#1677ff] transition"
-                    >
-                      {db.nickname}
-                    </button>
-                  ))}
-                </div>
+                <Link
+                  href={buildSafeLoginUrl("/store/cart")}
+                  data-testid="cart-login-link"
+                  className="shrink-0 px-3 py-1.5 rounded-lg bg-[#1677ff] hover:bg-[#1d4ed8] text-white font-semibold transition"
+                >
+                  前往登录
+                </Link>
               </div>
             )}
 

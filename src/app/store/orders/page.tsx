@@ -1,6 +1,6 @@
 "use client";
 
-import React, { useCallback, useEffect, useState } from "react";
+import React, { useCallback, useEffect, useRef, useState } from "react";
 import Link from "next/link";
 import {
   AlertCircle,
@@ -16,7 +16,7 @@ import {
   X,
 } from "lucide-react";
 import { useCart } from "@/components/store/CartContext";
-import { useBuyerSession } from "@/components/store/BuyerSessionContext";
+import { buildSafeLoginUrl, useBuyerSession } from "@/components/store/BuyerSessionContext";
 import {
   AFTER_SALE_STATUS_LABEL,
   formatCurrency,
@@ -32,6 +32,7 @@ interface OrderItemView {
   quantity: number;
   unitPrice: number;
   imageEmoji: string;
+  skuCode?: string;
   review: { id: string; rating: number; content: string } | null;
 }
 
@@ -100,7 +101,7 @@ function getOrderBadgeClass(status: string): string {
 
 export default function StoreOrdersPage() {
   const { showToast } = useCart();
-  const { buyer, demoBuyers, loading: sessionLoading, loginAs } = useBuyerSession();
+  const { buyer, loading: sessionLoading, redirectToLogin } = useBuyerSession();
 
   const [orders, setOrders] = useState<BuyerOrder[]>([]);
   const [counts, setCounts] = useState<Record<string, number>>({});
@@ -109,6 +110,11 @@ export default function StoreOrdersPage() {
   const [debouncedQ, setDebouncedQ] = useState("");
   const [loading, setLoading] = useState(true);
   const [copiedNo, setCopiedNo] = useState<string | null>(null);
+
+  // 请求竞态防护：绑定真实会话 uid + 单调递增 filter generation，并在切换买家或筛选时立即清空状态并 abort 旧请求
+  const activeUidRef = useRef<string | null>(null);
+  const requestGenRef = useRef<number>(0);
+  const abortControllerRef = useRef<AbortController | null>(null);
 
   // After-sale modal state
   const [refundOrder, setRefundOrder] = useState<BuyerOrder | null>(null);
@@ -133,34 +139,104 @@ export default function StoreOrdersPage() {
     return () => clearTimeout(timer);
   }, [q]);
 
+  const currentBuyerId = buyer?.id ?? null;
+
+  // 买家身份切换或登出时：立即递增代次、取消在途请求并清空所有与旧买家绑定的订单与弹窗状态
+  useEffect(() => {
+    activeUidRef.current = currentBuyerId;
+    requestGenRef.current += 1;
+    abortControllerRef.current?.abort();
+    abortControllerRef.current = null;
+    setOrders([]);
+    setCounts({});
+    setRefundOrder(null);
+    setReviewTarget(null);
+    setRefundError(null);
+    setReviewError(null);
+  }, [currentBuyerId]);
+
   const load = useCallback(async () => {
-    if (!buyer) {
+    abortControllerRef.current?.abort();
+    abortControllerRef.current = null;
+    const reqGen = ++requestGenRef.current;
+
+    if (!currentBuyerId) {
       setOrders([]);
       setCounts({});
       setLoading(false);
       return;
     }
+
+    // 切换筛选或买家时立即清空旧列表，防止旧数据/旧收货地址短暂残留或被慢响应回写
+    setOrders([]);
     setLoading(true);
+    const controller = new AbortController();
+    abortControllerRef.current = controller;
+    const expectedUid = currentBuyerId;
+
     try {
       const params = new URLSearchParams({ status, q: debouncedQ });
-      const res = await fetch(`/api/store/orders?${params.toString()}`, { cache: "no-store" });
+      const res = await fetch(`/api/store/orders?${params.toString()}`, {
+        cache: "no-store",
+        signal: controller.signal,
+      });
+
+      if (
+        controller.signal.aborted ||
+        requestGenRef.current !== reqGen ||
+        activeUidRef.current !== expectedUid
+      ) {
+        return;
+      }
+
+      if (res.status === 401) {
+        setOrders([]);
+        setCounts({});
+        redirectToLogin("/store/orders");
+        return;
+      }
+
       if (!res.ok) {
         setOrders([]);
         setCounts({});
         return;
       }
+
       const data = await res.json();
-      setOrders(data.orders || []);
+      if (
+        controller.signal.aborted ||
+        requestGenRef.current !== reqGen ||
+        activeUidRef.current !== expectedUid
+      ) {
+        return;
+      }
+      if (data.buyerId && data.buyerId !== expectedUid) {
+        return;
+      }
+      setOrders(Array.isArray(data.orders) ? data.orders : []);
       setCounts(data.counts || {});
+    } catch (err) {
+      if (err instanceof DOMException && err.name === "AbortError") {
+        return;
+      }
     } finally {
-      setLoading(false);
+      if (
+        !controller.signal.aborted &&
+        requestGenRef.current === reqGen &&
+        activeUidRef.current === expectedUid
+      ) {
+        setLoading(false);
+      }
     }
-  }, [buyer, status, debouncedQ]);
+  }, [currentBuyerId, status, debouncedQ, redirectToLogin]);
 
   useEffect(() => {
     if (!sessionLoading) {
       load();
     }
+    return () => {
+      abortControllerRef.current?.abort();
+    };
   }, [sessionLoading, load]);
 
   function copyTracking(no: string) {
@@ -172,32 +248,30 @@ export default function StoreOrdersPage() {
     setTimeout(() => setCopiedNo(null), 1800);
   }
 
-  async function handleBuyerLogin(username: string, nickname: string) {
-    const res = await loginAs(username);
-    if (res.ok) {
-      showToast(`已登录买家会话：${nickname}`);
-    } else {
-      showToast(res.error || "登录失败");
-    }
-  }
-
   async function submitRefund(e: React.FormEvent) {
     e.preventDefault();
     if (!refundOrder || refundSubmitting) return;
     setRefundError(null);
     setRefundSubmitting(true);
     try {
+      const targetOrderItemId = refundItemId !== "ALL" ? refundItemId : undefined;
       const res = await fetch("/api/store/after-sales", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
           orderId: refundOrder.id,
-          itemId: refundItemId !== "ALL" ? refundItemId : undefined,
+          orderItemId: targetOrderItemId,
+          itemId: targetOrderItemId,
           refundType,
           reason,
         }),
       });
-      const data = await res.json();
+      if (res.status === 401) {
+        setRefundOrder(null);
+        redirectToLogin("/store/orders");
+        return;
+      }
+      const data = await res.json().catch(() => ({}));
       if (!res.ok) {
         setRefundError(data.error || "提交售后申请失败");
         return;
@@ -228,7 +302,12 @@ export default function StoreOrdersPage() {
           content: reviewContent,
         }),
       });
-      const data = await res.json();
+      if (res.status === 401) {
+        setReviewTarget(null);
+        redirectToLogin("/store/orders");
+        return;
+      }
+      const data = await res.json().catch(() => ({}));
       if (!res.ok) {
         setReviewError(data.error || "提交评价失败");
         return;
@@ -287,23 +366,17 @@ export default function StoreOrdersPage() {
               请先登录买家账号查看个人订单
             </h2>
             <p className="text-xs text-[var(--el-text-color-secondary)] max-w-md mx-auto">
-              为防止越权查看或冒充他人发起售后/评价，订单中心要求建立服务端 HMAC 签名 HttpOnly 会话。请选择一个演示买家账号登录：
+              为防止越权查看或冒充他人发起售后/评价，订单中心要求通过统一安全登录页完成服务端签名认证，登录后将自动返回本页。
             </p>
           </div>
-          <div className="flex flex-wrap justify-center gap-2.5 pt-1">
-            {demoBuyers.map((db) => (
-              <button
-                key={db.username}
-                type="button"
-                onClick={() => handleBuyerLogin(db.username, db.nickname)}
-                className="px-4 py-2 rounded-xl border border-[var(--el-border-color-light)] bg-[var(--el-bg-color)] hover:border-[#1677ff] hover:text-[#1677ff] text-xs sm:text-sm font-medium text-[var(--el-text-color-primary)] transition shadow-sm"
-              >
-                {db.nickname}
-                <span className="ml-1.5 text-[11px] text-[var(--el-text-color-secondary)]">
-                  ({db.region})
-                </span>
-              </button>
-            ))}
+          <div className="pt-1">
+            <Link
+              href={buildSafeLoginUrl("/store/orders")}
+              data-testid="orders-login-link"
+              className="inline-flex items-center justify-center px-5 py-2.5 rounded-xl bg-[#1677ff] hover:bg-[#1d4ed8] text-white text-sm font-semibold transition shadow-sm"
+            >
+              前往统一安全登录页
+            </Link>
           </div>
         </section>
       ) : (
@@ -602,9 +675,10 @@ export default function StoreOrdersPage() {
                       整单退款（全部 {refundOrder.items.length} 款，共{" "}
                       {refundOrder.items.reduce((s, i) => s + i.quantity, 0)} 件）
                     </option>
-                    {refundOrder.items.map((it) => (
+                    {refundOrder.items.map((it, idx) => (
                       <option key={it.id} value={it.id}>
-                        单品：{it.productName}（{it.spec}）× {it.quantity}
+                        单品 #{idx + 1}：{it.productName}（{it.spec}
+                        {it.skuCode ? ` / ${it.skuCode}` : ""}）× {it.quantity}
                       </option>
                     ))}
                   </select>

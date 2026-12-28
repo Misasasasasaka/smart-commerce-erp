@@ -152,9 +152,16 @@ export async function POST(req: NextRequest) {
       }
 
       const productIds = mergedItems.map((i) => i.productId);
-      const products = await tx.product.findMany({
-        where: { id: { in: productIds } },
-      });
+      const [products, hiddenCategories] = await Promise.all([
+        tx.product.findMany({
+          where: { id: { in: productIds } },
+        }),
+        tx.category.findMany({
+          where: { status: "HIDDEN" },
+          select: { name: true },
+        }),
+      ]);
+      const hiddenCategorySet = new Set(hiddenCategories.map((c) => c.name));
       const productMap = new Map(products.map((p) => [p.id, p]));
 
       const orderItemsData: Array<{
@@ -179,8 +186,8 @@ export async function POST(req: NextRequest) {
         if (!product) {
           throw new CheckoutBusinessError("部分商品不存在，请刷新购物车重试", 404);
         }
-        if (product.status !== "ON_SALE") {
-          throw new CheckoutBusinessError(`商品【${product.name}】已下架，暂无法购买`, 400);
+        if (product.status !== "ON_SALE" || hiddenCategorySet.has(product.category)) {
+          throw new CheckoutBusinessError(`商品【${product.name}】已下架或暂无法购买`, 400);
         }
 
         // 严格校验规格：只允许与真实库存记录完全一致的规格，禁止虚构规格下单

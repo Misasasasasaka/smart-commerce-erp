@@ -3,6 +3,11 @@ import { NextRequest, NextResponse } from "next/server";
 import { Prisma } from "@prisma/client";
 import { prisma } from "@/lib/prisma";
 import { requireSignedBuyerSession } from "../_lib/buyer-session";
+import {
+  encodeReasonWithOrderItemId,
+  extractOrderItemIdFromReason,
+  stripOrderItemIdTag,
+} from "../_lib/after-sale-item";
 
 export const dynamic = "force-dynamic";
 
@@ -32,9 +37,10 @@ export async function POST(req: NextRequest) {
     }
 
     const orderId = String(body.orderId || "").trim();
-    const itemId = body.itemId ? String(body.itemId).trim() : "";
+    // 优先接收标准字段 orderItemId，兼容历史别名 itemId
+    const orderItemId = String(body.orderItemId || body.itemId || "").trim();
     const refundType = String(body.refundType || "RETURN_REFUND").trim();
-    const reason = String(body.reason || "").trim();
+    const rawReason = stripOrderItemIdTag(String(body.reason || "")).trim();
 
     if (!orderId) {
       return NextResponse.json({ error: "缺少订单 ID" }, { status: 400 });
@@ -42,7 +48,7 @@ export async function POST(req: NextRequest) {
     if (!ALLOWED_TYPES.includes(refundType)) {
       return NextResponse.json({ error: "无效的售后类型" }, { status: 400 });
     }
-    if (!reason || reason.length < 2) {
+    if (!rawReason || rawReason.length < 2) {
       return NextResponse.json({ error: "请填写售后原因（至少 2 个字符）" }, { status: 400 });
     }
 
@@ -65,32 +71,60 @@ export async function POST(req: NextRequest) {
         throw new AfterSaleError("已关闭订单无法发起售后申请", 400);
       }
 
-      // 防重复申请：与 Agent 3 (PR #2) 保持一致，若已有待审核或已完成的售后单则拦截
-      const activeRefund = order.afterSales.find(
-        (a) => a.status === "PENDING" || a.status === "COMPLETED"
-      );
-      if (activeRefund) {
-        throw new AfterSaleError(
-          `该订单已存在售后单（${activeRefund.refundNo}），请勿重复提交`,
-          409
-        );
-      }
-
       if (order.items.length === 0) {
         throw new AfterSaleError("订单无关联商品明细，无法发起售后", 400);
       }
+
+      const activeAfterSales = order.afterSales.filter(
+        (a) => a.status === "PENDING" || a.status === "COMPLETED"
+      );
+      const activeTotalAmount = Number(
+        activeAfterSales.reduce((sum, a) => sum + a.refundAmount, 0).toFixed(2)
+      );
+      const remainingRefundable = Math.max(
+        0,
+        Number((order.totalAmount - activeTotalAmount).toFixed(2))
+      );
 
       let productName: string;
       let spec: string;
       let quantity: number;
       let refundAmount: number;
+      let persistedOrderItemId: string | null = null;
 
-      if (itemId) {
-        const targetItem = order.items.find((it) => it.id === itemId);
+      if (orderItemId) {
+        const targetItem = order.items.find((it) => it.id === orderItemId);
         if (!targetItem) {
-          throw new AfterSaleError("所选商品不在该订单中", 400);
+          throw new AfterSaleError("所选商品明细不存在于该订单中", 400);
         }
-        // 单商品售后：按优惠券后实付金额等比折算退款额，防止部分退款超实付总额
+
+        // 若已存在未绑定单品 orderItemId 的整单售后，则禁止再拆单申请
+        const wholeOrderActive = activeAfterSales.find(
+          (a) => !extractOrderItemIdFromReason(a.reason)
+        );
+        if (wholeOrderActive) {
+          throw new AfterSaleError(
+            `该订单已存在整单售后单（${wholeOrderActive.refundNo}），请勿重复提交`,
+            409
+          );
+        }
+
+        // 精准按持久 orderItemId 防重（即使同订单内存在同名同规格的不同 SKU 也不会碰撞）
+        const duplicateItemActive = activeAfterSales.find(
+          (a) => extractOrderItemIdFromReason(a.reason) === targetItem.id
+        );
+        if (duplicateItemActive) {
+          throw new AfterSaleError(
+            `该商品明细已存在售后单（${duplicateItemActive.refundNo}），请勿重复提交`,
+            409
+          );
+        }
+
+        if (remainingRefundable <= 0) {
+          throw new AfterSaleError("该订单可退金额已全部申请完毕", 409);
+        }
+
+        // 按优惠券后实付总额等比折算该订单明细可退金额，并用 remainingRefundable 兜底防超退
         const itemsSubtotal = order.items.reduce(
           (sum, it) => sum + it.unitPrice * it.quantity,
           0
@@ -102,31 +136,45 @@ export async function POST(req: NextRequest) {
         spec = targetItem.spec;
         quantity = targetItem.quantity;
         refundAmount = Math.min(
-          order.totalAmount,
+          remainingRefundable,
           Number(Math.max(0.01, itemGross * ratio).toFixed(2))
         );
-      } else if (order.items.length === 1) {
-        const onlyItem = order.items[0];
-        productName = onlyItem.productName;
-        spec = onlyItem.spec;
-        quantity = onlyItem.quantity;
-        refundAmount = order.totalAmount;
+        persistedOrderItemId = targetItem.id;
       } else {
-        // 多商品整单售后：在不改动共享 schema 且兼容 Agent 3 单条 COMPLETED 契约前提下，
-        // 完整保留全部商品名称、各自数量、合并规格与总退货件数
-        productName = order.items
-          .map((it) => `${it.productName}×${it.quantity}`)
-          .join(" + ");
-        spec = order.items
-          .map((it) => `${it.productName}(${it.spec})`)
-          .join(" / ");
-        quantity = order.items.reduce((sum, it) => sum + it.quantity, 0);
-        refundAmount = order.totalAmount;
+        // 整单售后：若该订单已有任何进行中或已完成售后（整单或部分），阻止重复提交
+        const existingActive = activeAfterSales[0];
+        if (existingActive) {
+          throw new AfterSaleError(
+            `该订单已存在售后单（${existingActive.refundNo}），请勿重复提交`,
+            409
+          );
+        }
+
+        if (order.items.length === 1) {
+          const onlyItem = order.items[0];
+          productName = onlyItem.productName;
+          spec = onlyItem.spec;
+          quantity = onlyItem.quantity;
+          refundAmount = order.totalAmount;
+          persistedOrderItemId = onlyItem.id;
+        } else {
+          // 多商品整单售后：保留全部商品名称、各自数量、合并规格与总退货件数
+          productName = order.items
+            .map((it) => `${it.productName}×${it.quantity}`)
+            .join(" + ");
+          spec = order.items
+            .map((it) => `${it.productName}(${it.spec})`)
+            .join(" / ");
+          quantity = order.items.reduce((sum, it) => sum + it.quantity, 0);
+          refundAmount = order.totalAmount;
+        }
       }
 
       const datePart = new Date().toISOString().slice(0, 10).replace(/-/g, "");
       const rand = crypto.randomBytes(4).toString("hex").toUpperCase();
       const refundNo = `RF-${datePart}-${rand}`;
+
+      const persistedReason = encodeReasonWithOrderItemId(rawReason, persistedOrderItemId);
 
       const created = await tx.afterSale.create({
         data: {
@@ -139,7 +187,7 @@ export async function POST(req: NextRequest) {
           refundAmount,
           refundType,
           refundChannel: `${order.paymentMethod}原路退回`,
-          reason: reason.slice(0, 300),
+          reason: persistedReason,
           status: "PENDING",
         },
       });
@@ -148,12 +196,16 @@ export async function POST(req: NextRequest) {
         data: {
           type: "ORDER",
           title: "收到 C 端售后申请",
-          detail: `订单 ${order.orderNo} 申请${refundType === "REFUND_ONLY" ? "仅退款" : "退货退款"} ¥${refundAmount}（${productName}，共 ${quantity} 件；${reason.slice(0, 60)}）`,
+          detail: `订单 ${order.orderNo} 申请${refundType === "REFUND_ONLY" ? "仅退款" : "退货退款"} ¥${refundAmount}（${productName}，共 ${quantity} 件${persistedOrderItemId ? `，明细 ${persistedOrderItemId}` : ""}；${rawReason.slice(0, 60)}）`,
           timeLabel: "刚刚",
         },
       });
 
-      return created;
+      return {
+        ...created,
+        orderItemId: persistedOrderItemId,
+        reason: rawReason,
+      };
     });
 
     return NextResponse.json({ afterSale }, { status: 201 });
