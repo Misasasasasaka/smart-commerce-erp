@@ -1,6 +1,6 @@
 "use client";
 
-import React, { useCallback, useEffect, useState } from "react";
+import React, { useCallback, useEffect, useRef, useState } from "react";
 import Link from "next/link";
 import {
   AlertCircle,
@@ -89,15 +89,31 @@ export default function AdminBrandsPage() {
   const [deleteTarget, setDeleteTarget] = useState<BrandRow | null>(null);
 
   const [feedback, setFeedback] = useState<{ type: "success" | "error"; text: string } | null>(null);
+  const loadAbortRef = useRef<AbortController | null>(null);
+  const loadSeqRef = useRef(0);
+  const toastTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   const showToast = useCallback((type: "success" | "error", text: string) => {
     setFeedback({ type, text });
-    setTimeout(() => {
+    if (toastTimerRef.current) clearTimeout(toastTimerRef.current);
+    toastTimerRef.current = setTimeout(() => {
       setFeedback((prev) => (prev?.text === text ? null : prev));
     }, 4000);
   }, []);
 
+  useEffect(() => {
+    return () => {
+      loadAbortRef.current?.abort();
+      if (toastTimerRef.current) clearTimeout(toastTimerRef.current);
+    };
+  }, []);
+
   const load = useCallback(async () => {
+    loadAbortRef.current?.abort();
+    const controller = new AbortController();
+    loadAbortRef.current = controller;
+    const seq = ++loadSeqRef.current;
+
     setLoading(true);
     try {
       const params = new URLSearchParams();
@@ -106,8 +122,9 @@ export default function AdminBrandsPage() {
       if (originFilter !== "ALL") params.set("origin", originFilter);
       if (productFilter !== "ALL") params.set("productFilter", productFilter);
 
-      const res = await fetch(`/api/catalog/brands?${params.toString()}`);
+      const res = await fetch(`/api/catalog/brands?${params.toString()}`, { signal: controller.signal });
       const data = await res.json();
+      if (seq !== loadSeqRef.current) return;
       if (!res.ok) {
         showToast("error", data.error || "加载品牌列表失败");
         return;
@@ -123,10 +140,14 @@ export default function AdminBrandsPage() {
         }
       );
       setOrigins(data.origins || []);
-    } catch {
+    } catch (error) {
+      if (error instanceof DOMException && error.name === "AbortError") return;
+      if (seq !== loadSeqRef.current) return;
       showToast("error", "网络异常，加载品牌列表失败");
     } finally {
-      setLoading(false);
+      if (seq === loadSeqRef.current) {
+        setLoading(false);
+      }
     }
   }, [q, statusFilter, originFilter, productFilter, showToast]);
 

@@ -1,6 +1,6 @@
 "use client";
 
-import React, { useCallback, useEffect, useState } from "react";
+import React, { useCallback, useEffect, useRef, useState } from "react";
 import {
   AlertCircle,
   CheckCircle2,
@@ -101,33 +101,54 @@ export default function AdminMarketingPage() {
   const [deleteTarget, setDeleteTarget] = useState<Campaign | null>(null);
 
   const [feedback, setFeedback] = useState<{ type: "success" | "error"; text: string } | null>(null);
+  const loadAbortRef = useRef<AbortController | null>(null);
+  const loadSeqRef = useRef(0);
+  const toastTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   const showToast = useCallback((type: "success" | "error", text: string) => {
     setFeedback({ type, text });
-    setTimeout(() => {
+    if (toastTimerRef.current) clearTimeout(toastTimerRef.current);
+    toastTimerRef.current = setTimeout(() => {
       setFeedback((prev) => (prev?.text === text ? null : prev));
     }, 4000);
   }, []);
 
+  useEffect(() => {
+    return () => {
+      loadAbortRef.current?.abort();
+      if (toastTimerRef.current) clearTimeout(toastTimerRef.current);
+    };
+  }, []);
+
   const loadCampaigns = useCallback(async () => {
+    loadAbortRef.current?.abort();
+    const controller = new AbortController();
+    loadAbortRef.current = controller;
+    const seq = ++loadSeqRef.current;
+
     setLoading(true);
     try {
       const params = new URLSearchParams();
       if (q.trim()) params.set("q", q.trim());
       if (statusFilter !== "ALL") params.set("status", statusFilter);
 
-      const res = await fetch(`/api/catalog/campaigns?${params.toString()}`);
+      const res = await fetch(`/api/catalog/campaigns?${params.toString()}`, { signal: controller.signal });
       const data = await res.json();
+      if (seq !== loadSeqRef.current) return;
       if (!res.ok) {
         showToast("error", data.error || "加载营销活动失败");
         return;
       }
       setCampaigns(data.campaigns || []);
       if (data.summary) setSummary(data.summary);
-    } catch {
+    } catch (error) {
+      if (error instanceof DOMException && error.name === "AbortError") return;
+      if (seq !== loadSeqRef.current) return;
       showToast("error", "网络异常，加载营销活动失败");
     } finally {
-      setLoading(false);
+      if (seq === loadSeqRef.current) {
+        setLoading(false);
+      }
     }
   }, [q, statusFilter, showToast]);
 

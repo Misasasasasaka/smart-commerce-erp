@@ -2,15 +2,13 @@ export const dynamic = "force-dynamic";
 
 import { NextRequest, NextResponse } from "next/server";
 import { prisma } from "@/lib/prisma";
-
-const VALID_PRODUCT_STATUSES = new Set([
-  "ON_SALE",
-  "OFF_SALE",
-  "VIOLATION",
-  "PENDING_AUDIT",
-  "AUDIT_FAILED",
-  "AUDIT_PASSED",
-]);
+import {
+  buildProductFilterWhere,
+  filterProductsByStockAlert,
+  parseJsonBody,
+  requireCatalogWriteAuth,
+  VALID_PRODUCT_STATUSES,
+} from "@/app/api/catalog/helpers";
 
 function generateLedgerNo(suffix: string): string {
   const datePart = new Date().toISOString().slice(0, 10).replace(/-/g, "");
@@ -21,56 +19,10 @@ function generateLedgerNo(suffix: string): string {
 export async function GET(req: NextRequest) {
   try {
     const { searchParams } = new URL(req.url);
-    const q = searchParams.get("q")?.trim() || "";
-    const status = searchParams.get("status") || "ALL";
-    const category = searchParams.get("category") || "ALL";
-    const brand = searchParams.get("brand") || "ALL";
-    const warehouse = searchParams.get("warehouse") || "ALL";
-    const stockAlert = searchParams.get("stockAlert") || "ALL"; // ALL | LOW | OUT | NORMAL
-    const minPriceRaw = searchParams.get("minPrice");
-    const maxPriceRaw = searchParams.get("maxPrice");
     const sort = searchParams.get("sort") || "newest";
-
-    const where: Record<string, unknown> = {};
-    if (status !== "ALL" && VALID_PRODUCT_STATUSES.has(status)) where.status = status;
-    if (category !== "ALL") where.category = category;
-    if (brand !== "ALL") where.brand = brand;
-    if (warehouse !== "ALL") where.warehouse = warehouse;
-
-    if (q) {
-      where.OR = [
-        { name: { contains: q } },
-        { skuCode: { contains: q } },
-        { spec: { contains: q } },
-        { brand: { contains: q } },
-        { category: { contains: q } },
-      ];
-    }
-
-    const priceFilter: Record<string, number> = {};
-    if (minPriceRaw !== null && minPriceRaw !== "") {
-      const minP = Number(minPriceRaw);
-      if (!Number.isFinite(minP) || minP < 0) {
-        return NextResponse.json({ error: "最低售价必须为非负数字" }, { status: 400 });
-      }
-      priceFilter.gte = minP;
-    }
-    if (maxPriceRaw !== null && maxPriceRaw !== "") {
-      const maxP = Number(maxPriceRaw);
-      if (!Number.isFinite(maxP) || maxP < 0) {
-        return NextResponse.json({ error: "最高售价必须为非负数字" }, { status: 400 });
-      }
-      priceFilter.lte = maxP;
-    }
-    if (
-      priceFilter.gte !== undefined &&
-      priceFilter.lte !== undefined &&
-      priceFilter.gte > priceFilter.lte
-    ) {
-      return NextResponse.json({ error: "最低售价不能高于最高售价" }, { status: 400 });
-    }
-    if (Object.keys(priceFilter).length > 0) {
-      where.price = priceFilter;
+    const filterResult = buildProductFilterWhere(searchParams);
+    if (!filterResult.ok) {
+      return filterResult.response;
     }
 
     let orderBy: Record<string, "asc" | "desc"> = { createdAt: "desc" };
@@ -80,22 +32,18 @@ export async function GET(req: NextRequest) {
     else if (sort === "sales_desc") orderBy = { totalSales: "desc" };
 
     const [rawProducts, allProducts, categoryRows, brandRows] = await Promise.all([
-      prisma.product.findMany({ where, orderBy }),
+      prisma.product.findMany({ where: filterResult.where, orderBy }),
       prisma.product.findMany({
         select: { status: true, category: true, brand: true, warehouse: true, stock: true, safetyStock: true },
       }),
-      prisma.category.findMany({ select: { name: true }, orderBy: { sortOrder: "asc" } }),
+      prisma.category.findMany({
+        select: { name: true, status: true },
+        orderBy: [{ sortOrder: "asc" }, { createdAt: "desc" }],
+      }),
       prisma.brand.findMany({ select: { name: true }, orderBy: { createdAt: "desc" } }),
     ]);
 
-    let products = rawProducts;
-    if (stockAlert === "LOW") {
-      products = products.filter((p) => p.stock < p.safetyStock);
-    } else if (stockAlert === "OUT") {
-      products = products.filter((p) => p.stock === 0);
-    } else if (stockAlert === "NORMAL") {
-      products = products.filter((p) => p.stock >= p.safetyStock);
-    }
+    const products = filterProductsByStockAlert(rawProducts, filterResult.stockAlert);
 
     const counts = allProducts.reduce<Record<string, number>>((acc, p) => {
       acc[p.status] = (acc[p.status] || 0) + 1;
@@ -106,9 +54,27 @@ export async function GET(req: NextRequest) {
     const lowStockCount = allProducts.filter((p) => p.stock < p.safetyStock).length;
     const outOfStockCount = allProducts.filter((p) => p.stock === 0).length;
 
+    // 仅向 C 端商城（Agent 1 /store）暴露非隐藏且有在售商品的分类，避免隐藏分类或空分类泄漏到前台导航
+    const hiddenCategoryNames = new Set(
+      categoryRows.filter((c) => c.status === "HIDDEN").map((c) => c.name)
+    );
+    const onSaleCategorySet = new Set(
+      allProducts
+        .filter((p) => p.status === "ON_SALE" && !hiddenCategoryNames.has(p.category))
+        .map((p) => p.category)
+    );
+    const orderedActiveCategories = categoryRows
+      .filter((c) => c.status !== "HIDDEN" && onSaleCategorySet.has(c.name))
+      .map((c) => c.name);
     const categories = Array.from(
+      new Set([...orderedActiveCategories, ...Array.from(onSaleCategorySet)])
+    );
+
+    // 管理端专用完整分类选项（包含隐藏或暂无商品的分类，供后台筛选和商品抽屉使用）
+    const adminCategories = Array.from(
       new Set([...categoryRows.map((c) => c.name), ...allProducts.map((p) => p.category)])
     );
+
     const brands = Array.from(
       new Set([...brandRows.map((b) => b.name), ...allProducts.map((p) => p.brand)])
     );
@@ -120,6 +86,7 @@ export async function GET(req: NextRequest) {
       products,
       counts,
       categories,
+      adminCategories,
       brands,
       warehouses,
       lowStockCount,
@@ -132,8 +99,14 @@ export async function GET(req: NextRequest) {
 }
 
 export async function POST(req: NextRequest) {
+  const auth = await requireCatalogWriteAuth(req);
+  if (!auth.ok) return auth.response;
+
+  const parsed = await parseJsonBody(req);
+  if (!parsed.ok) return parsed.response;
+  const body = parsed.data;
+
   try {
-    const body = await req.json();
     const name = typeof body.name === "string" ? body.name.trim() : "";
     const skuCode =
       typeof body.skuCode === "string" && body.skuCode.trim()
@@ -154,11 +127,18 @@ export async function POST(req: NextRequest) {
 
     const price = body.price === undefined || body.price === null || body.price === "" ? NaN : Number(body.price);
     const originalPrice =
-      body.originalPrice === undefined || body.originalPrice === "" ? price : Number(body.originalPrice);
+      body.originalPrice === undefined || body.originalPrice === null || body.originalPrice === ""
+        ? price
+        : Number(body.originalPrice);
     const costPrice =
-      body.costPrice === undefined || body.costPrice === "" ? Number((price * 0.5).toFixed(2)) : Number(body.costPrice);
-    const stock = body.stock === undefined || body.stock === "" ? 0 : Number(body.stock);
-    const safetyStock = body.safetyStock === undefined || body.safetyStock === "" ? 50 : Number(body.safetyStock);
+      body.costPrice === undefined || body.costPrice === null || body.costPrice === ""
+        ? Number((price * 0.5).toFixed(2))
+        : Number(body.costPrice);
+    const stock = body.stock === undefined || body.stock === null || body.stock === "" ? 0 : Number(body.stock);
+    const safetyStock =
+      body.safetyStock === undefined || body.safetyStock === null || body.safetyStock === ""
+        ? 50
+        : Number(body.safetyStock);
 
     if (!name) {
       return NextResponse.json({ error: "商品名称不能为空" }, { status: 400 });
@@ -216,7 +196,7 @@ export async function POST(req: NextRequest) {
             delta: created.stock,
             balanceAfter: created.stock,
             refNo: created.skuCode,
-            operator: "商品中心",
+            operator: auth.actor,
           },
         });
       }
@@ -244,8 +224,14 @@ export async function POST(req: NextRequest) {
 }
 
 export async function PUT(req: NextRequest) {
+  const auth = await requireCatalogWriteAuth(req);
+  if (!auth.ok) return auth.response;
+
+  const parsed = await parseJsonBody(req);
+  if (!parsed.ok) return parsed.response;
+  const body = parsed.data;
+
   try {
-    const body = await req.json();
     const id = typeof body.id === "string" ? body.id.trim() : "";
     if (!id) {
       return NextResponse.json({ error: "缺少商品 ID" }, { status: 400 });
@@ -262,11 +248,46 @@ export async function PUT(req: NextRequest) {
     const imageEmoji = body.imageEmoji !== undefined ? String(body.imageEmoji).trim() : undefined;
     const description = body.description !== undefined ? String(body.description).trim() : undefined;
 
-    const price = body.price !== undefined ? Number(body.price) : undefined;
-    const originalPrice = body.originalPrice !== undefined ? Number(body.originalPrice) : undefined;
-    const costPrice = body.costPrice !== undefined ? Number(body.costPrice) : undefined;
-    const stock = body.stock !== undefined ? Number(body.stock) : undefined;
-    const safetyStock = body.safetyStock !== undefined ? Number(body.safetyStock) : undefined;
+    const price =
+      body.price !== undefined
+        ? body.price === null || body.price === ""
+          ? NaN
+          : Number(body.price)
+        : undefined;
+    const originalPrice =
+      body.originalPrice !== undefined
+        ? body.originalPrice === null || body.originalPrice === ""
+          ? NaN
+          : Number(body.originalPrice)
+        : undefined;
+    const costPrice =
+      body.costPrice !== undefined
+        ? body.costPrice === null || body.costPrice === ""
+          ? NaN
+          : Number(body.costPrice)
+        : undefined;
+    const stock =
+      body.stock !== undefined
+        ? body.stock === null || body.stock === ""
+          ? NaN
+          : Number(body.stock)
+        : undefined;
+    const safetyStock =
+      body.safetyStock !== undefined
+        ? body.safetyStock === null || body.safetyStock === ""
+          ? NaN
+          : Number(body.safetyStock)
+        : undefined;
+
+    const expectedStock =
+      body.expectedStock !== undefined && body.expectedStock !== null && body.expectedStock !== ""
+        ? Number(body.expectedStock)
+        : undefined;
+    const expectedUpdatedAtRaw =
+      typeof body.expectedUpdatedAt === "string" && body.expectedUpdatedAt.trim()
+        ? body.expectedUpdatedAt.trim()
+        : undefined;
+    const expectedUpdatedAt = expectedUpdatedAtRaw ? new Date(expectedUpdatedAtRaw) : undefined;
 
     if (name !== undefined && !name) {
       return NextResponse.json({ error: "商品名称不能为空" }, { status: 400 });
@@ -292,6 +313,12 @@ export async function PUT(req: NextRequest) {
     if (safetyStock !== undefined && (!Number.isInteger(safetyStock) || safetyStock < 0)) {
       return NextResponse.json({ error: "安全库存必须为大于等于 0 的整数" }, { status: 400 });
     }
+    if (expectedStock !== undefined && (!Number.isInteger(expectedStock) || expectedStock < 0)) {
+      return NextResponse.json({ error: "expectedStock 必须为大于等于 0 的整数" }, { status: 400 });
+    }
+    if (expectedUpdatedAt && Number.isNaN(expectedUpdatedAt.getTime())) {
+      return NextResponse.json({ error: "expectedUpdatedAt 时间格式不合法" }, { status: 400 });
+    }
 
     const updated = await prisma.$transaction(async (tx) => {
       const current = await tx.product.findUnique({ where: { id } });
@@ -304,29 +331,71 @@ export async function PUT(req: NextRequest) {
         if (dup) throw new Error("DUPLICATE_SKU");
       }
 
-      const product = await tx.product.update({
-        where: { id },
-        data: {
-          ...(name !== undefined ? { name } : {}),
-          ...(skuCode !== undefined ? { skuCode } : {}),
-          ...(category !== undefined ? { category: category || current.category } : {}),
-          ...(brand !== undefined ? { brand: brand || current.brand } : {}),
-          ...(spec !== undefined ? { spec: spec || current.spec } : {}),
-          ...(warehouse !== undefined ? { warehouse: warehouse || current.warehouse } : {}),
-          ...(unit !== undefined ? { unit: unit || current.unit } : {}),
-          ...(status !== undefined ? { status } : {}),
-          ...(imageEmoji !== undefined ? { imageEmoji: imageEmoji || current.imageEmoji } : {}),
-          ...(description !== undefined ? { description } : {}),
-          ...(price !== undefined ? { price } : {}),
-          ...(originalPrice !== undefined ? { originalPrice } : {}),
-          ...(costPrice !== undefined ? { costPrice } : {}),
-          ...(stock !== undefined ? { stock } : {}),
-          ...(safetyStock !== undefined ? { safetyStock } : {}),
-        },
-      });
+      const baseData: Record<string, unknown> = {
+        ...(name !== undefined ? { name } : {}),
+        ...(skuCode !== undefined ? { skuCode } : {}),
+        ...(category !== undefined ? { category: category || current.category } : {}),
+        ...(brand !== undefined ? { brand: brand || current.brand } : {}),
+        ...(spec !== undefined ? { spec: spec || current.spec } : {}),
+        ...(warehouse !== undefined ? { warehouse: warehouse || current.warehouse } : {}),
+        ...(unit !== undefined ? { unit: unit || current.unit } : {}),
+        ...(status !== undefined ? { status } : {}),
+        ...(imageEmoji !== undefined ? { imageEmoji: imageEmoji || current.imageEmoji } : {}),
+        ...(description !== undefined ? { description } : {}),
+        ...(price !== undefined ? { price } : {}),
+        ...(originalPrice !== undefined ? { originalPrice } : {}),
+        ...(costPrice !== undefined ? { costPrice } : {}),
+        ...(safetyStock !== undefined ? { safetyStock } : {}),
+      };
 
-      if (stock !== undefined && stock !== current.stock) {
-        const delta = stock - current.stock;
+      let product;
+      let stockChanged = false;
+      let stockDelta = 0;
+
+      if (stock !== undefined) {
+        // 绝对库存变更必须携带旧库存或版本号，防止并发订单扣减被静默覆盖
+        if (expectedStock === undefined && !expectedUpdatedAt) {
+          throw new Error("MISSING_STOCK_GUARD");
+        }
+
+        const baseStock = expectedStock !== undefined ? expectedStock : current.stock;
+        const guardWhere: Record<string, unknown> = { id, stock: baseStock };
+        if (expectedUpdatedAt) {
+          guardWhere.updatedAt = expectedUpdatedAt;
+        }
+
+        const res = await tx.product.updateMany({
+          where: guardWhere,
+          data: {
+            ...baseData,
+            stock,
+          },
+        });
+
+        if (res.count === 0) {
+          const latest = await tx.product.findUnique({
+            where: { id },
+            select: { stock: true, updatedAt: true },
+          });
+          if (!latest) throw new Error("NOT_FOUND");
+          throw new Error(`STOCK_CONFLICT:${latest.stock}:${latest.updatedAt.toISOString()}`);
+        }
+
+        const refreshed = await tx.product.findUnique({ where: { id } });
+        if (!refreshed) throw new Error("NOT_FOUND");
+        product = refreshed;
+
+        stockDelta = stock - baseStock;
+        stockChanged = stockDelta !== 0;
+      } else {
+        // 未显式变更库存时绝不写入 stock 字段，完全保留实时库存（如并发下单扣减结果）
+        product = await tx.product.update({
+          where: { id },
+          data: baseData,
+        });
+      }
+
+      if (stockChanged) {
         await tx.stockLedger.create({
           data: {
             ledgerNo: generateLedgerNo("ADJ"),
@@ -334,10 +403,10 @@ export async function PUT(req: NextRequest) {
             productName: product.name,
             warehouse: product.warehouse,
             changeType: "ADJUST",
-            delta,
+            delta: stockDelta,
             balanceAfter: product.stock,
             refNo: `EDIT-${product.skuCode}`,
-            operator: "商品中心",
+            operator: auth.actor,
           },
         });
       }
@@ -346,7 +415,9 @@ export async function PUT(req: NextRequest) {
         data: {
           type: "STOCK",
           title: "编辑商品档案",
-          detail: `商品【${product.name}】(${product.skuCode}) 信息已更新，售价 ¥${product.price}，库存 ${product.stock}`,
+          detail: stockChanged
+            ? `商品【${product.name}】(${product.skuCode}) 信息已更新，售价 ¥${product.price}，库存调整为 ${product.stock}`
+            : `商品【${product.name}】(${product.skuCode}) 基础信息已更新，售价 ¥${product.price}（实时库存 ${product.stock} 未改动）`,
           timeLabel: "刚刚",
         },
       });
@@ -363,6 +434,25 @@ export async function PUT(req: NextRequest) {
       if (error.message === "DUPLICATE_SKU") {
         return NextResponse.json({ error: "SKU 编码已存在，请更换编码" }, { status: 400 });
       }
+      if (error.message === "MISSING_STOCK_GUARD") {
+        return NextResponse.json(
+          { error: "修改绝对库存时必须提供 expectedStock 或 expectedUpdatedAt 并发校验参数" },
+          { status: 400 }
+        );
+      }
+      if (error.message.startsWith("STOCK_CONFLICT:")) {
+        const parts = error.message.split(":");
+        const currentStock = Number(parts[1]);
+        const currentUpdatedAt = parts.slice(2).join(":");
+        return NextResponse.json(
+          {
+            error: `库存已被并发订单或其他操作变更（当前最新库存为 ${currentStock}），已阻止覆盖，请刷新后重新确认`,
+            currentStock,
+            currentUpdatedAt,
+          },
+          { status: 409 }
+        );
+      }
     }
     console.error("[PUT /api/products]", error);
     return NextResponse.json({ error: "编辑商品失败" }, { status: 500 });
@@ -370,8 +460,14 @@ export async function PUT(req: NextRequest) {
 }
 
 export async function PATCH(req: NextRequest) {
+  const auth = await requireCatalogWriteAuth(req);
+  if (!auth.ok) return auth.response;
+
+  const parsed = await parseJsonBody(req);
+  if (!parsed.ok) return parsed.response;
+  const body = parsed.data;
+
   try {
-    const body = await req.json();
     const rawIds: string[] = Array.isArray(body.ids)
       ? body.ids.filter((item: unknown): item is string => typeof item === "string" && item.trim().length > 0)
       : typeof body.id === "string" && body.id.trim()
@@ -388,7 +484,6 @@ export async function PATCH(req: NextRequest) {
       return NextResponse.json({ error: "商品状态不合法" }, { status: 400 });
     }
 
-    // Price batch mode: SET | INCREASE | DECREASE | PERCENT (e.g. 90 means 90% of current price)
     const VALID_PRICE_MODES = new Set(["SET", "INCREASE", "DECREASE", "PERCENT"]);
     const priceMode = body.priceMode !== undefined ? String(body.priceMode) : undefined;
     if (priceMode !== undefined && !VALID_PRICE_MODES.has(priceMode)) {
@@ -396,9 +491,13 @@ export async function PATCH(req: NextRequest) {
     }
     const priceValue =
       body.priceValue !== undefined
-        ? Number(body.priceValue)
+        ? body.priceValue === null || body.priceValue === ""
+          ? NaN
+          : Number(body.priceValue)
         : body.price !== undefined
-        ? Number(body.price)
+        ? body.price === null || body.price === ""
+          ? NaN
+          : Number(body.price)
         : undefined;
 
     if (priceValue !== undefined) {
@@ -406,11 +505,10 @@ export async function PATCH(req: NextRequest) {
         return NextResponse.json({ error: "调价数值必须为大于等于 0 的数字" }, { status: 400 });
       }
       if (priceMode === "PERCENT" && (priceValue <= 0 || priceValue > 1000)) {
-        return NextResponse.json({ error: "折扣/比例调价须在 1% ~ 1000% 之间" }, { status: 400 });
+        return NextResponse.json({ error: "折扣/比例调价须大于 0% 且不超过 1000%" }, { status: 400 });
       }
     }
 
-    // Stock batch mode: SET | ADD | SUBTRACT
     const VALID_STOCK_MODES = new Set(["SET", "ADD", "SUBTRACT"]);
     const stockMode = body.stockMode !== undefined ? String(body.stockMode) : undefined;
     if (stockMode !== undefined && !VALID_STOCK_MODES.has(stockMode)) {
@@ -418,9 +516,13 @@ export async function PATCH(req: NextRequest) {
     }
     const stockValue =
       body.stockValue !== undefined
-        ? Number(body.stockValue)
+        ? body.stockValue === null || body.stockValue === ""
+          ? NaN
+          : Number(body.stockValue)
         : body.stock !== undefined
-        ? Number(body.stock)
+        ? body.stock === null || body.stock === ""
+          ? NaN
+          : Number(body.stock)
         : undefined;
 
     if (stockValue !== undefined && (!Number.isInteger(stockValue) || stockValue < 0)) {
@@ -493,7 +595,7 @@ export async function PATCH(req: NextRequest) {
               delta: nextStock - item.stock,
               balanceAfter: nextStock,
               refNo: "BATCH-ADJUST",
-              operator: "商品中心",
+              operator: auth.actor,
             },
           });
         }
@@ -532,21 +634,22 @@ export async function PATCH(req: NextRequest) {
 }
 
 export async function DELETE(req: NextRequest) {
+  const auth = await requireCatalogWriteAuth(req);
+  if (!auth.ok) return auth.response;
+
   try {
     const { searchParams } = new URL(req.url);
     const queryId = searchParams.get("id")?.trim();
     let ids: string[] = queryId ? [queryId] : [];
 
     if (ids.length === 0) {
-      try {
-        const body = await req.json();
-        if (Array.isArray(body.ids)) {
-          ids = body.ids.filter((x: unknown): x is string => typeof x === "string" && x.trim().length > 0);
-        } else if (typeof body.id === "string" && body.id.trim()) {
-          ids = [body.id.trim()];
-        }
-      } catch {
-        // ignore
+      const parsed = await parseJsonBody(req);
+      if (!parsed.ok) return parsed.response;
+      const body = parsed.data;
+      if (Array.isArray(body.ids)) {
+        ids = body.ids.filter((x: unknown): x is string => typeof x === "string" && x.trim().length > 0);
+      } else if (typeof body.id === "string" && body.id.trim()) {
+        ids = [body.id.trim()];
       }
     }
 

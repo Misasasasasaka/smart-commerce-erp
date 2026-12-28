@@ -2,6 +2,7 @@ export const dynamic = "force-dynamic";
 
 import { NextRequest, NextResponse } from "next/server";
 import { prisma } from "@/lib/prisma";
+import { parseJsonBody, requireCatalogWriteAuth } from "@/app/api/catalog/helpers";
 
 const VALID_STATUSES = new Set(["ACTIVE", "DISABLED"]);
 
@@ -11,7 +12,7 @@ export async function GET(req: NextRequest) {
     const q = searchParams.get("q")?.trim() || "";
     const status = searchParams.get("status") || "ALL";
     const origin = searchParams.get("origin") || "ALL";
-    const productFilter = searchParams.get("productFilter") || "ALL"; // ALL | HAS_ON_SALE | NO_ON_SALE | HIGH_COVERAGE
+    const productFilter = searchParams.get("productFilter") || "ALL";
 
     const where: Record<string, unknown> = {};
     if (status !== "ALL" && VALID_STATUSES.has(status)) {
@@ -97,8 +98,14 @@ export async function GET(req: NextRequest) {
 }
 
 export async function POST(req: NextRequest) {
+  const auth = await requireCatalogWriteAuth(req);
+  if (!auth.ok) return auth.response;
+
+  const parsed = await parseJsonBody(req);
+  if (!parsed.ok) return parsed.response;
+  const body = parsed.data;
+
   try {
-    const body = await req.json();
     const name = typeof body.name === "string" ? body.name.trim() : "";
     const logoEmoji = typeof body.logoEmoji === "string" && body.logoEmoji.trim() ? body.logoEmoji.trim() : "🏷️";
     const origin = typeof body.origin === "string" && body.origin.trim() ? body.origin.trim() : "中国";
@@ -145,8 +152,14 @@ export async function POST(req: NextRequest) {
 }
 
 async function handleUpdate(req: NextRequest) {
+  const auth = await requireCatalogWriteAuth(req);
+  if (!auth.ok) return auth.response;
+
+  const parsed = await parseJsonBody(req);
+  if (!parsed.ok) return parsed.response;
+  const body = parsed.data;
+
   try {
-    const body = await req.json();
     const id = typeof body.id === "string" ? body.id.trim() : "";
     if (!id) {
       return NextResponse.json({ error: "缺少品牌 ID" }, { status: 400 });
@@ -230,16 +243,16 @@ export async function PATCH(req: NextRequest) {
 }
 
 export async function DELETE(req: NextRequest) {
+  const auth = await requireCatalogWriteAuth(req);
+  if (!auth.ok) return auth.response;
+
   try {
     const { searchParams } = new URL(req.url);
     let id = searchParams.get("id")?.trim() || "";
     if (!id) {
-      try {
-        const body = await req.json();
-        id = typeof body.id === "string" ? body.id.trim() : "";
-      } catch {
-        // ignore
-      }
+      const parsed = await parseJsonBody(req);
+      if (!parsed.ok) return parsed.response;
+      id = typeof parsed.data.id === "string" ? parsed.data.id.trim() : "";
     }
 
     if (!id) {

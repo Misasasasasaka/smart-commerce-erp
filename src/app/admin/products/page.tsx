@@ -1,6 +1,6 @@
 "use client";
 
-import React, { useCallback, useEffect, useState } from "react";
+import React, { useCallback, useEffect, useRef, useState } from "react";
 import {
   AlertCircle,
   AlertTriangle,
@@ -38,6 +38,7 @@ interface Product {
   status: string;
   imageEmoji: string;
   description: string;
+  updatedAt: string;
 }
 
 interface ProductFormState {
@@ -152,11 +153,20 @@ export default function AdminProductsPage() {
   const [batchStockMode, setBatchStockMode] = useState<"SET" | "ADD" | "SUBTRACT">("ADD");
   const [batchStockValue, setBatchStockValue] = useState("50");
 
-  // Drawer (Create / Edit)
+  // Drawer (Create / Edit) + Optimistic Stock Guard + AI Session Binding
   const [drawerOpen, setDrawerOpen] = useState(false);
   const [editingId, setEditingId] = useState<string | null>(null);
+  const [editingInitialStock, setEditingInitialStock] = useState<number | null>(null);
+  const [editingInitialUpdatedAt, setEditingInitialUpdatedAt] = useState<string | null>(null);
   const [form, setForm] = useState<ProductFormState>(EMPTY_FORM);
   const [aiGenerating, setAiGenerating] = useState(false);
+
+  // Refs for race-condition protection & AI editor-session isolation
+  const loadAbortRef = useRef<AbortController | null>(null);
+  const loadSeqRef = useRef(0);
+  const editorSessionRef = useRef(0);
+  const aiAbortRef = useRef<AbortController | null>(null);
+  const toastTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   // Delete confirm
   const [deleteTarget, setDeleteTarget] = useState<Product | null>(null);
@@ -166,9 +176,18 @@ export default function AdminProductsPage() {
 
   const showToast = useCallback((type: "success" | "error", text: string) => {
     setFeedback({ type, text });
-    setTimeout(() => {
+    if (toastTimerRef.current) clearTimeout(toastTimerRef.current);
+    toastTimerRef.current = setTimeout(() => {
       setFeedback((prev) => (prev?.text === text ? null : prev));
     }, 4500);
+  }, []);
+
+  useEffect(() => {
+    return () => {
+      loadAbortRef.current?.abort();
+      aiAbortRef.current?.abort();
+      if (toastTimerRef.current) clearTimeout(toastTimerRef.current);
+    };
   }, []);
 
   // Read initial ?brand= / ?category= query params safely on client mount
@@ -198,28 +217,39 @@ export default function AdminProductsPage() {
 
   const load = useCallback(async () => {
     if (!filtersReady) return;
+    loadAbortRef.current?.abort();
+    const controller = new AbortController();
+    loadAbortRef.current = controller;
+    const seq = ++loadSeqRef.current;
+
     setLoading(true);
     try {
       const params = buildFilterParams();
-      const res = await fetch(`/api/products?${params.toString()}`);
+      const res = await fetch(`/api/products?${params.toString()}`, { signal: controller.signal });
       const data = await res.json();
+      if (seq !== loadSeqRef.current) return;
+
       if (!res.ok) {
         showToast("error", data.error || "加载商品列表失败");
         return;
       }
       setProducts(data.products || []);
       setCounts(data.counts || {});
-      setCategories(data.categories || []);
+      setCategories(data.adminCategories || data.categories || []);
       setBrands(data.brands || []);
       if (Array.isArray(data.warehouses) && data.warehouses.length > 0) {
         setWarehouses(data.warehouses);
       }
       setLowStockCount(data.lowStockCount ?? 0);
       setOutOfStockCount(data.outOfStockCount ?? 0);
-    } catch {
+    } catch (error) {
+      if (error instanceof DOMException && error.name === "AbortError") return;
+      if (seq !== loadSeqRef.current) return;
       showToast("error", "网络异常，加载商品列表失败");
     } finally {
-      setLoading(false);
+      if (seq === loadSeqRef.current) {
+        setLoading(false);
+      }
     }
   }, [filtersReady, buildFilterParams, showToast]);
 
@@ -239,8 +269,23 @@ export default function AdminProductsPage() {
     setSort("newest");
   }
 
+  function invalidateEditorSession() {
+    editorSessionRef.current += 1;
+    aiAbortRef.current?.abort();
+    aiAbortRef.current = null;
+    setAiGenerating(false);
+  }
+
+  function closeDrawer() {
+    invalidateEditorSession();
+    setDrawerOpen(false);
+  }
+
   function openCreateDrawer() {
+    invalidateEditorSession();
     setEditingId(null);
+    setEditingInitialStock(null);
+    setEditingInitialUpdatedAt(null);
     setForm({
       ...EMPTY_FORM,
       category: categories[0] || "鞋靴",
@@ -251,7 +296,10 @@ export default function AdminProductsPage() {
   }
 
   function openEditDrawer(p: Product) {
+    invalidateEditorSession();
     setEditingId(p.id);
+    setEditingInitialStock(p.stock);
+    setEditingInitialUpdatedAt(p.updatedAt);
     setForm({
       skuCode: p.skuCode,
       name: p.name,
@@ -284,7 +332,14 @@ export default function AdminProductsPage() {
     const stock = Number(form.stock || 0);
     const safetyStock = Number(form.safetyStock || 0);
 
-    if (!Number.isFinite(price) || price < 0 || !Number.isFinite(originalPrice) || originalPrice < 0 || !Number.isFinite(costPrice) || costPrice < 0) {
+    if (
+      !Number.isFinite(price) ||
+      price < 0 ||
+      !Number.isFinite(originalPrice) ||
+      originalPrice < 0 ||
+      !Number.isFinite(costPrice) ||
+      costPrice < 0
+    ) {
       showToast("error", "售价、原价、成本价必须为大于等于 0 的数字");
       return;
     }
@@ -293,37 +348,57 @@ export default function AdminProductsPage() {
       return;
     }
 
+    const payload: Record<string, unknown> = {
+      ...(editingId ? { id: editingId } : {}),
+      skuCode: form.skuCode.trim() || undefined,
+      name: form.name.trim(),
+      category: form.category.trim() || "服饰鞋靴",
+      brand: form.brand.trim() || "智联优品",
+      spec: form.spec.trim() || "默认规格",
+      warehouse: form.warehouse.trim() || "主仓库",
+      unit: form.unit.trim() || "件",
+      price,
+      originalPrice,
+      costPrice,
+      safetyStock,
+      status: form.status,
+      imageEmoji: form.imageEmoji.trim() || "🛍️",
+      description: form.description.trim(),
+    };
+
+    if (!editingId) {
+      payload.stock = stock;
+    } else if (editingInitialStock !== null && stock !== editingInitialStock) {
+      // 仅当操作员显式修改了库存值时才提交 stock，并附带旧库存/版本做并发冲突校验
+      payload.stock = stock;
+      payload.expectedStock = editingInitialStock;
+      if (editingInitialUpdatedAt) {
+        payload.expectedUpdatedAt = editingInitialUpdatedAt;
+      }
+    }
+
     setSaving(true);
     try {
       const method = editingId ? "PUT" : "POST";
       const res = await fetch("/api/products", {
         method,
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          ...(editingId ? { id: editingId } : {}),
-          skuCode: form.skuCode.trim() || undefined,
-          name: form.name.trim(),
-          category: form.category.trim() || "服饰鞋靴",
-          brand: form.brand.trim() || "智联优品",
-          spec: form.spec.trim() || "默认规格",
-          warehouse: form.warehouse.trim() || "主仓库",
-          unit: form.unit.trim() || "件",
-          price,
-          originalPrice,
-          costPrice,
-          stock,
-          safetyStock,
-          status: form.status,
-          imageEmoji: form.imageEmoji.trim() || "🛍️",
-          description: form.description.trim(),
-        }),
+        body: JSON.stringify(payload),
       });
       const data = await res.json();
       if (!res.ok) {
+        if (res.status === 409 && typeof data.currentStock === "number") {
+          setEditingInitialStock(data.currentStock);
+          if (typeof data.currentUpdatedAt === "string") {
+            setEditingInitialUpdatedAt(data.currentUpdatedAt);
+          }
+          setForm((prev) => ({ ...prev, stock: String(data.currentStock) }));
+          load();
+        }
         showToast("error", data.error || "保存商品失败");
         return;
       }
-      setDrawerOpen(false);
+      closeDrawer();
       showToast("success", editingId ? `商品【${form.name.trim()}】已更新` : `商品【${form.name.trim()}】已创建`);
       load();
     } catch {
@@ -338,9 +413,24 @@ export default function AdminProductsPage() {
       showToast("error", "请先填写商品名称，再生成 AI 卖点文案");
       return;
     }
+
+    // 绑定当前商品编辑会话，若中途关闭抽屉或切换其他商品则丢弃旧异步响应
+    const sessionId = editorSessionRef.current;
+    aiAbortRef.current?.abort();
+    const controller = new AbortController();
+    aiAbortRef.current = controller;
+
+    const snapshotName = form.name.trim();
+    const snapshotBrand = form.brand;
+    const snapshotCategory = form.category;
+    const snapshotSpec = form.spec;
+    const snapshotPrice = form.price;
+    const snapshotOriginalPrice = form.originalPrice;
+    const snapshotWarehouse = form.warehouse;
+
     setAiGenerating(true);
     try {
-      const prompt = `请为电商商品「${form.name.trim()}」（品牌：${form.brand}，分类：${form.category}，规格：${form.spec}，售价：¥${form.price}，原价：¥${form.originalPrice}）撰写一段 50-90 字的中文高转化卖点文案，突出核心材质/功能与性价比，直接输出文案正文。`;
+      const prompt = `请为电商商品「${snapshotName}」（品牌：${snapshotBrand}，分类：${snapshotCategory}，规格：${snapshotSpec}，售价：¥${snapshotPrice}，原价：¥${snapshotOriginalPrice}）撰写一段 50-90 字的中文高转化卖点文案，突出核心材质/功能与性价比，直接输出文案正文。`;
       const res = await fetch("/api/ai/chat", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
@@ -348,8 +438,13 @@ export default function AdminProductsPage() {
           message: prompt,
           pageContext: "商品管理",
         }),
+        signal: controller.signal,
       });
       const data = await res.json();
+
+      // 若在请求期间用户关闭了抽屉或切换到了其他商品，直接丢弃过期响应
+      if (editorSessionRef.current !== sessionId) return;
+
       if (!res.ok) {
         showToast("error", data.error || "AI 文案生成失败");
         return;
@@ -359,19 +454,25 @@ export default function AdminProductsPage() {
         setForm((prev) => ({ ...prev, description: data.reply.trim() }));
         showToast("success", `已通过 AI 模型（${data.model || "LLM"}）生成卖点文案`);
       } else {
-        // 本地数据库分析引擎降级时，结合商品属性输出可直接上架的高转化文案
         const discountHint =
-          Number(form.originalPrice) > Number(form.price)
-            ? `限时直降 ¥${Math.round(Number(form.originalPrice) - Number(form.price))}，`
+          Number(snapshotOriginalPrice) > Number(snapshotPrice)
+            ? `限时直降 ¥${Math.round(Number(snapshotOriginalPrice) - Number(snapshotPrice))}，`
             : "";
-        const synthesized = `【${form.brand}·${form.category}甄选】${form.name.trim()}（${form.spec}），严选质感工艺打造，兼顾日常实用与舒适体验。${discountHint}到手价仅 ¥${form.price}，${form.warehouse}现货直发，支持 7 天无理由退换。`;
+        const synthesized = `【${snapshotBrand}·${snapshotCategory}甄选】${snapshotName}（${snapshotSpec}），严选质感工艺打造，兼顾日常实用与舒适体验。${discountHint}到手价仅 ¥${snapshotPrice}，${snapshotWarehouse}现货直发，支持 7 天无理由退换。`;
         setForm((prev) => ({ ...prev, description: synthesized }));
         showToast("success", "已调用 /api/ai/chat（本地智能引擎模式）生成商品卖点文案");
       }
-    } catch {
+    } catch (error) {
+      if (error instanceof DOMException && error.name === "AbortError") return;
+      if (editorSessionRef.current !== sessionId) return;
       showToast("error", "调用 AI 文案接口失败，请稍后重试");
     } finally {
-      setAiGenerating(false);
+      if (editorSessionRef.current === sessionId) {
+        setAiGenerating(false);
+        if (aiAbortRef.current === controller) {
+          aiAbortRef.current = null;
+        }
+      }
     }
   }
 
@@ -492,6 +593,9 @@ export default function AdminProductsPage() {
       ? (((parsedPrice - parsedCost) / parsedPrice) * 100).toFixed(1)
       : "--";
 
+  const isEditingStockChanged =
+    editingId !== null && editingInitialStock !== null && Number(form.stock) !== editingInitialStock;
+
   return (
     <div className="space-y-4">
       {feedback && (
@@ -592,12 +696,12 @@ export default function AdminProductsPage() {
             </button>
           </div>
 
-          <div className="relative">
+          <div className="relative w-full sm:w-auto">
             <Search className="w-4 h-4 text-[var(--el-text-color-secondary)] absolute left-3 top-2.5" />
             <input
               value={q}
               onChange={(e) => setQ(e.target.value)}
-              placeholder="搜索商品名称 / SKU / 规格 / 品牌"
+              placeholder="搜索商品名称 / SKU / 规格 / 品牌 / 分类"
               className="pl-9 pr-3 py-2 text-xs rounded-lg border border-[var(--el-border-color-light)] bg-[var(--el-fill-color-blank)] text-[var(--el-text-color-primary)] placeholder:text-[var(--el-text-color-secondary)] focus:outline-none focus:border-[#409eff] w-full sm:w-64"
             />
           </div>
@@ -848,7 +952,10 @@ export default function AdminProductsPage() {
             className="w-full max-w-xl h-full overflow-y-auto shadow-2xl border-l border-[var(--el-border-color-light)] flex flex-col"
             style={{ backgroundColor: "var(--el-bg-color)" }}
           >
-            <div className="px-6 py-4 border-b border-[var(--el-border-color-light)] flex items-center justify-between sticky top-0 z-10" style={{ backgroundColor: "var(--el-bg-color)" }}>
+            <div
+              className="px-6 py-4 border-b border-[var(--el-border-color-light)] flex items-center justify-between sticky top-0 z-10"
+              style={{ backgroundColor: "var(--el-bg-color)" }}
+            >
               <div>
                 <h3 className="text-base font-bold text-[var(--el-text-color-primary)]">
                   {editingId ? "编辑商品档案" : "新增商品档案"}
@@ -859,7 +966,7 @@ export default function AdminProductsPage() {
               </div>
               <button
                 type="button"
-                onClick={() => setDrawerOpen(false)}
+                onClick={closeDrawer}
                 className="p-1.5 rounded-lg hover:bg-[var(--el-fill-color-light)] text-[var(--el-text-color-secondary)]"
               >
                 <X className="w-4 h-4" />
@@ -969,7 +1076,7 @@ export default function AdminProductsPage() {
                     预计毛利率：{grossMargin}%
                   </span>
                 </div>
-                <div className="grid grid-cols-3 gap-3">
+                <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
                   <div>
                     <label className="block text-xs text-[var(--el-text-color-secondary)] mb-1">售价 (¥) *</label>
                     <input
@@ -1008,39 +1115,54 @@ export default function AdminProductsPage() {
               </div>
 
               {/* Stock Section */}
-              <div className="grid grid-cols-3 gap-3">
-                <div>
-                  <label className="block text-xs text-[var(--el-text-color-secondary)] mb-1">当前库存 *</label>
-                  <input
-                    required
-                    type="number"
-                    min={0}
-                    step={1}
-                    value={form.stock}
-                    onChange={(e) => setForm({ ...form, stock: e.target.value })}
-                    className={INPUT_CLASS}
-                  />
+              <div className="space-y-1.5">
+                <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+                  <div>
+                    <label className="block text-xs text-[var(--el-text-color-secondary)] mb-1">当前库存 *</label>
+                    <input
+                      required
+                      type="number"
+                      min={0}
+                      step={1}
+                      value={form.stock}
+                      onChange={(e) => setForm({ ...form, stock: e.target.value })}
+                      className={INPUT_CLASS}
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-xs text-[var(--el-text-color-secondary)] mb-1">安全库存预警线</label>
+                    <input
+                      type="number"
+                      min={0}
+                      step={1}
+                      value={form.safetyStock}
+                      onChange={(e) => setForm({ ...form, safetyStock: e.target.value })}
+                      className={INPUT_CLASS}
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-xs text-[var(--el-text-color-secondary)] mb-1">计量单位</label>
+                    <input
+                      placeholder="件 / 双 / 台"
+                      value={form.unit}
+                      onChange={(e) => setForm({ ...form, unit: e.target.value })}
+                      className={INPUT_CLASS}
+                    />
+                  </div>
                 </div>
-                <div>
-                  <label className="block text-xs text-[var(--el-text-color-secondary)] mb-1">安全库存预警线</label>
-                  <input
-                    type="number"
-                    min={0}
-                    step={1}
-                    value={form.safetyStock}
-                    onChange={(e) => setForm({ ...form, safetyStock: e.target.value })}
-                    className={INPUT_CLASS}
-                  />
-                </div>
-                <div>
-                  <label className="block text-xs text-[var(--el-text-color-secondary)] mb-1">计量单位</label>
-                  <input
-                    placeholder="件 / 双 / 台"
-                    value={form.unit}
-                    onChange={(e) => setForm({ ...form, unit: e.target.value })}
-                    className={INPUT_CLASS}
-                  />
-                </div>
+                {editingId && editingInitialStock !== null && (
+                  <p
+                    className={`text-[11px] ${
+                      isEditingStockChanged
+                        ? "text-amber-600 dark:text-amber-400"
+                        : "text-[var(--el-text-color-secondary)]"
+                    }`}
+                  >
+                    {isEditingStockChanged
+                      ? `已显式调整库存（打开时为 ${editingInitialStock}）：保存时将执行并发库存冲突校验并原子记录库存流水。`
+                      : `打开时库存为 ${editingInitialStock}，未改动库存字段，保存描述/价格等编辑不会覆盖实时订单库存。`}
+                  </p>
+                )}
               </div>
 
               {/* Emoji Picker */}
@@ -1094,7 +1216,7 @@ export default function AdminProductsPage() {
               <div className="flex justify-end gap-2 pt-3 border-t border-[var(--el-border-color-light)]">
                 <button
                   type="button"
-                  onClick={() => setDrawerOpen(false)}
+                  onClick={closeDrawer}
                   className="px-4 py-2 rounded-lg border border-[var(--el-border-color-light)] text-xs text-[var(--el-text-color-regular)]"
                 >
                   取消

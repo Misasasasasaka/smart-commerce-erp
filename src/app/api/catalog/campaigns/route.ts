@@ -2,6 +2,7 @@ export const dynamic = "force-dynamic";
 
 import { NextRequest, NextResponse } from "next/server";
 import { prisma } from "@/lib/prisma";
+import { parseJsonBody, requireCatalogWriteAuth } from "@/app/api/catalog/helpers";
 
 const VALID_STATUSES = new Set(["进行中", "已完成", "未开始", "已暂停"]);
 
@@ -59,12 +60,20 @@ export async function GET(req: NextRequest) {
 }
 
 export async function POST(req: NextRequest) {
+  const auth = await requireCatalogWriteAuth(req);
+  if (!auth.ok) return auth.response;
+
+  const parsed = await parseJsonBody(req);
+  if (!parsed.ok) return parsed.response;
+  const body = parsed.data;
+
   try {
-    const body = await req.json();
     const name = typeof body.name === "string" ? body.name.trim() : "";
     const dateRange = typeof body.dateRange === "string" ? body.dateRange.trim() : "";
-    const budget = body.budget === undefined || body.budget === "" ? 0 : Number(body.budget);
-    const progress = body.progress === undefined || body.progress === "" ? 0 : Number(body.progress);
+    const budget =
+      body.budget === undefined || body.budget === null || body.budget === "" ? 0 : Number(body.budget);
+    const progress =
+      body.progress === undefined || body.progress === null || body.progress === "" ? 0 : Number(body.progress);
     let status = typeof body.status === "string" && VALID_STATUSES.has(body.status) ? body.status : "进行中";
 
     if (!name) {
@@ -119,8 +128,14 @@ export async function POST(req: NextRequest) {
 }
 
 async function handleUpdate(req: NextRequest) {
+  const auth = await requireCatalogWriteAuth(req);
+  if (!auth.ok) return auth.response;
+
+  const parsed = await parseJsonBody(req);
+  if (!parsed.ok) return parsed.response;
+  const body = parsed.data;
+
   try {
-    const body = await req.json();
     const id = typeof body.id === "string" ? body.id.trim() : "";
     if (!id) {
       return NextResponse.json({ error: "缺少营销活动 ID" }, { status: 400 });
@@ -128,8 +143,18 @@ async function handleUpdate(req: NextRequest) {
 
     const name = body.name !== undefined ? String(body.name).trim() : undefined;
     const dateRange = body.dateRange !== undefined ? String(body.dateRange).trim() : undefined;
-    const budget = body.budget !== undefined ? Number(body.budget) : undefined;
-    const progress = body.progress !== undefined ? Number(body.progress) : undefined;
+    const budget =
+      body.budget !== undefined
+        ? body.budget === null || body.budget === ""
+          ? NaN
+          : Number(body.budget)
+        : undefined;
+    const progress =
+      body.progress !== undefined
+        ? body.progress === null || body.progress === ""
+          ? NaN
+          : Number(body.progress)
+        : undefined;
     const status = body.status !== undefined ? String(body.status) : undefined;
 
     if (name !== undefined && !name) {
@@ -226,16 +251,16 @@ export async function PATCH(req: NextRequest) {
 }
 
 export async function DELETE(req: NextRequest) {
+  const auth = await requireCatalogWriteAuth(req);
+  if (!auth.ok) return auth.response;
+
   try {
     const { searchParams } = new URL(req.url);
     let id = searchParams.get("id")?.trim() || "";
     if (!id) {
-      try {
-        const body = await req.json();
-        id = typeof body.id === "string" ? body.id.trim() : "";
-      } catch {
-        // ignore
-      }
+      const parsed = await parseJsonBody(req);
+      if (!parsed.ok) return parsed.response;
+      id = typeof parsed.data.id === "string" ? parsed.data.id.trim() : "";
     }
     if (!id) {
       return NextResponse.json({ error: "缺少营销活动 ID" }, { status: 400 });

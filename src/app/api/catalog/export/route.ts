@@ -2,6 +2,11 @@ export const dynamic = "force-dynamic";
 
 import { NextRequest, NextResponse } from "next/server";
 import { prisma } from "@/lib/prisma";
+import {
+  buildProductFilterWhere,
+  filterProductsByStockAlert,
+  requireCatalogWriteAuth,
+} from "@/app/api/catalog/helpers";
 
 function escapeCsvCell(value: unknown): string {
   const raw = value === null || value === undefined ? "" : String(value);
@@ -22,62 +27,36 @@ function buildCsv(headers: string[], rows: unknown[][]): string {
 }
 
 export async function GET(req: NextRequest) {
+  const auth = await requireCatalogWriteAuth(req);
+  if (!auth.ok) return auth.response;
+
   try {
     const { searchParams } = new URL(req.url);
     const type = searchParams.get("type") || "products";
     const stamp = new Date().toISOString().slice(0, 10);
 
     if (type === "products") {
-      const q = searchParams.get("q")?.trim() || "";
-      const status = searchParams.get("status") || "ALL";
-      const category = searchParams.get("category") || "ALL";
-      const brand = searchParams.get("brand") || "ALL";
-      const minPriceRaw = searchParams.get("minPrice");
-      const maxPriceRaw = searchParams.get("maxPrice");
-      const stockAlert = searchParams.get("stockAlert") || "ALL";
       const idsParam = searchParams.get("ids")?.trim() || "";
+      let where: Record<string, unknown> = {};
+      let stockAlert = "ALL";
 
-      const where: Record<string, unknown> = {};
       if (idsParam) {
-        where.id = { in: idsParam.split(",").filter(Boolean) };
+        where = { id: { in: idsParam.split(",").filter(Boolean) } };
       } else {
-        if (status !== "ALL") where.status = status;
-        if (category !== "ALL") where.category = category;
-        if (brand !== "ALL") where.brand = brand;
-        if (q) {
-          where.OR = [
-            { name: { contains: q } },
-            { skuCode: { contains: q } },
-            { spec: { contains: q } },
-            { brand: { contains: q } },
-          ];
+        const filterResult = buildProductFilterWhere(searchParams);
+        if (!filterResult.ok) {
+          return filterResult.response;
         }
-        const priceFilter: Record<string, number> = {};
-        if (minPriceRaw !== null && minPriceRaw !== "" && Number.isFinite(Number(minPriceRaw))) {
-          priceFilter.gte = Number(minPriceRaw);
-        }
-        if (maxPriceRaw !== null && maxPriceRaw !== "" && Number.isFinite(Number(maxPriceRaw))) {
-          priceFilter.lte = Number(maxPriceRaw);
-        }
-        if (Object.keys(priceFilter).length > 0) {
-          where.price = priceFilter;
-        }
+        where = filterResult.where;
+        stockAlert = filterResult.stockAlert;
       }
 
-      let products = await prisma.product.findMany({
+      const rawProducts = await prisma.product.findMany({
         where,
         orderBy: { createdAt: "desc" },
       });
 
-      if (!idsParam) {
-        if (stockAlert === "LOW") {
-          products = products.filter((p) => p.stock < p.safetyStock);
-        } else if (stockAlert === "OUT") {
-          products = products.filter((p) => p.stock === 0);
-        } else if (stockAlert === "NORMAL") {
-          products = products.filter((p) => p.stock >= p.safetyStock);
-        }
-      }
+      const products = idsParam ? rawProducts : filterProductsByStockAlert(rawProducts, stockAlert);
 
       const csv = buildCsv(
         [

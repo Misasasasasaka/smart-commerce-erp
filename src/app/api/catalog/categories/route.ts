@@ -2,6 +2,7 @@ export const dynamic = "force-dynamic";
 
 import { NextRequest, NextResponse } from "next/server";
 import { prisma } from "@/lib/prisma";
+import { parseJsonBody, requireCatalogWriteAuth } from "@/app/api/catalog/helpers";
 
 const VALID_STATUSES = new Set(["ACTIVE", "HIDDEN"]);
 
@@ -77,13 +78,22 @@ export async function GET(req: NextRequest) {
 }
 
 export async function POST(req: NextRequest) {
+  const auth = await requireCatalogWriteAuth(req);
+  if (!auth.ok) return auth.response;
+
+  const parsed = await parseJsonBody(req);
+  if (!parsed.ok) return parsed.response;
+  const body = parsed.data;
+
   try {
-    const body = await req.json();
     const name = typeof body.name === "string" ? body.name.trim() : "";
     const rawCode = typeof body.code === "string" ? body.code.trim().toUpperCase() : "";
     const parentName = typeof body.parentName === "string" && body.parentName.trim() ? body.parentName.trim() : "顶级分类";
     const status = typeof body.status === "string" && VALID_STATUSES.has(body.status) ? body.status : "ACTIVE";
-    const sortOrder = body.sortOrder === undefined || body.sortOrder === "" ? 10 : Number(body.sortOrder);
+    const sortOrder =
+      body.sortOrder === undefined || body.sortOrder === null || body.sortOrder === ""
+        ? 10
+        : Number(body.sortOrder);
 
     if (!name) {
       return NextResponse.json({ error: "分类名称不能为空" }, { status: 400 });
@@ -137,8 +147,14 @@ export async function POST(req: NextRequest) {
 }
 
 async function handleUpdate(req: NextRequest) {
+  const auth = await requireCatalogWriteAuth(req);
+  if (!auth.ok) return auth.response;
+
+  const parsed = await parseJsonBody(req);
+  if (!parsed.ok) return parsed.response;
+  const body = parsed.data;
+
   try {
-    const body = await req.json();
     const id = typeof body.id === "string" ? body.id.trim() : "";
     if (!id) {
       return NextResponse.json({ error: "缺少分类 ID" }, { status: 400 });
@@ -148,7 +164,12 @@ async function handleUpdate(req: NextRequest) {
     const code = body.code !== undefined ? String(body.code).trim().toUpperCase() : undefined;
     const parentName = body.parentName !== undefined ? String(body.parentName).trim() : undefined;
     const status = body.status !== undefined ? String(body.status) : undefined;
-    const sortOrder = body.sortOrder !== undefined ? Number(body.sortOrder) : undefined;
+    const sortOrder =
+      body.sortOrder !== undefined
+        ? body.sortOrder === null || body.sortOrder === ""
+          ? NaN
+          : Number(body.sortOrder)
+        : undefined;
 
     if (name !== undefined && !name) {
       return NextResponse.json({ error: "分类名称不能为空" }, { status: 400 });
@@ -189,7 +210,6 @@ async function handleUpdate(req: NextRequest) {
         },
       });
 
-      // 若分类名称变更，同步更新关联商品的分类名以保持引用一致
       if (name && name !== current.name) {
         await tx.product.updateMany({
           where: { category: current.name },
@@ -236,16 +256,16 @@ export async function PATCH(req: NextRequest) {
 }
 
 export async function DELETE(req: NextRequest) {
+  const auth = await requireCatalogWriteAuth(req);
+  if (!auth.ok) return auth.response;
+
   try {
     const { searchParams } = new URL(req.url);
     let id = searchParams.get("id")?.trim() || "";
     if (!id) {
-      try {
-        const body = await req.json();
-        id = typeof body.id === "string" ? body.id.trim() : "";
-      } catch {
-        // ignore empty body
-      }
+      const parsed = await parseJsonBody(req);
+      if (!parsed.ok) return parsed.response;
+      id = typeof parsed.data.id === "string" ? parsed.data.id.trim() : "";
     }
 
     if (!id) {
