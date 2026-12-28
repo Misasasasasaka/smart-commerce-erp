@@ -18,7 +18,7 @@ import {
   Trash2,
   UserCheck,
 } from "lucide-react";
-import { useCart } from "@/components/store/CartContext";
+import { getMaxPurchasableQty, useCart } from "@/components/store/CartContext";
 import { buildSafeLoginUrl, useBuyerSession } from "@/components/store/BuyerSessionContext";
 import { calculateCouponDiscount, STORE_COUPONS } from "@/components/store/coupons";
 import { formatCurrency } from "@/lib/format";
@@ -507,7 +507,7 @@ export default function StoreCartPage() {
                             <button
                               type="button"
                               onClick={() => updateQuantity(item.productId, item.quantity + 1)}
-                              disabled={checkoutLocked || isUnavailable || item.quantity >= item.stock}
+                              disabled={checkoutLocked || isUnavailable || item.quantity >= getMaxPurchasableQty(item.stock)}
                               className="px-2.5 py-1.5 text-[var(--el-text-color-regular)] disabled:opacity-40 hover:bg-[var(--el-fill-color-light)]"
                             >
                               <Plus className="w-3.5 h-3.5" />

@@ -71,6 +71,12 @@ interface CartContextValue {
 }
 
 const STORAGE_KEY = "smart-commerce-store-cart-v1";
+export const MAX_CART_ITEM_QTY = 999;
+
+export function getMaxPurchasableQty(stock: number): number {
+  if (!Number.isFinite(stock) || stock <= 0) return 0;
+  return Math.min(Math.floor(stock), MAX_CART_ITEM_QTY);
+}
 
 const CartContext = createContext<CartContextValue | null>(null);
 
@@ -87,15 +93,26 @@ export function CartProvider({ children }: { children: React.ReactNode }) {
       if (raw) {
         const parsed = JSON.parse(raw);
         if (Array.isArray(parsed)) {
-          const valid = parsed.filter(
-            (it) =>
-              it &&
-              typeof it.productId === "string" &&
-              typeof it.name === "string" &&
-              typeof it.price === "number" &&
-              typeof it.quantity === "number" &&
-              it.quantity > 0
-          );
+          const valid = parsed
+            .filter(
+              (it) =>
+                it &&
+                typeof it.productId === "string" &&
+                typeof it.name === "string" &&
+                typeof it.price === "number" &&
+                typeof it.quantity === "number" &&
+                it.quantity > 0
+            )
+            .map((it) => {
+              const cap =
+                typeof it.stock === "number" && it.stock > 0
+                  ? getMaxPurchasableQty(it.stock)
+                  : MAX_CART_ITEM_QTY;
+              return {
+                ...it,
+                quantity: Math.max(1, Math.min(cap, Math.floor(it.quantity))),
+              };
+            });
           setItems(valid);
         }
       }
@@ -131,22 +148,27 @@ export function CartProvider({ children }: { children: React.ReactNode }) {
         showToast("订单正在提交中，请稍后再修改购物车");
         return { ok: false, message: "订单正在提交中" };
       }
-      const addQty = Math.max(1, Math.floor(payload.quantity || 1));
-      if (payload.stock <= 0) {
+      const maxQty = getMaxPurchasableQty(payload.stock);
+      if (maxQty <= 0) {
         showToast("该商品当前已售罄");
         return { ok: false, message: "该商品当前已售罄" };
       }
+      const addQty = Math.max(1, Math.floor(payload.quantity || 1));
 
       let result = { ok: true, message: `已将「${payload.name}」加入购物车` };
       setItems((prev) => {
         const idx = prev.findIndex((i) => i.productId === payload.productId);
         if (idx >= 0) {
           const existing = prev[idx];
-          const nextQty = Math.min(payload.stock, existing.quantity + addQty);
-          if (existing.quantity + addQty > payload.stock) {
+          const requestedTotal = existing.quantity + addQty;
+          const nextQty = Math.min(maxQty, requestedTotal);
+          if (requestedTotal > maxQty) {
             result = {
               ok: true,
-              message: `已更新数量至当前最大可售库存（${payload.stock} 件）`,
+              message:
+                maxQty >= MAX_CART_ITEM_QTY && payload.stock > MAX_CART_ITEM_QTY
+                  ? `单品单次最多购买 ${MAX_CART_ITEM_QTY} 件，已自动调整至上限`
+                  : `已更新数量至当前最大可售库存（${maxQty} 件）`,
             };
           }
           const copy = [...prev];
@@ -163,6 +185,15 @@ export function CartProvider({ children }: { children: React.ReactNode }) {
           };
           return copy;
         }
+        if (addQty > maxQty) {
+          result = {
+            ok: true,
+            message:
+              maxQty >= MAX_CART_ITEM_QTY && payload.stock > MAX_CART_ITEM_QTY
+                ? `单品单次最多购买 ${MAX_CART_ITEM_QTY} 件，已自动调整至上限`
+                : `已按当前最大可售库存（${maxQty} 件）加入购物车`,
+          };
+        }
         return [
           {
             productId: payload.productId,
@@ -174,7 +205,7 @@ export function CartProvider({ children }: { children: React.ReactNode }) {
             originalPrice: payload.originalPrice,
             stock: payload.stock,
             imageEmoji: payload.imageEmoji,
-            quantity: Math.min(payload.stock, addQty),
+            quantity: Math.min(maxQty, addQty),
             selected: true,
             unavailable: false,
           },
@@ -193,7 +224,7 @@ export function CartProvider({ children }: { children: React.ReactNode }) {
       setItems((prev) =>
         prev.map((item) => {
           if (item.productId !== productId || item.unavailable || item.stock <= 0) return item;
-          const maxQty = Math.max(1, item.stock);
+          const maxQty = Math.max(1, getMaxPurchasableQty(item.stock));
           const clamped = Math.max(1, Math.min(maxQty, Math.floor(quantity) || 1));
           return { ...item, quantity: clamped };
         })
@@ -288,7 +319,8 @@ export function CartProvider({ children }: { children: React.ReactNode }) {
           const info = stockMap[item.productId];
           if (!info) return item;
           const nextStock = Math.max(0, info.stock);
-          const nextQty = nextStock > 0 ? Math.min(item.quantity, nextStock) : item.quantity;
+          const maxQty = getMaxPurchasableQty(nextStock);
+          const nextQty = maxQty > 0 ? Math.min(item.quantity, maxQty) : item.quantity;
           return {
             ...item,
             stock: nextStock,
@@ -330,7 +362,7 @@ export function CartProvider({ children }: { children: React.ReactNode }) {
             originalPrice:
               info.originalPrice !== undefined ? info.originalPrice : item.originalPrice,
             spec: info.spec || item.spec,
-            quantity: Math.min(item.quantity, info.stock),
+            quantity: Math.min(item.quantity, Math.max(1, getMaxPurchasableQty(info.stock))),
             unavailable: false,
             unavailableReason: undefined,
           };

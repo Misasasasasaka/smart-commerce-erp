@@ -4,6 +4,7 @@ import React, { useEffect, useState } from "react";
 import Link from "next/link";
 import { usePathname } from "next/navigation";
 import {
+  AlertCircle,
   ChevronDown,
   LayoutDashboard,
   LogIn,
@@ -11,6 +12,7 @@ import {
   Menu,
   Moon,
   PackageCheck,
+  RefreshCw,
   ShoppingBag,
   ShoppingCart,
   Store,
@@ -30,7 +32,7 @@ import {
 export function StoreNavbar() {
   const pathname = usePathname();
   const { totalCount, setDrawerOpen, hydrated, showToast } = useCart();
-  const { buyer, logout } = useBuyerSession();
+  const { buyer, logout, loggingOut, logoutError, clearLogoutError } = useBuyerSession();
 
   const [theme, setTheme] = useState<ThemeMode>("light");
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
@@ -53,10 +55,12 @@ export function StoreNavbar() {
   }, [pathname]);
 
   async function handleLogout() {
-    await logout();
-    showToast("已安全退出登录");
     setAccountMenuOpen(false);
     setMobileMenuOpen(false);
+    const res = await logout();
+    if (res.ok) {
+      showToast("已安全退出登录");
+    }
   }
 
   const loginHref = buildSafeLoginUrl(pathname || "/store");
@@ -298,6 +302,40 @@ export function StoreNavbar() {
                 前往统一安全登录页
               </Link>
             )}
+          </div>
+        </div>
+      )}
+          {logoutError && (
+        <div
+          role="alert"
+          data-testid="logout-error-banner"
+          className="border-t border-rose-500/30 bg-rose-500/10 text-rose-700 dark:text-rose-300"
+        >
+          <div className="max-w-6xl mx-auto px-3 sm:px-6 py-2 flex flex-wrap items-center justify-between gap-2 text-xs">
+            <div className="flex items-center gap-2 min-w-0">
+              <AlertCircle className="w-4 h-4 shrink-0 text-rose-500" />
+              <span>{logoutError}</span>
+            </div>
+            <div className="flex items-center gap-2 shrink-0">
+              <button
+                type="button"
+                disabled={loggingOut}
+                onClick={handleLogout}
+                data-testid="retry-logout-btn"
+                className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md bg-rose-500 hover:bg-rose-600 disabled:opacity-50 text-white font-medium transition"
+              >
+                <RefreshCw className={`w-3 h-3 ${loggingOut ? "animate-spin" : ""}`} />
+                {loggingOut ? "正在重试..." : "重试退出"}
+              </button>
+              <button
+                type="button"
+                onClick={clearLogoutError}
+                aria-label="关闭登出失败提示"
+                className="p-1 rounded hover:bg-rose-500/15 transition"
+              >
+                <X className="w-3.5 h-3.5" />
+              </button>
+            </div>
           </div>
         </div>
       )}
