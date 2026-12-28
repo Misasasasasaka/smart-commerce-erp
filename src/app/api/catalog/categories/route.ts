@@ -2,7 +2,7 @@ export const dynamic = "force-dynamic";
 
 import { NextRequest, NextResponse } from "next/server";
 import { prisma } from "@/lib/prisma";
-import { parseJsonBody, requireCatalogWriteAuth } from "@/app/api/catalog/helpers";
+import { parseJsonBody, requireCatalogAuth } from "@/app/api/catalog/helpers";
 
 const VALID_STATUSES = new Set(["ACTIVE", "HIDDEN"]);
 
@@ -12,6 +12,9 @@ function generateCategoryCode(): string {
 }
 
 export async function GET(req: NextRequest) {
+  const auth = await requireCatalogAuth(req, ["catalog:read", "catalog:write"]);
+  if (!auth.ok) return auth.response;
+
   try {
     const { searchParams } = new URL(req.url);
     const q = searchParams.get("q")?.trim() || "";
@@ -78,7 +81,7 @@ export async function GET(req: NextRequest) {
 }
 
 export async function POST(req: NextRequest) {
-  const auth = await requireCatalogWriteAuth(req);
+  const auth = await requireCatalogAuth(req, ["catalog:write"]);
   if (!auth.ok) return auth.response;
 
   const parsed = await parseJsonBody(req);
@@ -123,7 +126,7 @@ export async function POST(req: NextRequest) {
         data: {
           type: "SYSTEM",
           title: "新增商品分类",
-          detail: `分类【${category.name}】(${category.code}) 已创建，上级类目：${category.parentName}`,
+          detail: `分类【${category.name}】(${category.code}) 已创建，上级类目：${category.parentName}（操作人：${auth.actor}）`,
           timeLabel: "刚刚",
         },
       });
@@ -147,7 +150,7 @@ export async function POST(req: NextRequest) {
 }
 
 async function handleUpdate(req: NextRequest) {
-  const auth = await requireCatalogWriteAuth(req);
+  const auth = await requireCatalogAuth(req, ["catalog:write"]);
   if (!auth.ok) return auth.response;
 
   const parsed = await parseJsonBody(req);
@@ -221,7 +224,7 @@ async function handleUpdate(req: NextRequest) {
         data: {
           type: "SYSTEM",
           title: "更新商品分类",
-          detail: `分类【${category.name}】(${category.code}) 配置已更新，当前状态：${category.status === "ACTIVE" ? "显示中" : "已隐藏"}`,
+          detail: `分类【${category.name}】(${category.code}) 配置已更新，当前状态：${category.status === "ACTIVE" ? "显示中" : "已隐藏"}（操作人：${auth.actor}）`,
           timeLabel: "刚刚",
         },
       });
@@ -256,7 +259,7 @@ export async function PATCH(req: NextRequest) {
 }
 
 export async function DELETE(req: NextRequest) {
-  const auth = await requireCatalogWriteAuth(req);
+  const auth = await requireCatalogAuth(req, ["catalog:delete", "catalog:write"]);
   if (!auth.ok) return auth.response;
 
   try {
@@ -290,7 +293,7 @@ export async function DELETE(req: NextRequest) {
         data: {
           type: "SYSTEM",
           title: "删除商品分类",
-          detail: `已删除分类【${category.name}】(${category.code})`,
+          detail: `已删除分类【${category.name}】(${category.code})（操作人：${auth.actor}）`,
           timeLabel: "刚刚",
         },
       });

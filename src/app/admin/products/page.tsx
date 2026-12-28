@@ -225,6 +225,7 @@ export default function AdminProductsPage() {
     setLoading(true);
     try {
       const params = buildFilterParams();
+      params.set("scope", "admin");
       const res = await fetch(`/api/products?${params.toString()}`, { signal: controller.signal });
       const data = await res.json();
       if (seq !== loadSeqRef.current) return;

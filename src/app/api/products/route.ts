@@ -6,7 +6,8 @@ import {
   buildProductFilterWhere,
   filterProductsByStockAlert,
   parseJsonBody,
-  requireCatalogWriteAuth,
+  requireCatalogAuth,
+  tryGetCatalogAuth,
   VALID_PRODUCT_STATUSES,
 } from "@/app/api/catalog/helpers";
 
@@ -20,6 +21,30 @@ export async function GET(req: NextRequest) {
   try {
     const { searchParams } = new URL(req.url);
     const sort = searchParams.get("sort") || "newest";
+    const rawStatusParam = searchParams.get("status");
+    const requestedStatus = rawStatusParam ? rawStatusParam.trim().toUpperCase() : null;
+    const requestedWarehouse = searchParams.get("warehouse")?.trim() || "ALL";
+    const requestedStockAlert = searchParams.get("stockAlert")?.trim() || "ALL";
+    const requestedScope = searchParams.get("scope")?.trim().toLowerCase() || "";
+
+    // 判断是否显式请求了内部管理视图（非 ON_SALE 状态、仓库/库存预警筛选或 scope=admin）
+    const requestsAdminOnlyView =
+      (requestedStatus !== null && requestedStatus !== "ON_SALE") ||
+      requestedWarehouse !== "ALL" ||
+      requestedStockAlert !== "ALL" ||
+      requestedScope === "admin";
+
+    if (requestsAdminOnlyView) {
+      const authCheck = await requireCatalogAuth(req, ["catalog:read", "catalog:write"]);
+      if (!authCheck.ok) return authCheck.response;
+    }
+
+    const adminAuth = requestsAdminOnlyView
+      ? { authorized: true as const }
+      : (await tryGetCatalogAuth(req, ["catalog:read", "catalog:write"]))
+      ? { authorized: true as const }
+      : { authorized: false as const };
+
     const filterResult = buildProductFilterWhere(searchParams);
     if (!filterResult.ok) {
       return filterResult.response;
@@ -31,6 +56,97 @@ export async function GET(req: NextRequest) {
     else if (sort === "stock_asc") orderBy = { stock: "asc" };
     else if (sort === "sales_desc") orderBy = { totalSales: "desc" };
 
+    // 公开 C 端模式（匿名或无商品目录读权限的已登录买家/其他角色）：
+    // 强制仅返回 ON_SALE 商品、过滤 HIDDEN 分类（含显式指定隐藏分类时返回空）、且仅返回最小公共字段
+    if (!adminAuth.authorized) {
+      const [categoryRows, allOnSalePublic] = await Promise.all([
+        prisma.category.findMany({
+          select: { name: true, status: true },
+          orderBy: [{ sortOrder: "asc" }, { createdAt: "desc" }],
+        }),
+        prisma.product.findMany({
+          where: { status: "ON_SALE" },
+          select: { category: true, brand: true },
+        }),
+      ]);
+
+      const hiddenCategoryNames = new Set(
+        categoryRows.filter((c) => c.status === "HIDDEN").map((c) => c.name)
+      );
+      const hiddenCategoryLower = new Set(
+        Array.from(hiddenCategoryNames).map((n) => n.toLowerCase())
+      );
+
+      const requestedCategory = searchParams.get("category")?.trim() || "ALL";
+      const publicWhere: Record<string, unknown> = {
+        ...filterResult.where,
+        status: "ON_SALE",
+      };
+      delete publicWhere.warehouse;
+
+      let publicProducts: Array<{
+        id: string;
+        skuCode: string;
+        name: string;
+        category: string;
+        brand: string;
+        spec: string;
+        price: number;
+        originalPrice: number;
+        stock: number;
+        unit: string;
+        totalSales: number;
+        imageEmoji: string;
+        description: string;
+      }> = [];
+
+      if (requestedCategory !== "ALL" && hiddenCategoryLower.has(requestedCategory.toLowerCase())) {
+        publicProducts = [];
+      } else {
+        if (hiddenCategoryNames.size > 0 && requestedCategory === "ALL") {
+          publicWhere.category = { notIn: Array.from(hiddenCategoryNames) };
+        }
+        publicProducts = await prisma.product.findMany({
+          where: publicWhere,
+          orderBy,
+          select: {
+            id: true,
+            skuCode: true,
+            name: true,
+            category: true,
+            brand: true,
+            spec: true,
+            price: true,
+            originalPrice: true,
+            stock: true,
+            unit: true,
+            totalSales: true,
+            imageEmoji: true,
+            description: true,
+          },
+        });
+      }
+
+      const visibleOnSaleProducts = allOnSalePublic.filter(
+        (p) => !hiddenCategoryNames.has(p.category)
+      );
+      const onSaleCategorySet = new Set(visibleOnSaleProducts.map((p) => p.category));
+      const orderedActiveCategories = categoryRows
+        .filter((c) => c.status !== "HIDDEN" && onSaleCategorySet.has(c.name))
+        .map((c) => c.name);
+      const categories = Array.from(
+        new Set([...orderedActiveCategories, ...Array.from(onSaleCategorySet)])
+      );
+      const brands = Array.from(new Set(visibleOnSaleProducts.map((p) => p.brand)));
+
+      return NextResponse.json({
+        products: publicProducts,
+        categories,
+        brands,
+      });
+    }
+
+    // 后台已登录且具备 catalog:read / catalog:write 权限的完整管理模式
     const [rawProducts, allProducts, categoryRows, brandRows] = await Promise.all([
       prisma.product.findMany({ where: filterResult.where, orderBy }),
       prisma.product.findMany({
@@ -54,7 +170,6 @@ export async function GET(req: NextRequest) {
     const lowStockCount = allProducts.filter((p) => p.stock < p.safetyStock).length;
     const outOfStockCount = allProducts.filter((p) => p.stock === 0).length;
 
-    // 仅向 C 端商城（Agent 1 /store）暴露非隐藏且有在售商品的分类，避免隐藏分类或空分类泄漏到前台导航
     const hiddenCategoryNames = new Set(
       categoryRows.filter((c) => c.status === "HIDDEN").map((c) => c.name)
     );
@@ -70,7 +185,6 @@ export async function GET(req: NextRequest) {
       new Set([...orderedActiveCategories, ...Array.from(onSaleCategorySet)])
     );
 
-    // 管理端专用完整分类选项（包含隐藏或暂无商品的分类，供后台筛选和商品抽屉使用）
     const adminCategories = Array.from(
       new Set([...categoryRows.map((c) => c.name), ...allProducts.map((p) => p.category)])
     );
@@ -99,7 +213,7 @@ export async function GET(req: NextRequest) {
 }
 
 export async function POST(req: NextRequest) {
-  const auth = await requireCatalogWriteAuth(req);
+  const auth = await requireCatalogAuth(req, ["catalog:write"]);
   if (!auth.ok) return auth.response;
 
   const parsed = await parseJsonBody(req);
@@ -205,7 +319,7 @@ export async function POST(req: NextRequest) {
         data: {
           type: "STOCK",
           title: "新增上架商品",
-          detail: `商品【${created.name}】(${created.skuCode}) 已录入系统，初始库存 ${created.stock}${created.unit}`,
+          detail: `商品【${created.name}】(${created.skuCode}) 已录入系统，初始库存 ${created.stock}${created.unit}（操作人：${auth.actor}）`,
           timeLabel: "刚刚",
         },
       });
@@ -224,7 +338,7 @@ export async function POST(req: NextRequest) {
 }
 
 export async function PUT(req: NextRequest) {
-  const auth = await requireCatalogWriteAuth(req);
+  const auth = await requireCatalogAuth(req, ["catalog:write"]);
   if (!auth.ok) return auth.response;
 
   const parsed = await parseJsonBody(req);
@@ -416,8 +530,8 @@ export async function PUT(req: NextRequest) {
           type: "STOCK",
           title: "编辑商品档案",
           detail: stockChanged
-            ? `商品【${product.name}】(${product.skuCode}) 信息已更新，售价 ¥${product.price}，库存调整为 ${product.stock}`
-            : `商品【${product.name}】(${product.skuCode}) 基础信息已更新，售价 ¥${product.price}（实时库存 ${product.stock} 未改动）`,
+            ? `商品【${product.name}】(${product.skuCode}) 信息已更新，售价 ¥${product.price}，库存调整为 ${product.stock}（操作人：${auth.actor}）`
+            : `商品【${product.name}】(${product.skuCode}) 基础信息已更新，售价 ¥${product.price}（实时库存 ${product.stock} 未改动，操作人：${auth.actor}）`,
           timeLabel: "刚刚",
         },
       });
@@ -460,7 +574,7 @@ export async function PUT(req: NextRequest) {
 }
 
 export async function PATCH(req: NextRequest) {
-  const auth = await requireCatalogWriteAuth(req);
+  const auth = await requireCatalogAuth(req, ["catalog:write"]);
   if (!auth.ok) return auth.response;
 
   const parsed = await parseJsonBody(req);
@@ -605,7 +719,7 @@ export async function PATCH(req: NextRequest) {
         data: {
           type: "STOCK",
           title: "批量更新商品",
-          detail: `共批量更新 ${targets.length} 款商品（${actions.join("、")}）`,
+          detail: `共批量更新 ${targets.length} 款商品（${actions.join("、")}，操作人：${auth.actor}）`,
           timeLabel: "刚刚",
         },
       });
@@ -634,7 +748,7 @@ export async function PATCH(req: NextRequest) {
 }
 
 export async function DELETE(req: NextRequest) {
-  const auth = await requireCatalogWriteAuth(req);
+  const auth = await requireCatalogAuth(req, ["catalog:delete", "catalog:write"]);
   if (!auth.ok) return auth.response;
 
   try {
@@ -682,7 +796,7 @@ export async function DELETE(req: NextRequest) {
         data: {
           type: "STOCK",
           title: "删除商品档案",
-          detail: `已删除 ${targets.length} 款无历史交易关联的商品`,
+          detail: `已删除 ${targets.length} 款无历史交易关联的商品（操作人：${auth.actor}）`,
           timeLabel: "刚刚",
         },
       });

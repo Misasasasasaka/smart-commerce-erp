@@ -2,11 +2,14 @@ export const dynamic = "force-dynamic";
 
 import { NextRequest, NextResponse } from "next/server";
 import { prisma } from "@/lib/prisma";
-import { parseJsonBody, requireCatalogWriteAuth } from "@/app/api/catalog/helpers";
+import { parseJsonBody, requireCatalogAuth } from "@/app/api/catalog/helpers";
 
 const VALID_STATUSES = new Set(["进行中", "已完成", "未开始", "已暂停"]);
 
 export async function GET(req: NextRequest) {
+  const auth = await requireCatalogAuth(req, ["content:read", "content:write"]);
+  if (!auth.ok) return auth.response;
+
   try {
     const { searchParams } = new URL(req.url);
     const q = searchParams.get("q")?.trim() || "";
@@ -60,7 +63,7 @@ export async function GET(req: NextRequest) {
 }
 
 export async function POST(req: NextRequest) {
-  const auth = await requireCatalogWriteAuth(req);
+  const auth = await requireCatalogAuth(req, ["content:write"]);
   if (!auth.ok) return auth.response;
 
   const parsed = await parseJsonBody(req);
@@ -109,7 +112,7 @@ export async function POST(req: NextRequest) {
         data: {
           type: "SYSTEM",
           title: "新增营销活动",
-          detail: `营销活动【${campaign.name}】已创建，预算 ¥${campaign.budget.toLocaleString()}，周期 ${campaign.dateRange}`,
+          detail: `营销活动【${campaign.name}】已创建，预算 ¥${campaign.budget.toLocaleString()}，周期 ${campaign.dateRange}（操作人：${auth.actor}）`,
           timeLabel: "刚刚",
         },
       });
@@ -128,7 +131,7 @@ export async function POST(req: NextRequest) {
 }
 
 async function handleUpdate(req: NextRequest) {
-  const auth = await requireCatalogWriteAuth(req);
+  const auth = await requireCatalogAuth(req, ["content:write"]);
   if (!auth.ok) return auth.response;
 
   const parsed = await parseJsonBody(req);
@@ -219,7 +222,7 @@ async function handleUpdate(req: NextRequest) {
         data: {
           type: "SYSTEM",
           title: "更新营销活动",
-          detail: `营销活动【${campaign.name}】状态更新为 ${campaign.status}（进度 ${campaign.progress}%）`,
+          detail: `营销活动【${campaign.name}】状态更新为 ${campaign.status}（进度 ${campaign.progress}%，操作人：${auth.actor}）`,
           timeLabel: "刚刚",
         },
       });
@@ -251,7 +254,7 @@ export async function PATCH(req: NextRequest) {
 }
 
 export async function DELETE(req: NextRequest) {
-  const auth = await requireCatalogWriteAuth(req);
+  const auth = await requireCatalogAuth(req, ["content:delete", "content:write"]);
   if (!auth.ok) return auth.response;
 
   try {
@@ -276,7 +279,7 @@ export async function DELETE(req: NextRequest) {
         data: {
           type: "SYSTEM",
           title: "删除营销活动",
-          detail: `已删除营销活动【${current.name}】`,
+          detail: `已删除营销活动【${current.name}】（操作人：${auth.actor}）`,
           timeLabel: "刚刚",
         },
       });

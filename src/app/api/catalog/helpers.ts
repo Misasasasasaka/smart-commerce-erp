@@ -1,3 +1,4 @@
+import { createHash, createHmac, randomBytes, timingSafeEqual } from "crypto";
 import { NextRequest, NextResponse } from "next/server";
 import { prisma } from "@/lib/prisma";
 
@@ -10,17 +11,140 @@ export const VALID_PRODUCT_STATUSES = new Set([
   "AUDIT_PASSED",
 ]);
 
-const CATALOG_WRITE_ROLES = new Set(["ADMIN", "OPERATOR"]);
+/**
+ * 与 Master PR #7 (feat/shared-auth-foundation, 6242de9) src/lib/auth.ts 100% 字节兼容的会话鉴权守卫。
+ *
+ * 设计说明：
+ * - PR #7 尚未合入 main，因此本分支暂不直接 import "@/lib/auth"（避免脱离 PR #7 编译失败）。
+ * - 签名算法（HMAC-SHA256 + SHA-256 派生密钥 + `session:${payloadB64}`）、Cookie 名称（`sc_session`）、
+ *   生产环境 fail-closed（SESSION_SECRET < 32 位返回 503 AUTH_NOT_CONFIGURED）、
+ *   实时数据库 User/Role 校验及返回结构 `{ ok: true, auth: { user, permissions } } | { ok: false, response }`
+ *   与 PR #7 `requireAuthAndPermission` 完全一致。
+ * - 严禁信任任何客户端伪造头（x-username / x-user-id / x-user-role / x-admin-role）、未签名 Cookie、
+ *   环境变量绕过开关或公共共享 API Key 作为身份凭证。
+ * - 待 PR #7 合入 main 后，可直接将本文件中的 `requireCatalogAuth` 替换为对 `@/lib/auth` `requireAuthAndPermission` 的透传调用。
+ */
 
-export interface AuthResult {
-  ok: true;
-  actor: string;
-  role: string;
+export const SESSION_COOKIE_NAME = "sc_session";
+const MIN_PRODUCTION_SESSION_SECRET_LEN = 32;
+const MIN_DEV_SESSION_SECRET_LEN = 16;
+
+export interface SessionPayload {
+  uid: string;
+  iat: number;
+  exp: number;
+  nonce: string;
 }
 
-export interface AuthFailure {
-  ok: false;
-  response: NextResponse;
+export interface AuthUser {
+  id: string;
+  username: string;
+  nickname: string;
+  email: string;
+  role: string;
+  region: string;
+  status: string;
+}
+
+export interface AuthContext {
+  user: AuthUser;
+  permissions: string[];
+}
+
+export type CatalogAuthResult =
+  | { ok: true; auth: AuthContext; actor: string }
+  | { ok: false; response: NextResponse };
+
+export class AuthConfigError extends Error {
+  code: string;
+  constructor(message: string, code = "AUTH_NOT_CONFIGURED") {
+    super(message);
+    this.name = "AuthConfigError";
+    this.code = code;
+  }
+}
+
+const globalForCatalogAuth = globalThis as unknown as {
+  __smartCommerceDevOnlySessionSecret?: Buffer;
+};
+
+function getSessionSecret(): Buffer {
+  const envSecret = (process.env.SESSION_SECRET || "").trim();
+  const isProd = process.env.NODE_ENV === "production";
+
+  if (isProd) {
+    if (envSecret.length < MIN_PRODUCTION_SESSION_SECRET_LEN) {
+      throw new AuthConfigError(
+        `生产环境未配置长度 >= ${MIN_PRODUCTION_SESSION_SECRET_LEN} 位的 SESSION_SECRET，认证服务已按安全失败策略拒绝访问`
+      );
+    }
+    return createHash("sha256").update(envSecret, "utf8").digest();
+  }
+
+  if (envSecret.length >= MIN_DEV_SESSION_SECRET_LEN) {
+    return createHash("sha256").update(envSecret, "utf8").digest();
+  }
+
+  if (!globalForCatalogAuth.__smartCommerceDevOnlySessionSecret) {
+    globalForCatalogAuth.__smartCommerceDevOnlySessionSecret = randomBytes(32);
+  }
+  return globalForCatalogAuth.__smartCommerceDevOnlySessionSecret;
+}
+
+function signPayload(payloadB64: string, secret: Buffer): string {
+  return createHmac("sha256", secret).update(`session:${payloadB64}`, "utf8").digest("base64url");
+}
+
+function verifySessionToken(token: string | undefined): SessionPayload | null {
+  if (!token || typeof token !== "string") return null;
+  const parts = token.split(".");
+  if (parts.length !== 2) return null;
+  const [payloadB64, providedSig] = parts;
+  if (!payloadB64 || !providedSig) return null;
+
+  const secret = getSessionSecret();
+  const expectedSig = signPayload(payloadB64, secret);
+  const a = Buffer.from(providedSig, "utf8");
+  const b = Buffer.from(expectedSig, "utf8");
+  if (a.length !== b.length || !timingSafeEqual(a, b)) {
+    return null;
+  }
+
+  try {
+    const parsed = JSON.parse(Buffer.from(payloadB64, "base64url").toString("utf8")) as Partial<SessionPayload>;
+    const now = Math.floor(Date.now() / 1000);
+    if (
+      typeof parsed.uid !== "string" ||
+      !parsed.uid ||
+      typeof parsed.iat !== "number" ||
+      typeof parsed.exp !== "number" ||
+      parsed.exp <= now
+    ) {
+      return null;
+    }
+    return {
+      uid: parsed.uid,
+      iat: parsed.iat,
+      exp: parsed.exp,
+      nonce: typeof parsed.nonce === "string" ? parsed.nonce : "",
+    };
+  } catch {
+    return null;
+  }
+}
+
+export function hasAnyRequiredPermission(granted: string[], required: string[]): boolean {
+  if (required.length === 0) return true;
+  if (granted.includes("all:*")) return true;
+  return required.some((reqPerm) => {
+    if (granted.includes(reqPerm)) return true;
+    const colonIdx = reqPerm.indexOf(":");
+    if (colonIdx > 0) {
+      const modulePrefix = reqPerm.slice(0, colonIdx);
+      if (granted.includes(`${modulePrefix}:*`)) return true;
+    }
+    return false;
+  });
 }
 
 /**
@@ -47,116 +171,142 @@ export async function parseJsonBody(
 }
 
 /**
- * 商品与内容中心管理写操作授权校验（与 Agent 6 / Master 统一鉴权对接点）。
- *
- * 规则：
- * 1. 若配置了 CATALOG_ADMIN_API_KEY，则校验 x-api-key 或 Authorization: Bearer。
- * 2. 若请求携带用户身份（x-user-id / x-username / x-user-role 或对应 cookie），
- *    查库校验用户状态为 ACTIVE 且角色具备 catalog/content 写权限（ADMIN / OPERATOR），否则返回 403。
- * 3. 若显式开启 CATALOG_ENFORCE_AUTH=true 且未携带身份凭证，则返回 401。
- * 4. 在 Agent 6 统一登录态尚未合入前的本地演示模式，校验库中存在有效管理账号后放行，便于 Master 平滑替换。
+ * 严格 fail-closed 服务端会话鉴权与实时 RBAC 权限校验。
+ * - 仅信任经 HMAC-SHA256 签名的 `sc_session` Cookie；
+ * - 实时查库校验 User 存在且 status === "ACTIVE"；
+ * - 实时查库校验 Role 存在且 status === "ACTIVE"，并按细粒度权限列表放行。
  */
-export async function requireCatalogWriteAuth(
-  req: NextRequest
-): Promise<AuthResult | AuthFailure> {
-  const configuredKey = process.env.CATALOG_ADMIN_API_KEY?.trim();
-  if (configuredKey) {
-    const headerKey = req.headers.get("x-api-key")?.trim();
-    const bearer = req.headers.get("authorization")?.replace(/^Bearer\s+/i, "").trim();
-    if (headerKey !== configuredKey && bearer !== configuredKey) {
-      return {
-        ok: false,
-        response: NextResponse.json({ error: "缺少有效管理员接口密钥" }, { status: 401 }),
-      };
+export async function requireCatalogAuth(
+  req: NextRequest,
+  requiredPermissions: string[] = []
+): Promise<CatalogAuthResult> {
+  const token = req.cookies.get(SESSION_COOKIE_NAME)?.value;
+  if (!token) {
+    try {
+      getSessionSecret();
+    } catch (err) {
+      if (err instanceof AuthConfigError) {
+        return {
+          ok: false,
+          response: NextResponse.json({ error: err.message, code: err.code }, { status: 503 }),
+        };
+      }
     }
-  }
-
-  const userId = req.headers.get("x-user-id")?.trim() || req.cookies.get("sc_user_id")?.value?.trim();
-  const username =
-    req.headers.get("x-username")?.trim() || req.cookies.get("sc_username")?.value?.trim();
-  const headerRole = (
-    req.headers.get("x-user-role")?.trim() ||
-    req.headers.get("x-admin-role")?.trim() ||
-    req.cookies.get("sc_user_role")?.value?.trim() ||
-    ""
-  ).toUpperCase();
-
-  // 若携带了 userId 或 username，以数据库真实用户状态与角色为准
-  if (userId || username) {
-    const user = await prisma.user.findFirst({
-      where: userId ? { id: userId } : { username },
-      select: { nickname: true, username: true, role: true, status: true },
-    });
-
-    if (!user) {
-      return {
-        ok: false,
-        response: NextResponse.json({ error: "当前登录用户不存在或凭证无效" }, { status: 401 }),
-      };
-    }
-    if (user.status !== "ACTIVE") {
-      return {
-        ok: false,
-        response: NextResponse.json({ error: "当前账号已被禁用，无权执行管理写操作" }, { status: 403 }),
-      };
-    }
-
-    const roleRecord = await prisma.role.findUnique({
-      where: { roleKey: user.role },
-      select: { permissions: true, status: true },
-    });
-
-    const hasCatalogPermission =
-      CATALOG_WRITE_ROLES.has(user.role) ||
-      (roleRecord?.status === "ACTIVE" &&
-        /(^|,)(all:\*|catalog:\*|content:\*)(,|$)/.test(roleRecord.permissions));
-
-    if (!hasCatalogPermission) {
-      return {
-        ok: false,
-        response: NextResponse.json(
-          { error: `当前角色（${user.role}）无商品与内容中心写操作权限，仅限 ADMIN 或 OPERATOR` },
-          { status: 403 }
-        ),
-      };
-    }
-
-    return { ok: true, actor: user.nickname || user.username, role: user.role };
-  }
-
-  // 裸角色头仅用于阻断非授权角色；严格鉴权模式下禁止凭未签名裸角色头放行
-  if (headerRole && !CATALOG_WRITE_ROLES.has(headerRole)) {
     return {
       ok: false,
       response: NextResponse.json(
-        { error: `当前角色（${headerRole}）无商品与内容中心写操作权限，仅限 ADMIN 或 OPERATOR` },
+        { error: "未登录，请先完成身份认证后再访问该接口", code: "UNAUTHENTICATED" },
+        { status: 401 }
+      ),
+    };
+  }
+
+  let payload: SessionPayload | null = null;
+  try {
+    payload = verifySessionToken(token);
+  } catch (err) {
+    if (err instanceof AuthConfigError) {
+      return {
+        ok: false,
+        response: NextResponse.json({ error: err.message, code: err.code }, { status: 503 }),
+      };
+    }
+    payload = null;
+  }
+
+  if (!payload) {
+    return {
+      ok: false,
+      response: NextResponse.json(
+        { error: "会话已失效或签名无效，请重新登录", code: "SESSION_INVALID" },
+        { status: 401 }
+      ),
+    };
+  }
+
+  const user = await prisma.user.findUnique({
+    where: { id: payload.uid },
+    select: {
+      id: true,
+      username: true,
+      nickname: true,
+      email: true,
+      role: true,
+      region: true,
+      status: true,
+    },
+  });
+
+  if (!user) {
+    return {
+      ok: false,
+      response: NextResponse.json(
+        { error: "会话对应账号不存在，请重新登录", code: "SESSION_INVALID" },
+        { status: 401 }
+      ),
+    };
+  }
+
+  if (user.status !== "ACTIVE") {
+    return {
+      ok: false,
+      response: NextResponse.json(
+        { error: "当前账号已被停用，禁止执行该操作", code: "ACCOUNT_DISABLED" },
         { status: 403 }
       ),
     };
   }
 
-  // 严格鉴权开关开启时，拒绝无身份凭证的写请求
-  if (process.env.CATALOG_ENFORCE_AUTH === "true") {
-    return {
-      ok: false,
-      response: NextResponse.json({ error: "未登录或缺少管理员鉴权凭证，禁止写操作" }, { status: 401 }),
-    };
-  }
-
-  // 本地演示兼容模式（等待 Agent 6 / Master 统一会话中间件合入）：校验系统内存在启用的管理角色账号
-  const fallbackAdmin = await prisma.user.findFirst({
-    where: { role: { in: ["ADMIN", "OPERATOR"] }, status: "ACTIVE" },
-    select: { nickname: true, role: true },
+  const roleRecord = await prisma.role.findUnique({
+    where: { roleKey: user.role },
+    select: { permissions: true, status: true },
   });
 
-  if (!fallbackAdmin) {
+  const permissions =
+    roleRecord && roleRecord.status === "ACTIVE"
+      ? roleRecord.permissions
+          .split(",")
+          .map((p) => p.trim())
+          .filter(Boolean)
+      : [];
+
+  if (!hasAnyRequiredPermission(permissions, requiredPermissions)) {
     return {
       ok: false,
-      response: NextResponse.json({ error: "系统缺少有效的管理员授权账号，禁止写操作" }, { status: 403 }),
+      response: NextResponse.json(
+        {
+          error: `当前角色（${user.role}）缺少所需权限：${requiredPermissions.join(" / ")}`,
+          code: "FORBIDDEN",
+        },
+        { status: 403 }
+      ),
     };
   }
 
-  return { ok: true, actor: fallbackAdmin.nickname || "商品中心", role: fallbackAdmin.role };
+  return {
+    ok: true,
+    auth: { user, permissions },
+    actor: user.nickname || user.username,
+  };
+}
+
+/**
+ * 尝试解析当前请求是否具备指定后台权限（用于 GET /api/products 区分公开 C 端视图与管理端完整视图）。
+ * 未携带有效签名会话或不具备权限时返回 null，绝不抛出未捕获异常。
+ */
+export async function tryGetCatalogAuth(
+  req: NextRequest,
+  requiredPermissions: string[]
+): Promise<{ auth: AuthContext; actor: string } | null> {
+  const token = req.cookies.get(SESSION_COOKIE_NAME)?.value;
+  if (!token) return null;
+  try {
+    const result = await requireCatalogAuth(req, requiredPermissions);
+    if (!result.ok) return null;
+    return { auth: result.auth, actor: result.actor };
+  } catch {
+    return null;
+  }
 }
 
 export interface ProductFilterResult {

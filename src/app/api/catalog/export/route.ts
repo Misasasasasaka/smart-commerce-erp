@@ -5,7 +5,7 @@ import { prisma } from "@/lib/prisma";
 import {
   buildProductFilterWhere,
   filterProductsByStockAlert,
-  requireCatalogWriteAuth,
+  requireCatalogAuth,
 } from "@/app/api/catalog/helpers";
 
 function escapeCsvCell(value: unknown): string {
@@ -27,12 +27,18 @@ function buildCsv(headers: string[], rows: unknown[][]): string {
 }
 
 export async function GET(req: NextRequest) {
-  const auth = await requireCatalogWriteAuth(req);
+  const { searchParams } = new URL(req.url);
+  const type = searchParams.get("type") || "products";
+
+  const requiredPermissions =
+    type === "campaigns"
+      ? ["content:export", "content:read", "content:write"]
+      : ["catalog:export", "catalog:read", "catalog:write"];
+
+  const auth = await requireCatalogAuth(req, requiredPermissions);
   if (!auth.ok) return auth.response;
 
   try {
-    const { searchParams } = new URL(req.url);
-    const type = searchParams.get("type") || "products";
     const stamp = new Date().toISOString().slice(0, 10);
 
     if (type === "products") {
