@@ -7,7 +7,7 @@ import { parseJsonBody, requireCatalogAuth } from "@/app/api/catalog/helpers";
 const VALID_STATUSES = new Set(["进行中", "已完成", "未开始", "已暂停"]);
 
 export async function GET(req: NextRequest) {
-  const auth = await requireCatalogAuth(req, ["content:read", "content:write"]);
+  const auth = await requireCatalogAuth(req, ["content:read", "content:write", "content:*"]);
   if (!auth.ok) return auth.response;
 
   try {
@@ -63,7 +63,7 @@ export async function GET(req: NextRequest) {
 }
 
 export async function POST(req: NextRequest) {
-  const auth = await requireCatalogAuth(req, ["content:write"]);
+  const auth = await requireCatalogAuth(req, ["content:write", "content:*"]);
   if (!auth.ok) return auth.response;
 
   const parsed = await parseJsonBody(req);
@@ -131,7 +131,7 @@ export async function POST(req: NextRequest) {
 }
 
 async function handleUpdate(req: NextRequest) {
-  const auth = await requireCatalogAuth(req, ["content:write"]);
+  const auth = await requireCatalogAuth(req, ["content:write", "content:*"]);
   if (!auth.ok) return auth.response;
 
   const parsed = await parseJsonBody(req);
@@ -254,7 +254,7 @@ export async function PATCH(req: NextRequest) {
 }
 
 export async function DELETE(req: NextRequest) {
-  const auth = await requireCatalogAuth(req, ["content:delete", "content:write"]);
+  const auth = await requireCatalogAuth(req, ["content:delete", "content:write", "content:*"]);
   if (!auth.ok) return auth.response;
 
   try {

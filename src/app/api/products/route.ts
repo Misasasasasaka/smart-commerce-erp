@@ -29,19 +29,19 @@ export async function GET(req: NextRequest) {
 
     // 判断是否显式请求了内部管理视图（非 ON_SALE 状态、仓库/库存预警筛选或 scope=admin）
     const requestsAdminOnlyView =
-      (requestedStatus !== null && requestedStatus !== "ON_SALE") ||
+      requestedStatus !== "ON_SALE" ||
       requestedWarehouse !== "ALL" ||
       requestedStockAlert !== "ALL" ||
       requestedScope === "admin";
 
     if (requestsAdminOnlyView) {
-      const authCheck = await requireCatalogAuth(req, ["catalog:read", "catalog:write"]);
+      const authCheck = await requireCatalogAuth(req, ["catalog:read", "catalog:write", "catalog:*"]);
       if (!authCheck.ok) return authCheck.response;
     }
 
     const adminAuth = requestsAdminOnlyView
       ? { authorized: true as const }
-      : (await tryGetCatalogAuth(req, ["catalog:read", "catalog:write"]))
+      : (await tryGetCatalogAuth(req, ["catalog:read", "catalog:write", "catalog:*"]))
       ? { authorized: true as const }
       : { authorized: false as const };
 
@@ -213,7 +213,7 @@ export async function GET(req: NextRequest) {
 }
 
 export async function POST(req: NextRequest) {
-  const auth = await requireCatalogAuth(req, ["catalog:write"]);
+  const auth = await requireCatalogAuth(req, ["catalog:write", "catalog:*"]);
   if (!auth.ok) return auth.response;
 
   const parsed = await parseJsonBody(req);
@@ -338,7 +338,7 @@ export async function POST(req: NextRequest) {
 }
 
 export async function PUT(req: NextRequest) {
-  const auth = await requireCatalogAuth(req, ["catalog:write"]);
+  const auth = await requireCatalogAuth(req, ["catalog:write", "catalog:*"]);
   if (!auth.ok) return auth.response;
 
   const parsed = await parseJsonBody(req);
@@ -574,7 +574,7 @@ export async function PUT(req: NextRequest) {
 }
 
 export async function PATCH(req: NextRequest) {
-  const auth = await requireCatalogAuth(req, ["catalog:write"]);
+  const auth = await requireCatalogAuth(req, ["catalog:write", "catalog:*"]);
   if (!auth.ok) return auth.response;
 
   const parsed = await parseJsonBody(req);
@@ -748,7 +748,7 @@ export async function PATCH(req: NextRequest) {
 }
 
 export async function DELETE(req: NextRequest) {
-  const auth = await requireCatalogAuth(req, ["catalog:delete", "catalog:write"]);
+  const auth = await requireCatalogAuth(req, ["catalog:delete", "catalog:write", "catalog:*"]);
   if (!auth.ok) return auth.response;
 
   try {

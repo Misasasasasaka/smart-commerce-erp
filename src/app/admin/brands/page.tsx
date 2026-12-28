@@ -19,6 +19,7 @@ import {
   Trash2,
   TrendingUp,
   X,
+  AlertTriangle,
 } from "lucide-react";
 
 interface BrandRow {
@@ -75,6 +76,7 @@ export default function AdminBrandsPage() {
   });
   const [origins, setOrigins] = useState<string[]>([]);
   const [loading, setLoading] = useState(true);
+  const [loadError, setLoadError] = useState<{ status?: number; message: string } | null>(null);
   const [saving, setSaving] = useState(false);
 
   const [viewMode, setViewMode] = useState<"card" | "table">("card");
@@ -115,6 +117,7 @@ export default function AdminBrandsPage() {
     const seq = ++loadSeqRef.current;
 
     setLoading(true);
+    setLoadError(null);
     try {
       const params = new URLSearchParams();
       if (q.trim()) params.set("q", q.trim());
@@ -126,7 +129,9 @@ export default function AdminBrandsPage() {
       const data = await res.json();
       if (seq !== loadSeqRef.current) return;
       if (!res.ok) {
-        showToast("error", data.error || "加载品牌列表失败");
+        const msg = data.error || "加载品牌列表失败";
+        setLoadError({ status: res.status, message: msg });
+        showToast("error", msg);
         return;
       }
       setItems(data.brands || []);
@@ -143,6 +148,7 @@ export default function AdminBrandsPage() {
     } catch (error) {
       if (error instanceof DOMException && error.name === "AbortError") return;
       if (seq !== loadSeqRef.current) return;
+      setLoadError({ message: "网络异常，加载品牌列表失败" });
       showToast("error", "网络异常，加载品牌列表失败");
     } finally {
       if (seq === loadSeqRef.current) {
@@ -428,10 +434,51 @@ export default function AdminBrandsPage() {
           <Loader2 className="w-6 h-6 animate-spin text-[#409eff]" />
           <span>正在加载品牌数据...</span>
         </div>
+      ) : loadError ? (
+        <div className="saas-card py-14 px-4 flex flex-col items-center justify-center gap-3 text-center">
+          <AlertTriangle className="w-8 h-8 text-amber-500" />
+          <div className="text-sm font-medium text-[var(--el-text-color-primary)]">
+            {loadError.status === 401
+              ? "当前未登录或会话已过期"
+              : loadError.status === 403
+              ? "当前账号缺少品牌管理查看权限"
+              : "品牌数据加载失败"}
+          </div>
+          <p className="text-xs text-[var(--el-text-color-secondary)] max-w-md">{loadError.message}</p>
+          <div className="flex flex-wrap items-center justify-center gap-2">
+            {loadError.status === 401 && (
+              <Link
+                href="/login?redirect=/admin/brands"
+                className="px-3.5 py-1.5 rounded-lg text-xs font-medium bg-[#409eff] text-white hover:bg-[#337ecc] transition"
+              >
+                前往安全登录
+              </Link>
+            )}
+            <button
+              onClick={() => load()}
+              className="px-3.5 py-1.5 rounded-lg text-xs font-medium border border-[var(--el-border-color-light)] text-[var(--el-text-color-primary)] hover:bg-[var(--el-fill-color-light)] transition"
+            >
+              重新加载
+            </button>
+          </div>
+        </div>
       ) : items.length === 0 ? (
-        <div className="saas-card py-16 flex flex-col items-center justify-center gap-2 text-[var(--el-text-color-secondary)] text-sm">
+        <div className="saas-card py-16 px-4 flex flex-col items-center justify-center gap-2.5 text-[var(--el-text-color-secondary)] text-sm">
           <Package className="w-8 h-8 opacity-40" />
           <span>暂无符合筛选条件的品牌</span>
+          {(q.trim() || statusFilter !== "ALL" || originFilter !== "ALL" || productFilter !== "ALL") && (
+            <button
+              onClick={() => {
+                setQ("");
+                setStatusFilter("ALL");
+                setOriginFilter("ALL");
+                setProductFilter("ALL");
+              }}
+              className="px-3 py-1.5 rounded-lg text-xs border border-[var(--el-border-color-light)] text-[var(--el-text-color-primary)] hover:bg-[var(--el-fill-color-light)] transition"
+            >
+              重置筛选条件
+            </button>
+          )}
         </div>
       ) : viewMode === "card" ? (
         <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
@@ -613,7 +660,7 @@ export default function AdminBrandsPage() {
       {/* Create / Edit Modal */}
       {modalOpen && (
         <div className="fixed inset-0 z-50 bg-black/50 flex items-center justify-center p-4">
-          <form onSubmit={handleSubmit} className="saas-card max-w-md w-full p-6 space-y-4 shadow-xl">
+          <form onSubmit={handleSubmit} className="saas-card max-w-md w-full max-h-[90vh] overflow-y-auto p-6 space-y-4 shadow-xl">
             <div className="flex items-center justify-between">
               <h3 className="text-base font-bold text-[var(--el-text-color-primary)]">
                 {editingId ? "编辑品牌档案" : "新增合作品牌"}
@@ -724,7 +771,7 @@ export default function AdminBrandsPage() {
       {/* Delete Confirm Modal */}
       {deleteTarget && (
         <div className="fixed inset-0 z-50 bg-black/50 flex items-center justify-center p-4">
-          <div className="saas-card max-w-sm w-full p-6 space-y-4 shadow-xl">
+          <div className="saas-card max-w-sm w-full max-h-[90vh] overflow-y-auto p-6 space-y-4 shadow-xl">
             <h3 className="text-base font-bold text-[var(--el-text-color-primary)]">确认删除品牌？</h3>
             <p className="text-xs text-[var(--el-text-color-regular)] leading-relaxed">
               即将删除品牌 <span className="font-semibold text-[var(--el-text-color-primary)]">【{deleteTarget.name}】</span>。

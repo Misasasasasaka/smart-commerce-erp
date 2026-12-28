@@ -1,5 +1,7 @@
 "use client";
 
+import Link from "next/link";
+
 import React, { useCallback, useEffect, useRef, useState } from "react";
 import {
   AlertCircle,
@@ -15,6 +17,7 @@ import {
   Trash2,
   Wallet,
   X,
+  AlertTriangle,
 } from "lucide-react";
 import { formatCurrency } from "@/lib/format";
 
@@ -89,6 +92,7 @@ export default function AdminMarketingPage() {
   });
   const [reviews, setReviews] = useState<ReviewItem[]>([]);
   const [loading, setLoading] = useState(true);
+  const [loadError, setLoadError] = useState<{ status?: number; message: string } | null>(null);
   const [saving, setSaving] = useState(false);
 
   const [q, setQ] = useState("");
@@ -127,6 +131,7 @@ export default function AdminMarketingPage() {
     const seq = ++loadSeqRef.current;
 
     setLoading(true);
+    setLoadError(null);
     try {
       const params = new URLSearchParams();
       if (q.trim()) params.set("q", q.trim());
@@ -136,7 +141,9 @@ export default function AdminMarketingPage() {
       const data = await res.json();
       if (seq !== loadSeqRef.current) return;
       if (!res.ok) {
-        showToast("error", data.error || "加载营销活动失败");
+        const msg = data.error || "加载营销活动失败";
+        setLoadError({ status: res.status, message: msg });
+        showToast("error", msg);
         return;
       }
       setCampaigns(data.campaigns || []);
@@ -144,6 +151,7 @@ export default function AdminMarketingPage() {
     } catch (error) {
       if (error instanceof DOMException && error.name === "AbortError") return;
       if (seq !== loadSeqRef.current) return;
+      setLoadError({ message: "网络异常，加载营销活动失败" });
       showToast("error", "网络异常，加载营销活动失败");
     } finally {
       if (seq === loadSeqRef.current) {
@@ -440,10 +448,49 @@ export default function AdminMarketingPage() {
               <Loader2 className="w-6 h-6 animate-spin text-[#409eff]" />
               <span>正在加载营销活动...</span>
             </div>
+          ) : loadError ? (
+            <div className="py-14 px-4 flex flex-col items-center justify-center gap-3 text-center">
+              <AlertTriangle className="w-8 h-8 text-amber-500" />
+              <div className="text-sm font-medium text-[var(--el-text-color-primary)]">
+                {loadError.status === 401
+                  ? "当前未登录或会话已过期"
+                  : loadError.status === 403
+                  ? "当前账号缺少营销活动查看权限"
+                  : "营销活动加载失败"}
+              </div>
+              <p className="text-xs text-[var(--el-text-color-secondary)] max-w-md">{loadError.message}</p>
+              <div className="flex flex-wrap items-center justify-center gap-2">
+                {loadError.status === 401 && (
+                  <Link
+                    href="/login?redirect=/admin/marketing"
+                    className="px-3.5 py-1.5 rounded-lg text-xs font-medium bg-[#409eff] text-white hover:bg-[#337ecc] transition"
+                  >
+                    前往安全登录
+                  </Link>
+                )}
+                <button
+                  onClick={() => loadCampaigns()}
+                  className="px-3.5 py-1.5 rounded-lg text-xs font-medium border border-[var(--el-border-color-light)] text-[var(--el-text-color-primary)] hover:bg-[var(--el-fill-color-light)] transition"
+                >
+                  重新加载
+                </button>
+              </div>
+            </div>
           ) : campaigns.length === 0 ? (
-            <div className="py-16 flex flex-col items-center justify-center gap-2 text-[var(--el-text-color-secondary)] text-sm">
+            <div className="py-16 px-4 flex flex-col items-center justify-center gap-2.5 text-[var(--el-text-color-secondary)] text-sm">
               <Megaphone className="w-8 h-8 opacity-40" />
               <span>暂无符合条件的营销活动</span>
+              {(q.trim() || statusFilter !== "ALL") && (
+                <button
+                  onClick={() => {
+                    setQ("");
+                    setStatusFilter("ALL");
+                  }}
+                  className="px-3 py-1.5 rounded-lg text-xs border border-[var(--el-border-color-light)] text-[var(--el-text-color-primary)] hover:bg-[var(--el-fill-color-light)] transition"
+                >
+                  重置筛选条件
+                </button>
+              )}
             </div>
           ) : (
             <div className="space-y-3">
@@ -592,7 +639,7 @@ export default function AdminMarketingPage() {
       {/* Create / Edit Modal */}
       {modalOpen && (
         <div className="fixed inset-0 z-50 bg-black/50 flex items-center justify-center p-4">
-          <form onSubmit={handleSubmit} className="saas-card max-w-md w-full p-6 space-y-4 shadow-xl">
+          <form onSubmit={handleSubmit} className="saas-card max-w-md w-full max-h-[90vh] overflow-y-auto p-6 space-y-4 shadow-xl">
             <div className="flex items-center justify-between">
               <h3 className="text-base font-bold text-[var(--el-text-color-primary)]">
                 {editingId ? "编辑营销活动" : "新增营销活动"}
@@ -697,7 +744,7 @@ export default function AdminMarketingPage() {
       {/* Delete Confirm Modal */}
       {deleteTarget && (
         <div className="fixed inset-0 z-50 bg-black/50 flex items-center justify-center p-4">
-          <div className="saas-card max-w-sm w-full p-6 space-y-4 shadow-xl">
+          <div className="saas-card max-w-sm w-full max-h-[90vh] overflow-y-auto p-6 space-y-4 shadow-xl">
             <h3 className="text-base font-bold text-[var(--el-text-color-primary)]">确认删除营销活动？</h3>
             <p className="text-xs text-[var(--el-text-color-regular)] leading-relaxed">
               即将删除营销活动 <span className="font-semibold text-[var(--el-text-color-primary)]">【{deleteTarget.name}】</span>，删除后不可恢复。

@@ -12,7 +12,7 @@ function generateCategoryCode(): string {
 }
 
 export async function GET(req: NextRequest) {
-  const auth = await requireCatalogAuth(req, ["catalog:read", "catalog:write"]);
+  const auth = await requireCatalogAuth(req, ["catalog:read", "catalog:write", "catalog:*"]);
   if (!auth.ok) return auth.response;
 
   try {
@@ -81,7 +81,7 @@ export async function GET(req: NextRequest) {
 }
 
 export async function POST(req: NextRequest) {
-  const auth = await requireCatalogAuth(req, ["catalog:write"]);
+  const auth = await requireCatalogAuth(req, ["catalog:write", "catalog:*"]);
   if (!auth.ok) return auth.response;
 
   const parsed = await parseJsonBody(req);
@@ -150,7 +150,7 @@ export async function POST(req: NextRequest) {
 }
 
 async function handleUpdate(req: NextRequest) {
-  const auth = await requireCatalogAuth(req, ["catalog:write"]);
+  const auth = await requireCatalogAuth(req, ["catalog:write", "catalog:*"]);
   if (!auth.ok) return auth.response;
 
   const parsed = await parseJsonBody(req);
@@ -259,7 +259,7 @@ export async function PATCH(req: NextRequest) {
 }
 
 export async function DELETE(req: NextRequest) {
-  const auth = await requireCatalogAuth(req, ["catalog:delete", "catalog:write"]);
+  const auth = await requireCatalogAuth(req, ["catalog:delete", "catalog:write", "catalog:*"]);
   if (!auth.ok) return auth.response;
 
   try {
