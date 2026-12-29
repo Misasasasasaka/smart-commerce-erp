@@ -172,6 +172,7 @@ export default function AdminOrdersPage() {
   const [batchResult, setBatchResult] = useState<BatchResultState | null>(null);
 
   const submittingRef = useRef(false);
+  const batchMutationPendingRef = useRef(false);
   const loadRequestTokenRef = useRef(0);
   const toastTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const selectAllCheckboxRef = useRef<HTMLInputElement>(null);
@@ -420,6 +421,9 @@ export default function AdminOrdersPage() {
 
   const openDetail = useCallback(
     async (orderId: string, options?: { allowDuringSubmit?: boolean }) => {
+      if (batchMutationPendingRef.current) {
+        return;
+      }
       if (submittingRef.current && !options?.allowDuringSubmit) {
         return;
       }
@@ -475,9 +479,7 @@ export default function AdminOrdersPage() {
 
   const handleInspectOrderFromBatchResult = useCallback(
     (orderId: string) => {
-      batchResultOpenRef.current = false;
-      setBatchResult(null);
-      void openDetail(orderId);
+      void openDetail(orderId, { allowDuringSubmit: true });
     },
     [openDetail]
   );
@@ -537,6 +539,7 @@ export default function AdminOrdersPage() {
     }
 
     closeDetail();
+    batchMutationPendingRef.current = true;
     submittingRef.current = true;
     setSubmitting(true);
     setActiveBatchAction(next);
@@ -561,6 +564,10 @@ export default function AdminOrdersPage() {
       } catch {
         rawData = null;
       }
+
+      // PATCH 变更已完成，释放 mutation 门禁；后续 post-PATCH 列表刷新期间仍保持 submitting 锁，
+      // 仅允许结果弹窗内授权的订单号跳转详情，行内详情按钮与筛选控件继续禁用。
+      batchMutationPendingRef.current = false;
 
       if (!res.ok) {
         const serverError =
@@ -641,6 +648,7 @@ export default function AdminOrdersPage() {
 
       await latestLoadRef.current();
     } catch {
+      batchMutationPendingRef.current = false;
       const netError = "网络异常，批量操作请求失败，请检查网络后重试";
       showToast("error", netError);
       openBatchResultModal({
@@ -656,6 +664,7 @@ export default function AdminOrdersPage() {
         requestError: netError,
       });
     } finally {
+      batchMutationPendingRef.current = false;
       submittingRef.current = false;
       setSubmitting(false);
       setActiveBatchAction(null);
