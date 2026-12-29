@@ -301,11 +301,7 @@ export function AdminShell({ children }: { children: React.ReactNode }) {
         }
       } catch {
         if (reqSeq !== sessionReqSeqRef.current || controller.signal.aborted) return;
-        if (failClosedBeforeFetch) {
-          resetSessionFailClosed("unauthenticated");
-        } else {
-          setPendingAfterSalesCount(0);
-        }
+        resetSessionFailClosed("unauthenticated");
       }
     },
     [pathname, router, resetSessionFailClosed]
