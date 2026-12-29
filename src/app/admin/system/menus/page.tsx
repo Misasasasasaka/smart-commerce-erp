@@ -38,11 +38,15 @@ function filterMenuTree(
   for (const item of items) {
     const isDir = Boolean(item.children?.length);
     const filteredChildren = item.children ? filterMenuTree(item.children, keyword, nodeType) : [];
+    const permMatch = (item.requiredPermissions || []).some((perm) =>
+      perm.toLowerCase().includes(kw)
+    );
     const selfTextMatch =
       !kw ||
       item.label.toLowerCase().includes(kw) ||
       item.id.toLowerCase().includes(kw) ||
-      (item.href || "").toLowerCase().includes(kw);
+      (item.href || "").toLowerCase().includes(kw) ||
+      permMatch;
 
     const selfTypeMatch =
       nodeType === "ALL" || (nodeType === "DIR" && isDir) || (nodeType === "PAGE" && !isDir);
@@ -50,7 +54,12 @@ function filterMenuTree(
     if ((selfTextMatch && selfTypeMatch) || filteredChildren.length > 0) {
       result.push({
         ...item,
-        children: filteredChildren.length > 0 ? filteredChildren : item.children && selfTextMatch && nodeType === "ALL" ? item.children : undefined,
+        children:
+          filteredChildren.length > 0
+            ? filteredChildren
+            : item.children && selfTextMatch && nodeType === "ALL"
+              ? item.children
+              : undefined,
       });
     }
   }
@@ -154,7 +163,7 @@ export default function AdminSystemMenusPage() {
   return (
     <div className="space-y-4">
       {/* KPI */}
-      <div className="grid grid-cols-3 gap-3">
+      <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
         <div className="saas-card p-4">
           <div className="text-xs" style={{ color: "var(--el-text-color-secondary)" }}>
             菜单节点总数
@@ -186,7 +195,7 @@ export default function AdminSystemMenusPage() {
                 菜单与路由结构管理
               </h2>
               <p className="text-xs" style={{ color: "var(--el-text-color-secondary)" }}>
-                支持树形展开/折叠、按名称或路径检索菜单节点，以及一键跳转预览
+                支持树形展开/折叠、按名称/路径/权限标识检索菜单节点，以及一键跳转预览
               </p>
             </div>
           </div>
@@ -227,7 +236,7 @@ export default function AdminSystemMenusPage() {
             <input
               value={search}
               onChange={(e) => setSearch(e.target.value)}
-              placeholder="搜索菜单名称、节点 ID 或路由路径（如 /admin/system）..."
+              placeholder="搜索菜单名称、节点 ID、路由路径或权限标识..."
               className="w-full pl-9 pr-3 py-2 text-xs rounded-lg border focus:outline-none focus:border-[#409eff]"
               style={{
                 backgroundColor: "var(--el-fill-color-light)",
@@ -283,19 +292,21 @@ export default function AdminSystemMenusPage() {
                 <th className="p-3">节点标识</th>
                 <th className="p-3">节点类型</th>
                 <th className="p-3">路由路径</th>
+                <th className="p-3">权限要求</th>
                 <th className="p-3">快速操作</th>
               </tr>
             </thead>
             <tbody className="divide-y" style={{ borderColor: "var(--el-border-color-light)" }}>
               {visibleRows.length === 0 ? (
                 <tr>
-                  <td colSpan={5} className="p-8 text-center text-xs" style={{ color: "var(--el-text-color-secondary)" }}>
+                  <td colSpan={6} className="p-8 text-center text-xs" style={{ color: "var(--el-text-color-secondary)" }}>
                     未找到匹配的菜单节点
                   </td>
                 </tr>
               ) : (
                 visibleRows.map(({ item, depth, isDir, childCount }) => {
                   const isOpen = Boolean(search.trim()) || nodeType === "PAGE" || Boolean(expanded[item.id]);
+                  const hasDynamicBadge = item.id === "after-sales";
                   return (
                     <tr
                       key={item.id}
@@ -343,9 +354,9 @@ export default function AdminSystemMenusPage() {
                               ({childCount})
                             </span>
                           )}
-                          {item.badge && (
-                            <span className="px-1.5 py-0.2 rounded-full bg-rose-500 text-white text-[10px]">
-                              {item.badge}
+                          {hasDynamicBadge && (
+                            <span className="px-1.5 py-0.5 rounded-full bg-rose-500/10 text-rose-500 border border-rose-500/25 text-[10px] font-medium">
+                              动态角标
                             </span>
                           )}
                         </div>
@@ -369,6 +380,30 @@ export default function AdminSystemMenusPage() {
 
                       <td className="p-3 font-mono text-xs" style={{ color: "var(--el-text-color-regular)" }}>
                         {item.href || "-"}
+                      </td>
+
+                      <td className="p-3 text-xs">
+                        {isDir ? (
+                          <span style={{ color: "var(--el-text-color-secondary)" }}>随子菜单联动</span>
+                        ) : item.requiredPermissions && item.requiredPermissions.length > 0 ? (
+                          <div className="flex flex-wrap gap-1">
+                            {item.requiredPermissions.map((perm) => (
+                              <span
+                                key={perm}
+                                className="px-1.5 py-0.5 rounded border font-mono text-[11px]"
+                                style={{
+                                  backgroundColor: "var(--el-fill-color-light)",
+                                  borderColor: "var(--el-border-color-light)",
+                                  color: "var(--el-text-color-regular)",
+                                }}
+                              >
+                                {perm}
+                              </span>
+                            ))}
+                          </div>
+                        ) : (
+                          <span style={{ color: "var(--el-text-color-secondary)" }}>公开入口</span>
+                        )}
                       </td>
 
                       <td className="p-3 text-xs">
