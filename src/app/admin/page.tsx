@@ -19,7 +19,7 @@ import {
 } from "lucide-react";
 import { AiAssistantCard } from "@/components/admin/AiAssistantCard";
 import { ComboBarLineChart, DonutChart } from "@/components/admin/MiniCharts";
-import { formatCurrency, formatDateTime } from "@/lib/format";
+import { formatCurrency, formatDateTime, formatRelativeTime } from "@/lib/format";
 
 type TimeRange = "7d" | "month" | "6m";
 type PendingTab = "all" | "procurement" | "sales" | "afterSale" | "inventory";
@@ -96,6 +96,7 @@ interface DashboardData {
     title: string;
     detail: string;
     timeLabel: string;
+    createdAt?: string;
   }>;
 }
 
@@ -146,6 +147,8 @@ export default function AdminDashboardPage() {
   const [loading, setLoading] = useState(true);
   const [refreshing, setRefreshing] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
+  // 仅在客户端挂载后初始化并按 30s 轻量刷新相对时间，避免 SSR 水合不一致
+  const [nowMs, setNowMs] = useState<number | null>(null);
 
   // 防止快速切换时间范围时旧请求晚于新请求返回并覆盖状态
   const requestIdRef = useRef(0);
@@ -191,6 +194,14 @@ export default function AdminDashboardPage() {
       abortControllerRef.current?.abort();
     };
   }, [range, loadDashboard]);
+
+  useEffect(() => {
+    setNowMs(Date.now());
+    const timer = window.setInterval(() => {
+      setNowMs(Date.now());
+    }, 30_000);
+    return () => window.clearInterval(timer);
+  }, []);
 
   const openAi = () => window.dispatchEvent(new CustomEvent("open-ai-assistant"));
 
@@ -569,7 +580,8 @@ export default function AdminDashboardPage() {
                       </div>
                     </div>
                     <span className="text-[11px] text-[var(--el-text-color-secondary)] shrink-0">
-                      {act.timeLabel}
+                      {(act.createdAt && nowMs !== null ? formatRelativeTime(act.createdAt, nowMs) : "") ||
+                        act.timeLabel}
                     </span>
                   </div>
                 ))}
