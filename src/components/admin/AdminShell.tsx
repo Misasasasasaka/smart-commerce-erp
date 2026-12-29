@@ -61,7 +61,26 @@ type SessionStatus = "loading" | "authenticated" | "unauthenticated";
 
 const SIDEBAR_GROUPS_STORAGE_PREFIX = "sc_admin_sidebar_groups_";
 const SIDEBAR_COLLAPSE_STORAGE_PREFIX = "sc_admin_sidebar_collapse_";
+const FOCUS_RECHECK_COOLDOWN_MS = 1500;
 const VALID_GROUP_IDS = new Set<string>(collectAdminMenuGroupIds(ADMIN_MENU_TREE));
+
+function areStringArraysEqual(a: string[], b: string[]): boolean {
+  if (a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i += 1) {
+    if (a[i] !== b[i]) return false;
+  }
+  return true;
+}
+
+function isSameSessionUser(a: SessionUser | null, b: SessionUser): boolean {
+  if (!a) return false;
+  return (
+    a.id === b.id &&
+    a.username === b.username &&
+    a.nickname === b.nickname &&
+    a.role === b.role
+  );
+}
 
 function createDefaultOpenGroups(): Record<string, boolean> {
   const result: Record<string, boolean> = {};
@@ -217,6 +236,9 @@ export function AdminShell({ children }: { children: React.ReactNode }) {
   const dropdownRef = useRef<HTMLDivElement>(null);
   const sessionReqSeqRef = useRef(0);
   const sessionAbortRef = useRef<AbortController | null>(null);
+  const sessionInFlightRef = useRef(false);
+  const lastSessionCheckAtRef = useRef(0);
+  const isLoggingOutRef = useRef(false);
   const activeSessionUserIdRef = useRef<string | null>(null);
   const afterSalesReqSeqRef = useRef(0);
   const afterSalesAbortRef = useRef<AbortController | null>(null);
@@ -251,10 +273,14 @@ export function AdminShell({ children }: { children: React.ReactNode }) {
       failClosedBeforeFetch?: boolean;
       redirectOnUnauth?: boolean;
     } = {}) => {
+      if (isLoggingOutRef.current) return;
+
       sessionAbortRef.current?.abort();
       const controller = new AbortController();
       sessionAbortRef.current = controller;
       const reqSeq = ++sessionReqSeqRef.current;
+      sessionInFlightRef.current = true;
+      lastSessionCheckAtRef.current = Date.now();
 
       if (failClosedBeforeFetch) {
         resetSessionFailClosed("loading");
@@ -265,7 +291,9 @@ export function AdminShell({ children }: { children: React.ReactNode }) {
           cache: "no-store",
           signal: controller.signal,
         });
-        if (reqSeq !== sessionReqSeqRef.current || controller.signal.aborted) return;
+        if (isLoggingOutRef.current || reqSeq !== sessionReqSeqRef.current || controller.signal.aborted) {
+          return;
+        }
 
         if (res.status === 401 || res.status === 403) {
           resetSessionFailClosed("unauthenticated");
@@ -276,7 +304,9 @@ export function AdminShell({ children }: { children: React.ReactNode }) {
         }
 
         const data = await res.json().catch(() => null);
-        if (reqSeq !== sessionReqSeqRef.current || controller.signal.aborted) return;
+        if (isLoggingOutRef.current || reqSeq !== sessionReqSeqRef.current || controller.signal.aborted) {
+          return;
+        }
 
         if (
           res.ok &&
@@ -291,17 +321,27 @@ export function AdminShell({ children }: { children: React.ReactNode }) {
             afterSalesAbortRef.current?.abort();
             afterSalesReqSeqRef.current += 1;
             setPendingAfterSalesCount(0);
+            setAccountMenuOpen(false);
+            setHydratedSidebarUserId(null);
           }
           activeSessionUserIdRef.current = nextUser.id;
-          setSessionUser(nextUser);
-          setSessionPermissions(nextPermissions);
+          setSessionUser((prev) => (isSameSessionUser(prev, nextUser) ? prev : nextUser));
+          setSessionPermissions((prev) =>
+            areStringArraysEqual(prev, nextPermissions) ? prev : nextPermissions
+          );
           setSessionStatus("authenticated");
         } else {
           resetSessionFailClosed("unauthenticated");
         }
       } catch {
-        if (reqSeq !== sessionReqSeqRef.current || controller.signal.aborted) return;
+        if (isLoggingOutRef.current || reqSeq !== sessionReqSeqRef.current || controller.signal.aborted) {
+          return;
+        }
         resetSessionFailClosed("unauthenticated");
+      } finally {
+        if (reqSeq === sessionReqSeqRef.current) {
+          sessionInFlightRef.current = false;
+        }
       }
     },
     [pathname, router, resetSessionFailClosed]
@@ -316,14 +356,32 @@ export function AdminShell({ children }: { children: React.ReactNode }) {
   }, [fetchSession]);
 
   // 监听同页登出/登录换号（SystemAuthPanel 派发的 auth-session-changed）：
-  // 立即 fail-closed 清空旧用户状态并取消旧请求，再拉取最新真实 session
+  // 立即 fail-closed 清空旧用户状态并取消旧请求，再拉取最新真实 session；忽略自身注销派发
   useEffect(() => {
     const handleAuthSessionChanged = () => {
+      if (isLoggingOutRef.current) return;
       setAccountMenuOpen(false);
       void fetchSession({ failClosedBeforeFetch: true, redirectOnUnauth: false });
     };
     window.addEventListener("auth-session-changed", handleAuthSessionChanged);
     return () => window.removeEventListener("auth-session-changed", handleAuthSessionChanged);
+  }, [fetchSession]);
+
+  // 跨标签页切换/返回焦点时低频去重回检会话，防止跨 Tab 换号或登出后残留旧账号菜单/标签/角标
+  useEffect(() => {
+    const handleWindowResume = () => {
+      if (isLoggingOutRef.current) return;
+      if (typeof document !== "undefined" && document.visibilityState === "hidden") return;
+      if (sessionInFlightRef.current) return;
+      if (Date.now() - lastSessionCheckAtRef.current < FOCUS_RECHECK_COOLDOWN_MS) return;
+      void fetchSession({ failClosedBeforeFetch: false, redirectOnUnauth: true });
+    };
+    window.addEventListener("focus", handleWindowResume);
+    document.addEventListener("visibilitychange", handleWindowResume);
+    return () => {
+      window.removeEventListener("focus", handleWindowResume);
+      document.removeEventListener("visibilitychange", handleWindowResume);
+    };
   }, [fetchSession]);
 
   const isAuthenticated = sessionStatus === "authenticated" && Boolean(sessionUser);
@@ -508,12 +566,19 @@ export function AdminShell({ children }: { children: React.ReactNode }) {
   }
 
   async function handleLogout() {
+    if (isLoggingOutRef.current) return;
+    isLoggingOutRef.current = true;
     setAccountMenuOpen(false);
     sessionAbortRef.current?.abort();
     sessionReqSeqRef.current += 1;
+    sessionInFlightRef.current = false;
     resetSessionFailClosed("unauthenticated");
     try {
-      await fetch("/api/auth/session", { method: "DELETE" });
+      const res = await fetch("/api/auth/session", { method: "DELETE" });
+      if (res.ok) {
+        resetSessionFailClosed("unauthenticated");
+        window.dispatchEvent(new CustomEvent("auth-session-changed"));
+      }
     } catch {
       // ignore network error and redirect to login
     }
