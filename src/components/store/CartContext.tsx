@@ -286,6 +286,37 @@ export function loadCartItemsForScope(
   }
 }
 
+export function updateScopeCheckoutLocks(
+  prev: Record<string, string[]>,
+  scopeKey: string,
+  lockToken: string,
+  locked: boolean
+): Record<string, string[]> {
+  const existing = prev[scopeKey] || [];
+  if (locked) {
+    if (existing.includes(lockToken)) {
+      return prev;
+    }
+    return {
+      ...prev,
+      [scopeKey]: [...existing, lockToken],
+    };
+  }
+  if (!existing.includes(lockToken)) {
+    return prev;
+  }
+  const remaining = existing.filter((token) => token !== lockToken);
+  if (remaining.length === 0) {
+    const next = { ...prev };
+    delete next[scopeKey];
+    return next;
+  }
+  return {
+    ...prev,
+    [scopeKey]: remaining,
+  };
+}
+
 const CartContext = createContext<CartContextValue | null>(null);
 
 export function CartProvider({ children }: { children: React.ReactNode }) {
@@ -299,7 +330,7 @@ export function CartProvider({ children }: { children: React.ReactNode }) {
     dirty: false,
   });
   const [drawerOpen, setDrawerOpen] = useState(false);
-  const [checkoutLocked, setCheckoutLockedState] = useState(false);
+  const [checkoutLocksByScope, setCheckoutLocksByScope] = useState<Record<string, string[]>>({});
   const [toastMessage, setToastMessage] = useState<string | null>(null);
 
   const cartStateRef = useRef<ScopedCartState>(cartState);
@@ -313,7 +344,6 @@ export function CartProvider({ children }: { children: React.ReactNode }) {
   const sessionAbortRef = useRef<AbortController | null>(null);
   const inFlightSyncRef = useRef(false);
   const lastSyncStartedAtRef = useRef(0);
-  const checkoutLockOwnerRef = useRef<{ scopeKey: string; scopeVersion: number } | null>(null);
   const pendingReconciliationsRef = useRef<
     Map<string, Array<{ productId: string; quantity: number }>>
   >(new Map());
@@ -331,45 +361,37 @@ export function CartProvider({ children }: { children: React.ReactNode }) {
   const currentScopeKey = getScopeStorageKey(cartState.scope);
   const hydrated = cartState.scope.kind !== "unknown";
 
-  const resetCheckoutLock = useCallback(() => {
-    checkoutLockOwnerRef.current = null;
-    setCheckoutLockedState(false);
-  }, []);
+  // 按原始 scopeKey 保留在途 checkout 锁归属：
+  // 临时进入 unknown 或切换账号时绝不清除原账号锁；恢复同一账号时自动重新生效直到原请求 finally 释放，
+  // 切换到其他账号时互不影响，防止导航重挂载后以新幂等键重复下单。
+  const checkoutLocked = useMemo(() => {
+    if (!currentScopeKey) return false;
+    return (checkoutLocksByScope[currentScopeKey]?.length ?? 0) > 0;
+  }, [checkoutLocksByScope, currentScopeKey]);
 
   const setCheckoutLocked = useCallback(
     (locked: boolean) => {
+      if (!currentScopeKey) return;
+      const lockToken = `${currentScopeKey}#${currentScopeVersion}`;
       if (locked) {
         const latest = cartStateRef.current;
-        if (
-          !currentScopeKey ||
-          latest.scope.kind === "unknown" ||
-          latest.scopeVersion !== currentScopeVersion
-        ) {
+        if (latest.scope.kind === "unknown" || latest.scopeVersion !== currentScopeVersion) {
           return;
         }
-        checkoutLockOwnerRef.current = {
-          scopeKey: currentScopeKey,
-          scopeVersion: currentScopeVersion,
-        };
-        setCheckoutLockedState(true);
+        setCheckoutLocksByScope((prev) =>
+          updateScopeCheckoutLocks(prev, currentScopeKey, lockToken, true)
+        );
         return;
       }
-      // 防止旧作用域 checkout 结束时的 finally 误解锁新作用域正在进行的 checkout
-      const owner = checkoutLockOwnerRef.current;
-      if (
-        owner !== null &&
-        (owner.scopeKey !== currentScopeKey || owner.scopeVersion !== currentScopeVersion)
-      ) {
-        return;
-      }
-      checkoutLockOwnerRef.current = null;
-      setCheckoutLockedState(false);
+      // 仅释放属于原始作用域与版本的在途锁，绝不误解锁其他账号或同一账号的新锁
+      setCheckoutLocksByScope((prev) =>
+        updateScopeCheckoutLocks(prev, currentScopeKey, lockToken, false)
+      );
     },
     [currentScopeKey, currentScopeVersion]
   );
 
   const invalidateToUnknownScope = useCallback(() => {
-    resetCheckoutLock();
     setDrawerOpen(false);
     setCartState((prev) => {
       if (prev.scope.kind === "unknown" && prev.items.length === 0 && !prev.dirty) {
@@ -384,7 +406,7 @@ export function CartProvider({ children }: { children: React.ReactNode }) {
       cartStateRef.current = next;
       return next;
     });
-  }, [resetCheckoutLock]);
+  }, []);
 
   const applyResolvedScope = useCallback(
     (nextScope: CartScope) => {
@@ -416,7 +438,6 @@ export function CartProvider({ children }: { children: React.ReactNode }) {
       }
 
       if (prev.scope.kind !== "unknown") {
-        resetCheckoutLock();
         setDrawerOpen(false);
       }
 
@@ -434,7 +455,7 @@ export function CartProvider({ children }: { children: React.ReactNode }) {
         return next;
       });
     },
-    [invalidateToUnknownScope, resetCheckoutLock]
+    [invalidateToUnknownScope]
   );
 
   const syncAuthSession = useCallback(
