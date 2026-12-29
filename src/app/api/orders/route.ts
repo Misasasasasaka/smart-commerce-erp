@@ -31,6 +31,86 @@ const STATUS_ZH: Record<string, string> = {
   CLOSED: "已关闭",
 };
 
+type OrderBatchSkipCode =
+  | "INVALID_TRANSITION"
+  | "PENDING_AFTERSALE"
+  | "FULLY_REFUNDED"
+  | "MISSING_STOCK_EVIDENCE"
+  | "CONFLICT"
+  | "NOT_FOUND";
+
+interface BatchSkippedItem {
+  id: string;
+  orderNo: string;
+  reason: string;
+  currentStatus: OrderStatus | null;
+  skipCode: OrderBatchSkipCode;
+  suggestedAction: string;
+}
+
+function getInvalidTransitionSuggestion(current: OrderStatus, target: OrderStatus): string {
+  if (current === target) {
+    switch (current) {
+      case "PENDING_AUDIT":
+        return "订单已处于待审核状态，无需重复操作";
+      case "PENDING_CONFIRM":
+        return "订单已处于待确认状态，无需重复操作";
+      case "PENDING_SHIP":
+        return "订单已处于待发货状态，无需重复审核";
+      case "PARTIAL_SHIPPED":
+        return "订单已处于部分发货状态，无需重复操作";
+      case "COMPLETED":
+        return "已完成订单无需重复发货";
+      case "CLOSED":
+        return "订单已关闭，无需重复关闭";
+    }
+  }
+
+  if (current === "PENDING_AUDIT") {
+    if (target === "COMPLETED" || target === "PARTIAL_SHIPPED") {
+      return "待审订单请先审核通过（转为待发货）后再发货";
+    }
+  }
+
+  if (current === "PENDING_CONFIRM") {
+    if (target === "COMPLETED" || target === "PARTIAL_SHIPPED") {
+      return "待确认订单请先确认（转为待发货）后再发货";
+    }
+    if (target === "PENDING_AUDIT") {
+      return "待确认订单无法退回待审核，请直接确认或关闭订单";
+    }
+  }
+
+  if (current === "PENDING_SHIP") {
+    if (target === "PENDING_AUDIT" || target === "PENDING_CONFIRM") {
+      return "待发货订单已完成审核，无需退回，可直接安排发货或关闭";
+    }
+  }
+
+  if (current === "PARTIAL_SHIPPED") {
+    if (target === "CLOSED") {
+      return "部分发货订单不支持直接关闭，请先完成剩余发货或前往售后管理处理";
+    }
+    return "部分发货订单无法退回前置状态，请继续完成剩余发货";
+  }
+
+  if (current === "COMPLETED") {
+    if (target === "CLOSED") {
+      return "已完成订单不支持直接关闭，如需退款请前往售后管理处理";
+    }
+    if (target === "PARTIAL_SHIPPED") {
+      return "已完成订单无需重复发货";
+    }
+    return "已完成订单已履约结束，无法退回前置状态";
+  }
+
+  if (current === "CLOSED") {
+    return "已关闭订单不可再次流转，无需执行此操作";
+  }
+
+  return `请先将「${STATUS_ZH[current] || current}」订单流转至合法前置状态后再操作`;
+}
+
 function isValidStatus(s: unknown): s is OrderStatus {
   return typeof s === "string" && (VALID_ORDER_STATUSES as readonly string[]).includes(s);
 }
@@ -470,12 +550,22 @@ export async function PATCH(req: NextRequest) {
       return NextResponse.json({ error: "无效的目标订单状态" }, { status: 400 });
     }
 
-    const targetIds: string[] = Array.isArray(ids) && ids.length > 0 ? ids : id ? [id] : [];
+    const isBatch = Array.isArray(ids) && ids.length > 0;
+    const targetIds: string[] = isBatch
+      ? Array.from(
+          new Set(
+            ids
+              .filter((item): item is string => typeof item === "string")
+              .map((item) => item.trim())
+              .filter(Boolean)
+          )
+        )
+      : typeof id === "string" && id.trim()
+        ? [id.trim()]
+        : [];
     if (targetIds.length === 0) {
       return NextResponse.json({ error: "缺少订单 ID" }, { status: 400 });
     }
-
-    const isBatch = Array.isArray(ids) && ids.length > 0;
 
     const result = await prisma.$transaction(async (tx) => {
       const orders = await tx.order.findMany({
@@ -494,7 +584,7 @@ export async function PATCH(req: NextRequest) {
         return {
           notFound: true as const,
           updated: [],
-          skipped: [] as Array<{ id: string; orderNo: string; reason: string }>,
+          skipped: [] as BatchSkippedItem[],
         };
       }
 
@@ -504,7 +594,23 @@ export async function PATCH(req: NextRequest) {
         status: string;
         shippedItems?: RemainingShipItem[];
       }> = [];
-      const skipped: Array<{ id: string; orderNo: string; reason: string }> = [];
+      const skipped: BatchSkippedItem[] = [];
+
+      if (isBatch) {
+        const foundIds = new Set(orders.map((o) => o.id));
+        for (const reqId of targetIds) {
+          if (!foundIds.has(reqId)) {
+            skipped.push({
+              id: reqId,
+              orderNo: "",
+              reason: `订单 ${reqId} 不存在或已被删除`,
+              currentStatus: null,
+              skipCode: "NOT_FOUND",
+              suggestedAction: "该订单不存在或已被删除，请刷新订单列表后重试",
+            });
+          }
+        }
+      }
 
       for (const order of orders) {
         const current = order.status as OrderStatus;
@@ -526,13 +632,27 @@ export async function PATCH(req: NextRequest) {
           if (isFullyRefunded) {
             const reason = `订单 ${order.orderNo} 已全额退款，禁止补录发货物流`;
             if (!isBatch) throw new Error(`INVALID_TRANSITION:${reason}`);
-            skipped.push({ id: order.id, orderNo: order.orderNo, reason });
+            skipped.push({
+              id: order.id,
+              orderNo: order.orderNo,
+              reason,
+              currentStatus: current,
+              skipCode: "FULLY_REFUNDED",
+              suggestedAction: "订单已全额退款，无需补录物流单号",
+            });
             continue;
           }
           if (order.trackingNo) {
             const reason = `订单 ${order.orderNo} 已录入物流单号（${order.trackingNo}），禁止重复发货或覆盖`;
             if (!isBatch) throw new Error(`CONFLICT:${reason}`);
-            skipped.push({ id: order.id, orderNo: order.orderNo, reason });
+            skipped.push({
+              id: order.id,
+              orderNo: order.orderNo,
+              reason,
+              currentStatus: current,
+              skipCode: "CONFLICT",
+              suggestedAction: "订单已录入物流单号，无需重复补录或覆盖",
+            });
             continue;
           }
           const finalCarrier = carrier?.trim() || order.carrier || "顺丰速运";
@@ -547,7 +667,14 @@ export async function PATCH(req: NextRequest) {
           if (lock.count === 0) {
             const reason = `订单 ${order.orderNo} 物流单号已被其他操作更新，请刷新重试`;
             if (!isBatch) throw new Error(`CONFLICT:${reason}`);
-            skipped.push({ id: order.id, orderNo: order.orderNo, reason });
+            skipped.push({
+              id: order.id,
+              orderNo: order.orderNo,
+              reason,
+              currentStatus: current,
+              skipCode: "CONFLICT",
+              suggestedAction: "订单物流已被其他操作更新，请刷新订单列表后重试",
+            });
             continue;
           }
 
@@ -571,7 +698,14 @@ export async function PATCH(req: NextRequest) {
           if (!isBatch) {
             throw new Error(`INVALID_TRANSITION:${reason}`);
           }
-          skipped.push({ id: order.id, orderNo: order.orderNo, reason });
+          skipped.push({
+            id: order.id,
+            orderNo: order.orderNo,
+            reason,
+            currentStatus: current,
+            skipCode: "INVALID_TRANSITION",
+            suggestedAction: getInvalidTransitionSuggestion(current, resolvedStatus),
+          });
           continue;
         }
 
@@ -584,7 +718,14 @@ export async function PATCH(req: NextRequest) {
           if (!isBatch) {
             throw new Error(`CONFLICT:${reason}`);
           }
-          skipped.push({ id: order.id, orderNo: order.orderNo, reason });
+          skipped.push({
+            id: order.id,
+            orderNo: order.orderNo,
+            reason,
+            currentStatus: current,
+            skipCode: "PENDING_AFTERSALE",
+            suggestedAction: "存在待审核售后单，请先前往售后管理处理后再关闭订单",
+          });
           continue;
         }
 
@@ -594,13 +735,27 @@ export async function PATCH(req: NextRequest) {
           if (order.afterSales.some((a) => a.status === "PENDING")) {
             const reason = `订单 ${order.orderNo} 存在待审核售后单，禁止发货`;
             if (!isBatch) throw new Error(`CONFLICT:${reason}`);
-            skipped.push({ id: order.id, orderNo: order.orderNo, reason });
+            skipped.push({
+              id: order.id,
+              orderNo: order.orderNo,
+              reason,
+              currentStatus: current,
+              skipCode: "PENDING_AFTERSALE",
+              suggestedAction: "存在待审核售后单，请先前往售后管理处理后再发货",
+            });
             continue;
           }
           if (isFullyRefunded) {
             const reason = `订单 ${order.orderNo} 已全额退款，禁止发货`;
             if (!isBatch) throw new Error(`INVALID_TRANSITION:${reason}`);
-            skipped.push({ id: order.id, orderNo: order.orderNo, reason });
+            skipped.push({
+              id: order.id,
+              orderNo: order.orderNo,
+              reason,
+              currentStatus: current,
+              skipCode: "FULLY_REFUNDED",
+              suggestedAction: "订单已全额退款，无需发货，请核对订单状态或关闭订单",
+            });
             continue;
           }
           try {
@@ -613,13 +768,23 @@ export async function PATCH(req: NextRequest) {
               id: order.id,
               orderNo: order.orderNo,
               reason: msg.replace(/^(CONFLICT|INVALID_TRANSITION):/, ""),
+              currentStatus: current,
+              skipCode: "CONFLICT",
+              suggestedAction: "售后退款明细绑定存在异常或超量，请前往售后管理人工核对后再发货",
             });
             continue;
           }
           if (order.items.length > 0 && remainingShipItems.length === 0) {
             const reason = `订单 ${order.orderNo} 所有商品明细均已退款，无可发剩余数量`;
             if (!isBatch) throw new Error(`INVALID_TRANSITION:${reason}`);
-            skipped.push({ id: order.id, orderNo: order.orderNo, reason });
+            skipped.push({
+              id: order.id,
+              orderNo: order.orderNo,
+              reason,
+              currentStatus: current,
+              skipCode: "FULLY_REFUNDED",
+              suggestedAction: "订单全部商品均已退款且无可发数量，无需发货，请核对或关闭订单",
+            });
             continue;
           }
         }
@@ -649,6 +814,9 @@ export async function PATCH(req: NextRequest) {
                 id: order.id,
                 orderNo: order.orderNo,
                 reason: msg.replace(/^(CONFLICT|INVALID_TRANSITION):/, ""),
+                currentStatus: current,
+                skipCode: "CONFLICT",
+                suggestedAction: "售后退款明细绑定存在异常或超量，请前往售后管理人工核对后再关闭订单",
               });
               continue;
             }
@@ -744,7 +912,14 @@ export async function PATCH(req: NextRequest) {
             if (!isBatch) {
               throw new Error(`CONFLICT:${reason}`);
             }
-            skipped.push({ id: order.id, orderNo: order.orderNo, reason });
+            skipped.push({
+              id: order.id,
+              orderNo: order.orderNo,
+              reason,
+              currentStatus: current,
+              skipCode: "MISSING_STOCK_EVIDENCE",
+              suggestedAction: "缺少库存预扣或出库台账证据，请先前往库存流水核对台账后再关闭订单",
+            });
             continue;
           }
         }
@@ -769,7 +944,14 @@ export async function PATCH(req: NextRequest) {
           if (!isBatch) {
             throw new Error(`CONFLICT:${reason}`);
           }
-          skipped.push({ id: order.id, orderNo: order.orderNo, reason });
+          skipped.push({
+            id: order.id,
+            orderNo: order.orderNo,
+            reason,
+            currentStatus: current,
+            skipCode: "CONFLICT",
+            suggestedAction: "订单状态已被其他操作并发修改，请刷新订单列表后重试",
+          });
           continue;
         }
 
