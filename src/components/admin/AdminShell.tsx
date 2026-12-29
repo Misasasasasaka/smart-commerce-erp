@@ -216,6 +216,8 @@ export function AdminShell({ children }: { children: React.ReactNode }) {
 
   const dropdownRef = useRef<HTMLDivElement>(null);
   const sessionReqSeqRef = useRef(0);
+  const sessionAbortRef = useRef<AbortController | null>(null);
+  const activeSessionUserIdRef = useRef<string | null>(null);
   const afterSalesReqSeqRef = useRef(0);
   const afterSalesAbortRef = useRef<AbortController | null>(null);
   const lastAutoExpandedRouteKeyRef = useRef<string | null>(null);
@@ -225,23 +227,51 @@ export function AdminShell({ children }: { children: React.ReactNode }) {
     setTheme(initial);
   }, []);
 
-  // 拉取实时服务端会话与 RBAC 权限（防过期响应串号，未认证/失效 fail-closed）
-  useEffect(() => {
-    const controller = new AbortController();
-    const reqSeq = ++sessionReqSeqRef.current;
+  // 立即按 fail-closed 清空旧用户会话、角标、TagsBar 与侧边栏持久化作用域
+  const resetSessionFailClosed = useCallback((nextStatus: SessionStatus) => {
+    afterSalesAbortRef.current?.abort();
+    afterSalesReqSeqRef.current += 1;
+    activeSessionUserIdRef.current = null;
+    setPendingAfterSalesCount(0);
+    setSessionUser(null);
+    setSessionPermissions([]);
+    setSessionStatus(nextStatus);
+    setHydratedSidebarUserId(null);
+    setOpenGroups(createDefaultOpenGroups());
+    setIsCollapse(false);
+    lastAutoExpandedRouteKeyRef.current = null;
+  }, []);
 
-    fetch("/api/auth/session", { cache: "no-store", signal: controller.signal })
-      .then(async (res) => {
+  // 拉取实时服务端会话与 RBAC 权限（取消旧请求 + 递增序号防串号，未认证/失效 fail-closed）
+  const fetchSession = useCallback(
+    async ({
+      failClosedBeforeFetch = false,
+      redirectOnUnauth = true,
+    }: {
+      failClosedBeforeFetch?: boolean;
+      redirectOnUnauth?: boolean;
+    } = {}) => {
+      sessionAbortRef.current?.abort();
+      const controller = new AbortController();
+      sessionAbortRef.current = controller;
+      const reqSeq = ++sessionReqSeqRef.current;
+
+      if (failClosedBeforeFetch) {
+        resetSessionFailClosed("loading");
+      }
+
+      try {
+        const res = await fetch("/api/auth/session", {
+          cache: "no-store",
+          signal: controller.signal,
+        });
         if (reqSeq !== sessionReqSeqRef.current || controller.signal.aborted) return;
 
         if (res.status === 401 || res.status === 403) {
-          afterSalesAbortRef.current?.abort();
-          afterSalesReqSeqRef.current += 1;
-          setPendingAfterSalesCount(0);
-          setSessionUser(null);
-          setSessionPermissions([]);
-          setSessionStatus("unauthenticated");
-          router.replace(`/login?redirect=${encodeURIComponent(pathname || "/admin")}`);
+          resetSessionFailClosed("unauthenticated");
+          if (redirectOnUnauth) {
+            router.replace(`/login?redirect=${encodeURIComponent(pathname || "/admin")}`);
+          }
           return;
         }
 
@@ -255,28 +285,50 @@ export function AdminShell({ children }: { children: React.ReactNode }) {
           typeof data.user.id === "string" &&
           data.user.id.trim().length > 0
         ) {
-          setSessionUser(data.user as SessionUser);
-          setSessionPermissions(normalizeGrantedPermissions(data.permissions));
+          const nextUser = data.user as SessionUser;
+          const nextPermissions = normalizeGrantedPermissions(data.permissions);
+          if (activeSessionUserIdRef.current && activeSessionUserIdRef.current !== nextUser.id) {
+            afterSalesAbortRef.current?.abort();
+            afterSalesReqSeqRef.current += 1;
+            setPendingAfterSalesCount(0);
+          }
+          activeSessionUserIdRef.current = nextUser.id;
+          setSessionUser(nextUser);
+          setSessionPermissions(nextPermissions);
           setSessionStatus("authenticated");
         } else {
-          afterSalesAbortRef.current?.abort();
-          afterSalesReqSeqRef.current += 1;
-          setPendingAfterSalesCount(0);
-          setSessionUser(null);
-          setSessionPermissions([]);
-          setSessionStatus("unauthenticated");
+          resetSessionFailClosed("unauthenticated");
         }
-      })
-      .catch(() => {
+      } catch {
         if (reqSeq !== sessionReqSeqRef.current || controller.signal.aborted) return;
-        // 仅在尚未完成认证时保持 fail-closed 清空态
-        setPendingAfterSalesCount(0);
-      });
+        if (failClosedBeforeFetch) {
+          resetSessionFailClosed("unauthenticated");
+        } else {
+          setPendingAfterSalesCount(0);
+        }
+      }
+    },
+    [pathname, router, resetSessionFailClosed]
+  );
 
+  // 路由变化时校验实时服务端会话
+  useEffect(() => {
+    void fetchSession({ failClosedBeforeFetch: false, redirectOnUnauth: true });
     return () => {
-      controller.abort();
+      sessionAbortRef.current?.abort();
     };
-  }, [pathname, router]);
+  }, [fetchSession]);
+
+  // 监听同页登出/登录换号（SystemAuthPanel 派发的 auth-session-changed）：
+  // 立即 fail-closed 清空旧用户状态并取消旧请求，再拉取最新真实 session
+  useEffect(() => {
+    const handleAuthSessionChanged = () => {
+      setAccountMenuOpen(false);
+      void fetchSession({ failClosedBeforeFetch: true, redirectOnUnauth: false });
+    };
+    window.addEventListener("auth-session-changed", handleAuthSessionChanged);
+    return () => window.removeEventListener("auth-session-changed", handleAuthSessionChanged);
+  }, [fetchSession]);
 
   const isAuthenticated = sessionStatus === "authenticated" && Boolean(sessionUser);
 
@@ -461,14 +513,9 @@ export function AdminShell({ children }: { children: React.ReactNode }) {
 
   async function handleLogout() {
     setAccountMenuOpen(false);
-    afterSalesAbortRef.current?.abort();
-    afterSalesReqSeqRef.current += 1;
+    sessionAbortRef.current?.abort();
     sessionReqSeqRef.current += 1;
-    setPendingAfterSalesCount(0);
-    setSessionUser(null);
-    setSessionPermissions([]);
-    setSessionStatus("unauthenticated");
-    setHydratedSidebarUserId(null);
+    resetSessionFailClosed("unauthenticated");
     try {
       await fetch("/api/auth/session", { method: "DELETE" });
     } catch {
