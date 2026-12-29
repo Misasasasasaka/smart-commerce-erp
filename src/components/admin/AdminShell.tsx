@@ -1,6 +1,6 @@
 "use client";
 
-import React, { useEffect, useMemo, useRef, useState } from "react";
+import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import Link from "next/link";
 import { usePathname, useRouter } from "next/navigation";
 import {
@@ -35,7 +35,17 @@ import {
   Users,
   X,
 } from "lucide-react";
-import { ADMIN_MENU_TREE, AdminMenuItem, findMenuTrailByPath } from "@/lib/admin-menu";
+import {
+  ADMIN_MENU_TREE,
+  AFTER_SALES_VIEW_PERMISSIONS,
+  AdminMenuItem,
+  collectAccessibleAdminPaths,
+  collectAdminMenuGroupIds,
+  filterMenuTreeByPermissions,
+  findMenuTrailByPath,
+  hasAnyMenuPermission,
+  normalizeGrantedPermissions,
+} from "@/lib/admin-menu";
 import { initThemeTransition, ThemeMode, toggleThemeWithRipple } from "@/lib/theme-animation";
 import { AiAssistantDrawer } from "./AiAssistantDrawer";
 import { TagsBar } from "./TagsBar";
@@ -45,6 +55,111 @@ interface SessionUser {
   username: string;
   nickname: string;
   role: string;
+}
+
+type SessionStatus = "loading" | "authenticated" | "unauthenticated";
+
+const SIDEBAR_GROUPS_STORAGE_PREFIX = "sc_admin_sidebar_groups_";
+const SIDEBAR_COLLAPSE_STORAGE_PREFIX = "sc_admin_sidebar_collapse_";
+const FOCUS_RECHECK_COOLDOWN_MS = 1500;
+const VALID_GROUP_IDS = new Set<string>(collectAdminMenuGroupIds(ADMIN_MENU_TREE));
+
+function areStringArraysEqual(a: string[], b: string[]): boolean {
+  if (a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i += 1) {
+    if (a[i] !== b[i]) return false;
+  }
+  return true;
+}
+
+function isSameSessionUser(a: SessionUser | null, b: SessionUser): boolean {
+  if (!a) return false;
+  return (
+    a.id === b.id &&
+    a.username === b.username &&
+    a.nickname === b.nickname &&
+    a.role === b.role
+  );
+}
+
+function createDefaultOpenGroups(): Record<string, boolean> {
+  const result: Record<string, boolean> = {};
+  VALID_GROUP_IDS.forEach((id) => {
+    result[id] = false;
+  });
+  return result;
+}
+
+function getSidebarGroupsKey(userId: string): string {
+  return `${SIDEBAR_GROUPS_STORAGE_PREFIX}${userId}`;
+}
+
+function getSidebarCollapseKey(userId: string): string {
+  return `${SIDEBAR_COLLAPSE_STORAGE_PREFIX}${userId}`;
+}
+
+function readStoredOpenGroups(userId: string): Record<string, boolean> {
+  const defaults = createDefaultOpenGroups();
+  if (typeof window === "undefined") return defaults;
+
+  try {
+    const raw = window.localStorage.getItem(getSidebarGroupsKey(userId));
+    if (!raw) return defaults;
+    const parsed: unknown = JSON.parse(raw);
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+      return defaults;
+    }
+
+    const next = { ...defaults };
+    for (const [key, value] of Object.entries(parsed as Record<string, unknown>)) {
+      if (VALID_GROUP_IDS.has(key) && typeof value === "boolean") {
+        next[key] = value;
+      }
+    }
+    return next;
+  } catch {
+    return defaults;
+  }
+}
+
+function readStoredCollapse(userId: string): boolean {
+  if (typeof window === "undefined") return false;
+
+  try {
+    const raw = window.localStorage.getItem(getSidebarCollapseKey(userId));
+    if (raw === "true") return true;
+    if (raw === "false") return false;
+    if (!raw) return false;
+    const parsed: unknown = JSON.parse(raw);
+    return parsed === true;
+  } catch {
+    return false;
+  }
+}
+
+function writeLocalStorageSafe(key: string, value: string): void {
+  if (typeof window === "undefined") return;
+  try {
+    window.localStorage.setItem(key, value);
+  } catch {
+    // localStorage 不可用或配额满时静默降级
+  }
+}
+
+function applyRouteParentGroups(
+  groups: Record<string, boolean>,
+  trail: AdminMenuItem[]
+): Record<string, boolean> {
+  if (trail.length <= 1) return groups;
+  let changed = false;
+  const next = { ...groups };
+  trail.slice(0, -1).forEach((g) => {
+    if (VALID_GROUP_IDS.has(g.id) && !next[g.id]) {
+      next[g.id] = true;
+      changed = true;
+    }
+  });
+  return changed ? next : groups;
 }
 
 function MenuIcon({ name, className = "w-[17px] h-[17px]" }: { name: AdminMenuItem["icon"]; className?: string }) {
@@ -101,7 +216,7 @@ function MenuIcon({ name, className = "w-[17px] h-[17px]" }: { name: AdminMenuIt
 }
 
 /**
- * 后台整体框架（1:1 复刻参考项目 Layout + AppAside + SideMenu + Header + TagsBar）
+ * 后台整体框架（Layout + AppAside + SideMenu + Header + TagsBar）
  */
 export function AdminShell({ children }: { children: React.ReactNode }) {
   const pathname = usePathname();
@@ -111,55 +226,294 @@ export function AdminShell({ children }: { children: React.ReactNode }) {
   const [theme, setTheme] = useState<ThemeMode>("light");
   const [aiOpen, setAiOpen] = useState(false);
   const [accountMenuOpen, setAccountMenuOpen] = useState(false);
+  const [sessionStatus, setSessionStatus] = useState<SessionStatus>("loading");
   const [sessionUser, setSessionUser] = useState<SessionUser | null>(null);
-  const [openGroups, setOpenGroups] = useState<Record<string, boolean>>({
-    "catalog-group": true,
-    "procurement-group": false,
-    "warehouse-group": false,
-    "trade-group": true,
-    "content-group": false,
-    "finance-group": false,
-    "system-group": false,
-  });
+  const [sessionPermissions, setSessionPermissions] = useState<string[]>([]);
+  const [openGroups, setOpenGroups] = useState<Record<string, boolean>>(createDefaultOpenGroups);
+  const [hydratedSidebarUserId, setHydratedSidebarUserId] = useState<string | null>(null);
+  const [pendingAfterSalesCount, setPendingAfterSalesCount] = useState(0);
+
   const dropdownRef = useRef<HTMLDivElement>(null);
+  const sessionReqSeqRef = useRef(0);
+  const sessionAbortRef = useRef<AbortController | null>(null);
+  const sessionInFlightRef = useRef(false);
+  const lastSessionCheckAtRef = useRef(0);
+  const isLoggingOutRef = useRef(false);
+  const activeSessionUserIdRef = useRef<string | null>(null);
+  const afterSalesReqSeqRef = useRef(0);
+  const afterSalesAbortRef = useRef<AbortController | null>(null);
+  const lastAutoExpandedRouteKeyRef = useRef<string | null>(null);
 
   useEffect(() => {
     const initial = initThemeTransition();
     setTheme(initial);
   }, []);
 
-  useEffect(() => {
-    let active = true;
-    fetch("/api/auth/session", { cache: "no-store" })
-      .then(async (res) => {
-        if (!active) return;
-        if (res.status === 401 || res.status === 403) {
-          router.replace(`/login?redirect=${encodeURIComponent(pathname || "/admin")}`);
+  // 立即按 fail-closed 清空旧用户会话、角标、TagsBar 与侧边栏持久化作用域
+  const resetSessionFailClosed = useCallback((nextStatus: SessionStatus) => {
+    afterSalesAbortRef.current?.abort();
+    afterSalesReqSeqRef.current += 1;
+    activeSessionUserIdRef.current = null;
+    setPendingAfterSalesCount(0);
+    setSessionUser(null);
+    setSessionPermissions([]);
+    setSessionStatus(nextStatus);
+    setHydratedSidebarUserId(null);
+    setOpenGroups(createDefaultOpenGroups());
+    setIsCollapse(false);
+    lastAutoExpandedRouteKeyRef.current = null;
+  }, []);
+
+  // 拉取实时服务端会话与 RBAC 权限（取消旧请求 + 递增序号防串号，未认证/失效 fail-closed）
+  const fetchSession = useCallback(
+    async ({
+      failClosedBeforeFetch = false,
+      redirectOnUnauth = true,
+    }: {
+      failClosedBeforeFetch?: boolean;
+      redirectOnUnauth?: boolean;
+    } = {}) => {
+      if (isLoggingOutRef.current) return;
+
+      sessionAbortRef.current?.abort();
+      const controller = new AbortController();
+      sessionAbortRef.current = controller;
+      const reqSeq = ++sessionReqSeqRef.current;
+      sessionInFlightRef.current = true;
+      lastSessionCheckAtRef.current = Date.now();
+
+      if (failClosedBeforeFetch) {
+        resetSessionFailClosed("loading");
+      }
+
+      try {
+        const res = await fetch("/api/auth/session", {
+          cache: "no-store",
+          signal: controller.signal,
+        });
+        if (isLoggingOutRef.current || reqSeq !== sessionReqSeqRef.current || controller.signal.aborted) {
           return;
         }
-        const data = await res.json().catch(() => null);
-        if (active && data?.authenticated && data?.user) {
-          setSessionUser(data.user);
+
+        if (res.status === 401 || res.status === 403) {
+          resetSessionFailClosed("unauthenticated");
+          if (redirectOnUnauth) {
+            router.replace(`/login?redirect=${encodeURIComponent(pathname || "/admin")}`);
+          }
+          return;
         }
-      })
-      .catch(() => {});
+
+        const data = await res.json().catch(() => null);
+        if (isLoggingOutRef.current || reqSeq !== sessionReqSeqRef.current || controller.signal.aborted) {
+          return;
+        }
+
+        if (
+          res.ok &&
+          data?.authenticated === true &&
+          data?.user &&
+          typeof data.user.id === "string" &&
+          data.user.id.trim().length > 0
+        ) {
+          const nextUser = data.user as SessionUser;
+          const nextPermissions = normalizeGrantedPermissions(data.permissions);
+          if (activeSessionUserIdRef.current && activeSessionUserIdRef.current !== nextUser.id) {
+            afterSalesAbortRef.current?.abort();
+            afterSalesReqSeqRef.current += 1;
+            setPendingAfterSalesCount(0);
+            setAccountMenuOpen(false);
+            setHydratedSidebarUserId(null);
+          }
+          activeSessionUserIdRef.current = nextUser.id;
+          setSessionUser((prev) => (isSameSessionUser(prev, nextUser) ? prev : nextUser));
+          setSessionPermissions((prev) =>
+            areStringArraysEqual(prev, nextPermissions) ? prev : nextPermissions
+          );
+          setSessionStatus("authenticated");
+        } else {
+          resetSessionFailClosed("unauthenticated");
+        }
+      } catch {
+        if (isLoggingOutRef.current || reqSeq !== sessionReqSeqRef.current || controller.signal.aborted) {
+          return;
+        }
+        resetSessionFailClosed("unauthenticated");
+      } finally {
+        if (reqSeq === sessionReqSeqRef.current) {
+          sessionInFlightRef.current = false;
+        }
+      }
+    },
+    [pathname, router, resetSessionFailClosed]
+  );
+
+  // 路由变化时校验实时服务端会话
+  useEffect(() => {
+    void fetchSession({ failClosedBeforeFetch: false, redirectOnUnauth: true });
     return () => {
-      active = false;
+      sessionAbortRef.current?.abort();
     };
-  }, [pathname, router]);
+  }, [fetchSession]);
+
+  // 监听同页登出/登录换号（SystemAuthPanel 派发的 auth-session-changed）：
+  // 立即 fail-closed 清空旧用户状态并取消旧请求，再拉取最新真实 session；忽略自身注销派发
+  useEffect(() => {
+    const handleAuthSessionChanged = () => {
+      if (isLoggingOutRef.current) return;
+      setAccountMenuOpen(false);
+      void fetchSession({ failClosedBeforeFetch: true, redirectOnUnauth: false });
+    };
+    window.addEventListener("auth-session-changed", handleAuthSessionChanged);
+    return () => window.removeEventListener("auth-session-changed", handleAuthSessionChanged);
+  }, [fetchSession]);
+
+  // 跨标签页切换/返回焦点时低频去重回检会话，防止跨 Tab 换号或登出后残留旧账号菜单/标签/角标
+  useEffect(() => {
+    const handleWindowResume = () => {
+      if (isLoggingOutRef.current) return;
+      if (typeof document !== "undefined" && document.visibilityState === "hidden") return;
+      if (sessionInFlightRef.current) return;
+      if (Date.now() - lastSessionCheckAtRef.current < FOCUS_RECHECK_COOLDOWN_MS) return;
+      void fetchSession({ failClosedBeforeFetch: false, redirectOnUnauth: true });
+    };
+    window.addEventListener("focus", handleWindowResume);
+    document.addEventListener("visibilitychange", handleWindowResume);
+    return () => {
+      window.removeEventListener("focus", handleWindowResume);
+      document.removeEventListener("visibilitychange", handleWindowResume);
+    };
+  }, [fetchSession]);
+
+  const isAuthenticated = sessionStatus === "authenticated" && Boolean(sessionUser);
+
+  const visibleMenuTree = useMemo(
+    () => filterMenuTreeByPermissions(ADMIN_MENU_TREE, sessionPermissions, isAuthenticated),
+    [sessionPermissions, isAuthenticated]
+  );
+
+  const accessibleAdminPaths = useMemo(
+    () => collectAccessibleAdminPaths(visibleMenuTree),
+    [visibleMenuTree]
+  );
+
+  const canViewAllAfterSales = useMemo(
+    () => isAuthenticated && hasAnyMenuPermission(sessionPermissions, AFTER_SALES_VIEW_PERMISSIONS),
+    [isAuthenticated, sessionPermissions]
+  );
 
   const breadcrumbTrail = useMemo(() => findMenuTrailByPath(ADMIN_MENU_TREE, pathname), [pathname]);
+
+  // 按会话 userId 独立 hydration 侧边栏分组展开态与折叠态（防止旧账号状态串写到新账号）
   useEffect(() => {
-    if (breadcrumbTrail.length > 1) {
-      setOpenGroups((prev) => {
-        const next = { ...prev };
-        breadcrumbTrail.slice(0, -1).forEach((g) => {
-          next[g.id] = true;
-        });
-        return next;
-      });
+    if (!isAuthenticated || !sessionUser?.id) {
+      setHydratedSidebarUserId(null);
+      setOpenGroups(createDefaultOpenGroups());
+      setIsCollapse(false);
+      lastAutoExpandedRouteKeyRef.current = null;
+      return;
     }
-  }, [breadcrumbTrail]);
+
+    if (hydratedSidebarUserId !== sessionUser.id) {
+      const restoredGroups = readStoredOpenGroups(sessionUser.id);
+      const mergedGroups = applyRouteParentGroups(restoredGroups, breadcrumbTrail);
+      const restoredCollapse = readStoredCollapse(sessionUser.id);
+
+      setOpenGroups(mergedGroups);
+      setIsCollapse(restoredCollapse);
+      setHydratedSidebarUserId(sessionUser.id);
+      lastAutoExpandedRouteKeyRef.current = `${sessionUser.id}::${pathname}`;
+    }
+  }, [isAuthenticated, sessionUser?.id, hydratedSidebarUserId, breadcrumbTrail, pathname]);
+
+  // 路由切换时自动展开当前路由父分组；同一路由下手动折叠不会被重渲染强行展开
+  useEffect(() => {
+    if (isAuthenticated && sessionUser?.id && hydratedSidebarUserId !== sessionUser.id) {
+      return;
+    }
+
+    const routeKey = `${sessionUser?.id || "anon"}::${pathname}`;
+    if (lastAutoExpandedRouteKeyRef.current === routeKey) {
+      return;
+    }
+    lastAutoExpandedRouteKeyRef.current = routeKey;
+
+    if (breadcrumbTrail.length > 1) {
+      setOpenGroups((prev) => applyRouteParentGroups(prev, breadcrumbTrail));
+    }
+  }, [pathname, breadcrumbTrail, isAuthenticated, sessionUser?.id, hydratedSidebarUserId]);
+
+  // 仅在当前账号完成 hydration 后写入对应 userId 的 localStorage
+  useEffect(() => {
+    if (!isAuthenticated || !sessionUser?.id || hydratedSidebarUserId !== sessionUser.id) {
+      return;
+    }
+    writeLocalStorageSafe(getSidebarGroupsKey(sessionUser.id), JSON.stringify(openGroups));
+  }, [isAuthenticated, sessionUser?.id, hydratedSidebarUserId, openGroups]);
+
+  useEffect(() => {
+    if (!isAuthenticated || !sessionUser?.id || hydratedSidebarUserId !== sessionUser.id) {
+      return;
+    }
+    writeLocalStorageSafe(getSidebarCollapseKey(sessionUser.id), String(isCollapse));
+  }, [isAuthenticated, sessionUser?.id, hydratedSidebarUserId, isCollapse]);
+
+  // 动态售后待审核角标：仅在具备全站售后查看权限时请求 GET /api/after-sales?status=PENDING
+  const fetchPendingAfterSales = useCallback(async () => {
+    if (!canViewAllAfterSales) {
+      afterSalesAbortRef.current?.abort();
+      afterSalesReqSeqRef.current += 1;
+      setPendingAfterSalesCount(0);
+      return;
+    }
+
+    afterSalesAbortRef.current?.abort();
+    const controller = new AbortController();
+    afterSalesAbortRef.current = controller;
+    const reqSeq = ++afterSalesReqSeqRef.current;
+
+    try {
+      const res = await fetch("/api/after-sales?status=PENDING", {
+        cache: "no-store",
+        signal: controller.signal,
+      });
+      if (reqSeq !== afterSalesReqSeqRef.current || controller.signal.aborted) return;
+
+      if (res.status === 401 || res.status === 403 || !res.ok) {
+        setPendingAfterSalesCount(0);
+        return;
+      }
+
+      const data = await res.json().catch(() => null);
+      if (reqSeq !== afterSalesReqSeqRef.current || controller.signal.aborted) return;
+
+      const rawPending = data?.counts?.PENDING;
+      if (typeof rawPending === "number" && Number.isFinite(rawPending) && rawPending > 0) {
+        setPendingAfterSalesCount(Math.floor(rawPending));
+      } else {
+        setPendingAfterSalesCount(0);
+      }
+    } catch {
+      if (reqSeq !== afterSalesReqSeqRef.current || controller.signal.aborted) return;
+      setPendingAfterSalesCount(0);
+    }
+  }, [canViewAllAfterSales]);
+
+  // 权限就绪、账号变化或路由变化时刷新待处理售后数；无权或登出立即清零
+  useEffect(() => {
+    void fetchPendingAfterSales();
+    return () => {
+      afterSalesAbortRef.current?.abort();
+    };
+  }, [fetchPendingAfterSales, sessionUser?.id, pathname]);
+
+  // 监听业务页面派发的 after-sales-updated 事件实时刷新角标
+  useEffect(() => {
+    const handleAfterSalesUpdated = () => {
+      void fetchPendingAfterSales();
+    };
+    window.addEventListener("after-sales-updated", handleAfterSalesUpdated);
+    return () => window.removeEventListener("after-sales-updated", handleAfterSalesUpdated);
+  }, [fetchPendingAfterSales]);
 
   useEffect(() => {
     const onDocClick = (e: MouseEvent) => {
@@ -190,6 +544,18 @@ export function AdminShell({ children }: { children: React.ReactNode }) {
     return () => window.removeEventListener("keydown", onKeyDown);
   }, [mobileMenuOpen]);
 
+  const dynamicBadges = useMemo<Record<string, string | undefined>>(
+    () => ({
+      "after-sales":
+        canViewAllAfterSales && pendingAfterSalesCount > 0
+          ? pendingAfterSalesCount > 99
+            ? "99+"
+            : String(pendingAfterSalesCount)
+          : undefined,
+    }),
+    [canViewAllAfterSales, pendingAfterSalesCount]
+  );
+
   const breadcrumbNames =
     breadcrumbTrail.length > 0 ? breadcrumbTrail.map((item) => item.label) : ["电商工作台"];
   const pageTitle = breadcrumbNames[breadcrumbNames.length - 1];
@@ -200,13 +566,22 @@ export function AdminShell({ children }: { children: React.ReactNode }) {
   }
 
   async function handleLogout() {
+    if (isLoggingOutRef.current) return;
+    isLoggingOutRef.current = true;
     setAccountMenuOpen(false);
+    sessionAbortRef.current?.abort();
+    sessionReqSeqRef.current += 1;
+    sessionInFlightRef.current = false;
+    resetSessionFailClosed("unauthenticated");
     try {
-      await fetch("/api/auth/session", { method: "DELETE" });
+      const res = await fetch("/api/auth/session", { method: "DELETE" });
+      if (res.ok) {
+        resetSessionFailClosed("unauthenticated");
+        window.dispatchEvent(new CustomEvent("auth-session-changed"));
+      }
     } catch {
       // ignore network error and redirect to login
     }
-    setSessionUser(null);
     router.replace("/login");
     router.refresh();
   }
@@ -254,13 +629,14 @@ export function AdminShell({ children }: { children: React.ReactNode }) {
         </Link>
 
         <nav className="flex-1 min-h-0 overflow-y-auto no-scrollbar py-1">
-          {ADMIN_MENU_TREE.map((item) => (
+          {visibleMenuTree.map((item) => (
             <SideMenuNode
               key={item.id}
               item={item}
               pathname={pathname}
               isCollapse={isCollapse}
               openGroups={openGroups}
+              dynamicBadges={dynamicBadges}
               onToggleGroup={toggleGroup}
             />
           ))}
@@ -429,7 +805,11 @@ export function AdminShell({ children }: { children: React.ReactNode }) {
           </div>
         </header>
 
-        <TagsBar />
+        <TagsBar
+          userId={sessionUser?.id ?? null}
+          sessionReady={isAuthenticated}
+          allowedPaths={accessibleAdminPaths}
+        />
 
         <main
           className="flex-1 min-h-0 p-4 overflow-auto"
@@ -487,13 +867,14 @@ export function AdminShell({ children }: { children: React.ReactNode }) {
               </button>
             </div>
             <nav className="flex-1 min-h-0 overflow-y-auto no-scrollbar py-1">
-              {ADMIN_MENU_TREE.map((item) => (
+              {visibleMenuTree.map((item) => (
                 <SideMenuNode
                   key={`mobile-${item.id}`}
                   item={item}
                   pathname={pathname}
                   isCollapse={false}
                   openGroups={openGroups}
+                  dynamicBadges={dynamicBadges}
                   onToggleGroup={toggleGroup}
                 />
               ))}
@@ -512,6 +893,7 @@ function SideMenuNode({
   pathname,
   isCollapse,
   openGroups,
+  dynamicBadges,
   onToggleGroup,
   depth = 0,
 }: {
@@ -519,6 +901,7 @@ function SideMenuNode({
   pathname: string;
   isCollapse: boolean;
   openGroups: Record<string, boolean>;
+  dynamicBadges: Record<string, string | undefined>;
   onToggleGroup: (id: string) => void;
   depth?: number;
 }) {
@@ -526,6 +909,7 @@ function SideMenuNode({
   const isOpen = Boolean(openGroups[item.id]);
   const isActive = item.href ? pathname === item.href : false;
   const hasActiveChild = hasChildren && item.children!.some((c) => c.href === pathname);
+  const badgeText = dynamicBadges[item.id] ?? item.badge;
 
   const paddingLeft = isCollapse ? "22px" : `${20 + depth * 20}px`;
 
@@ -535,6 +919,7 @@ function SideMenuNode({
         <button
           type="button"
           title={isCollapse ? item.label : undefined}
+          aria-expanded={!isCollapse ? isOpen : undefined}
           onClick={() => onToggleGroup(item.id)}
           className="w-full flex items-center justify-between h-[48px] pr-4 text-[14px] transition-colors hover:bg-blue-50/50 dark:hover:bg-white/5"
           style={{
@@ -565,6 +950,7 @@ function SideMenuNode({
                 pathname={pathname}
                 isCollapse={isCollapse}
                 openGroups={openGroups}
+                dynamicBadges={dynamicBadges}
                 onToggleGroup={onToggleGroup}
                 depth={depth + 1}
               />
@@ -591,9 +977,12 @@ function SideMenuNode({
         <MenuIcon name={item.icon} />
         {!isCollapse && <span className="truncate">{item.label}</span>}
       </span>
-      {!isCollapse && item.badge && (
-        <span className="ml-2 px-[5px] text-[10px] leading-[16px] rounded-[8px] bg-[#f56c6c] text-white">
-          {item.badge}
+      {!isCollapse && badgeText && (
+        <span
+          aria-label={`${item.label}待处理 ${badgeText} 条`}
+          className="ml-2 min-w-[18px] text-center px-[5px] text-[10px] leading-[16px] rounded-[8px] bg-[#b91c1c] text-white font-medium"
+        >
+          {badgeText}
         </span>
       )}
     </Link>
