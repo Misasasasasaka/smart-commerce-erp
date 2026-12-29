@@ -980,7 +980,7 @@ function SideMenuNode({
       {!isCollapse && badgeText && (
         <span
           aria-label={`${item.label}待处理 ${badgeText} 条`}
-          className="ml-2 min-w-[18px] text-center px-[5px] text-[10px] leading-[16px] rounded-[8px] bg-[#f56c6c] text-white font-medium"
+          className="ml-2 min-w-[18px] text-center px-[5px] text-[10px] leading-[16px] rounded-[8px] bg-[#b91c1c] text-white font-medium"
         >
           {badgeText}
         </span>
