@@ -65,6 +65,7 @@ export default function AdminAfterSalesPage() {
   const [loadError, setLoadError] = useState<string | null>(null);
   const [submitting, setSubmitting] = useState(false);
   const [feedback, setFeedback] = useState<{ type: "success" | "error"; text: string } | null>(null);
+  const [selectedIds, setSelectedIds] = useState<string[]>([]);
 
   // 审核详情弹窗（AI 建议按 refundId + requestToken 严格绑定，切换或关闭后丢弃旧异步响应）
   const [activeItem, setActiveItem] = useState<AfterSaleRow | null>(null);
@@ -104,7 +105,11 @@ export default function AdminAfterSalesPage() {
         showToast("error", msg);
         return;
       }
-      setItems(data.items || []);
+      const nextItems: AfterSaleRow[] = data.items || [];
+      setItems(nextItems);
+      setSelectedIds((prev) =>
+        prev.filter((id) => nextItems.some((row) => row.id === id && row.status === "PENDING"))
+      );
       setSummary(data.summary || { totalCount: 0, totalAmount: 0, refundedAmount: 0 });
       setCounts(data.counts || {});
     } catch {
@@ -158,10 +163,90 @@ export default function AdminAfterSalesPage() {
         showToast("success", "已驳回该售后申请");
       }
 
+      setSelectedIds((prev) => prev.filter((itemId) => itemId !== id));
+      window.dispatchEvent(new CustomEvent("after-sales-updated"));
       closeModal();
       await load();
     } catch {
       showToast("error", "网络异常，审核请求未完成");
+    } finally {
+      setSubmitting(false);
+    }
+  }
+
+  const pendingItems = items.filter((item) => item.status === "PENDING");
+  const selectedPendingIds = selectedIds.filter((id) =>
+    pendingItems.some((item) => item.id === id)
+  );
+  const allPendingSelected =
+    pendingItems.length > 0 && selectedPendingIds.length === pendingItems.length;
+
+  function toggleSelectAllPending() {
+    if (allPendingSelected) {
+      setSelectedIds([]);
+    } else {
+      setSelectedIds(pendingItems.map((item) => item.id));
+    }
+  }
+
+  function toggleSelectItem(id: string) {
+    setSelectedIds((prev) =>
+      prev.includes(id) ? prev.filter((itemId) => itemId !== id) : [...prev, id]
+    );
+  }
+
+  async function handleBatchAudit(nextStatus: "COMPLETED" | "REJECTED") {
+    if (submitting || selectedPendingIds.length === 0) return;
+    setSubmitting(true);
+    const succeededIds: string[] = [];
+    const failedItems: Array<{ id: string; error: string }> = [];
+
+    try {
+      for (const id of selectedPendingIds) {
+        try {
+          const res = await fetch("/api/after-sales", {
+            method: "PATCH",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ id, status: nextStatus }),
+          });
+          const data = await res.json().catch(() => ({}));
+          if (!res.ok) {
+            failedItems.push({ id, error: data.error || "售后审核失败" });
+            continue;
+          }
+          succeededIds.push(id);
+        } catch {
+          failedItems.push({ id, error: "网络异常，审核请求未完成" });
+        }
+      }
+
+      if (succeededIds.length > 0) {
+        setSelectedIds((prev) => prev.filter((id) => !succeededIds.includes(id)));
+        if (activeItem && succeededIds.includes(activeItem.id)) {
+          closeModal();
+        }
+        window.dispatchEvent(new CustomEvent("after-sales-updated"));
+        await load();
+      }
+
+      if (succeededIds.length > 0 && failedItems.length === 0) {
+        showToast(
+          "success",
+          nextStatus === "COMPLETED"
+            ? `已批量同意 ${succeededIds.length} 条售后退款`
+            : `已批量驳回 ${succeededIds.length} 条售后申请`
+        );
+      } else if (succeededIds.length > 0 && failedItems.length > 0) {
+        showToast(
+          "error",
+          `批量审核部分成功：成功 ${succeededIds.length} 条，失败 ${failedItems.length} 条（${failedItems[0].error}）`
+        );
+      } else if (failedItems.length > 0) {
+        showToast(
+          "error",
+          `批量审核失败（${failedItems.length} 条）：${failedItems[0].error}`
+        );
+      }
     } finally {
       setSubmitting(false);
     }
@@ -343,11 +428,58 @@ export default function AdminAfterSalesPage() {
           ))}
         </div>
 
+        {/* 批量审核操作栏 */}
+        {selectedPendingIds.length > 0 && (
+          <div className="flex flex-wrap items-center justify-between gap-2 px-3.5 py-2.5 rounded-xl border border-[var(--el-color-primary-light-5)] bg-[var(--el-color-primary-light-9)] text-xs">
+            <span className="font-medium text-[var(--el-text-color-primary)]">
+              已选择 <strong className="text-[#409eff]">{selectedPendingIds.length}</strong> 条待审核售后
+            </span>
+            <div className="flex flex-wrap items-center gap-2">
+              <button
+                type="button"
+                disabled={submitting}
+                onClick={() => handleBatchAudit("COMPLETED")}
+                className="inline-flex items-center gap-1 px-3 py-1 rounded-lg bg-emerald-600 text-white font-medium hover:bg-emerald-700 disabled:opacity-50"
+              >
+                <CheckCircle2 className="w-3.5 h-3.5" />
+                批量同意退款
+              </button>
+              <button
+                type="button"
+                disabled={submitting}
+                onClick={() => handleBatchAudit("REJECTED")}
+                className="inline-flex items-center gap-1 px-3 py-1 rounded-lg border border-rose-300 [html.dark_&]:border-rose-800 text-rose-600 [html.dark_&]:text-rose-400 font-medium hover:bg-rose-50 [html.dark_&]:hover:bg-rose-950/40 disabled:opacity-50"
+              >
+                <XCircle className="w-3.5 h-3.5" />
+                批量驳回
+              </button>
+              <button
+                type="button"
+                disabled={submitting}
+                onClick={() => setSelectedIds([])}
+                className="px-2.5 py-1 rounded-lg border border-[var(--el-border-color-light)] text-[var(--el-text-color-secondary)] hover:text-[var(--el-text-color-primary)] disabled:opacity-50"
+              >
+                取消选择
+              </button>
+            </div>
+          </div>
+        )}
+
         {/* 表格 */}
         <div className="overflow-x-auto">
           <table className="w-full text-xs text-left">
             <thead className="bg-[var(--el-fill-color-light)] text-[var(--el-text-color-secondary)]">
               <tr>
+                <th className="p-3 w-9">
+                  <input
+                    type="checkbox"
+                    aria-label="全选待审核售后单"
+                    checked={allPendingSelected}
+                    disabled={pendingItems.length === 0 || submitting}
+                    onChange={toggleSelectAllPending}
+                    className="rounded border-[var(--el-border-color-light)] accent-[#409eff] cursor-pointer disabled:cursor-not-allowed"
+                  />
+                </th>
                 <th className="p-3">订单编号 / 退款单号</th>
                 <th className="p-3">商品信息</th>
                 <th className="p-3">用户昵称</th>
@@ -361,13 +493,13 @@ export default function AdminAfterSalesPage() {
             <tbody className="divide-y divide-[var(--el-border-color-light)]">
               {loading ? (
                 <tr>
-                  <td colSpan={8} className="p-8 text-center text-[var(--el-text-color-secondary)]">
+                  <td colSpan={9} className="p-8 text-center text-[var(--el-text-color-secondary)]">
                     正在加载售后数据...
                   </td>
                 </tr>
               ) : loadError && items.length === 0 ? (
                 <tr>
-                  <td colSpan={8} className="p-8 text-center space-y-2">
+                  <td colSpan={9} className="p-8 text-center space-y-2">
                     <div className="text-rose-600 [html.dark_&]:text-rose-400">{loadError}</div>
                     <button
                       type="button"
@@ -380,7 +512,7 @@ export default function AdminAfterSalesPage() {
                 </tr>
               ) : items.length === 0 ? (
                 <tr>
-                  <td colSpan={8} className="p-8 text-center text-[var(--el-text-color-secondary)]">
+                  <td colSpan={9} className="p-8 text-center text-[var(--el-text-color-secondary)]">
                     暂无符合条件的售后申请
                   </td>
                 </tr>
@@ -398,6 +530,16 @@ export default function AdminAfterSalesPage() {
                       key={item.id}
                       className="hover:bg-[var(--el-fill-color-light)]/70 transition-colors"
                     >
+                      <td className="p-3">
+                        <input
+                          type="checkbox"
+                          aria-label={`选择售后单 ${item.refundNo}`}
+                          checked={selectedIds.includes(item.id)}
+                          disabled={item.status !== "PENDING" || submitting}
+                          onChange={() => toggleSelectItem(item.id)}
+                          className="rounded border-[var(--el-border-color-light)] accent-[#409eff] cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed"
+                        />
+                      </td>
                       <td className="p-3 font-mono">
                         <div className="text-[var(--el-text-color-primary)] font-medium">
                           {item.order.orderNo}

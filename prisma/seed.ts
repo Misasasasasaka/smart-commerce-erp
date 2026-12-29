@@ -27,9 +27,9 @@ async function main() {
   await prisma.role.createMany({
     data: [
       { roleName: "超级管理员", roleKey: "ADMIN", description: "拥有平台全模块及系统配置权限", permissions: "all:*", status: "ACTIVE" },
-      { roleName: "电商运营", roleKey: "OPERATOR", description: "负责商品上下架、订单管理、内容运营与评价回复", permissions: "catalog:*,trade:*,content:*", status: "ACTIVE" },
-      { roleName: "仓库管理员", roleKey: "WAREHOUSE", description: "负责库存管理、发货出库、库存流水与采购验收", permissions: "warehouse:*,procurement:receive", status: "ACTIVE" },
-      { roleName: "电商客服", roleKey: "SERVICE", description: "负责会员维护、订单查询与售后退款初审", permissions: "trade:member,trade:aftersale,trade:review", status: "ACTIVE" },
+      { roleName: "电商运营", roleKey: "OPERATOR", description: "负责商品上下架、订单管理、内容运营与评价回复", permissions: "dashboard:view,catalog:*,trade:*,content:*", status: "ACTIVE" },
+      { roleName: "仓库管理员", roleKey: "WAREHOUSE", description: "负责库存管理、发货出库、库存流水与采购验收", permissions: "dashboard:view,warehouse:*,procurement:receive", status: "ACTIVE" },
+      { roleName: "电商客服", roleKey: "SERVICE", description: "负责会员维护、订单查询与售后退款初审", permissions: "dashboard:view,trade:member,trade:aftersale,trade:review", status: "ACTIVE" },
     ],
   });
 
@@ -135,7 +135,15 @@ async function main() {
     }),
   ]);
 
-  // 6. 销售订单
+  // 6. 销售订单（包含实际创建的商品明细及 SKU，供初始售后单建立稳定绑定）
+  const orderItemsInclude = {
+    items: {
+      include: {
+        product: { select: { skuCode: true } },
+      },
+    },
+  } as const;
+
   const order1 = await prisma.order.create({
     data: {
       orderNo: "XL-20261228-03821", userId: buyers[0].id, customerName: buyers[0].nickname,
@@ -143,6 +151,7 @@ async function main() {
       status: "COMPLETED", salesRep: "线上自营", carrier: "顺丰速运", trackingNo: "SF14892038123",
       items: { create: [{ productId: products[0].id, productName: products[0].name, spec: products[0].spec, unitPrice: 139, quantity: 1 }] },
     },
+    include: orderItemsInclude,
   });
   const order2 = await prisma.order.create({
     data: {
@@ -151,6 +160,7 @@ async function main() {
       status: "PENDING_SHIP", salesRep: "线上自营",
       items: { create: [{ productId: products[1].id, productName: products[1].name, spec: products[1].spec, unitPrice: 158, quantity: 1 }] },
     },
+    include: orderItemsInclude,
   });
   const order3 = await prisma.order.create({
     data: {
@@ -159,6 +169,7 @@ async function main() {
       status: "COMPLETED", salesRep: "线上自营", carrier: "京东物流", trackingNo: "JD00981273411",
       items: { create: [{ productId: products[2].id, productName: products[2].name, spec: products[2].spec, unitPrice: 108, quantity: 1 }] },
     },
+    include: orderItemsInclude,
   });
   const order4 = await prisma.order.create({
     data: {
@@ -167,6 +178,7 @@ async function main() {
       status: "PENDING_AUDIT", salesRep: "张三",
       items: { create: [{ productId: products[5].id, productName: products[5].name, spec: products[5].spec, unitPrice: 299, quantity: 420 }] },
     },
+    include: orderItemsInclude,
   });
   await prisma.order.create({
     data: {
@@ -177,13 +189,82 @@ async function main() {
     },
   });
 
-  // 7. 售后退款
+  // 7. 售后退款（严格绑定真实订单商品行的 orderItemId / productId / skuCode）
+  const bindSeedAfterSaleItem = (
+    order: typeof order1,
+    expectedProduct: (typeof products)[number],
+    refundQty: number,
+    refundAmount: number
+  ) => {
+    const matched = order.items.find(
+      (it) =>
+        it.productId === expectedProduct.id &&
+        it.product.skuCode === expectedProduct.skuCode &&
+        it.productName === expectedProduct.name &&
+        it.spec === expectedProduct.spec
+    );
+    if (!matched) {
+      throw new Error(
+        `种子数据校验失败：订单 ${order.orderNo} 未找到匹配 SKU(${expectedProduct.skuCode}) 的商品行`
+      );
+    }
+    if (refundQty <= 0 || refundQty > matched.quantity) {
+      throw new Error(
+        `种子数据校验失败：订单 ${order.orderNo} 售后数量 ${refundQty} 超出下单数量 ${matched.quantity}`
+      );
+    }
+    if (refundAmount <= 0 || refundAmount > order.totalAmount) {
+      throw new Error(
+        `种子数据校验失败：订单 ${order.orderNo} 售后金额 ${refundAmount} 超出订单总额 ${order.totalAmount}`
+      );
+    }
+    return {
+      orderId: order.id,
+      userId: order.userId,
+      orderItemId: matched.id,
+      productId: matched.productId,
+      skuCode: matched.product.skuCode,
+      productName: matched.productName,
+      spec: matched.spec,
+      quantity: refundQty,
+      refundAmount,
+    };
+  };
+
   await prisma.afterSale.createMany({
     data: [
-      { refundNo: "RF-20261228-001", orderId: order1.id, userId: buyers[0].id, productName: "复古擦色小皮鞋", spec: "白色/40码", quantity: 1, refundAmount: 139, refundType: "RETURN_REFUND", refundChannel: "微信原路退回", reason: "尺码偏小半码，希望退货重拍", status: "PENDING" },
-      { refundNo: "RF-20261228-002", orderId: order2.id, userId: buyers[1].id, productName: "斜纹棉复古工装夹克", spec: "米白/L码", quantity: 1, refundAmount: 158, refundType: "REFUND_ONLY", refundChannel: "支付宝原路退回", reason: "未发货前多拍了一件", status: "PENDING" },
-      { refundNo: "RF-20261227-003", orderId: order3.id, userId: buyers[2].id, productName: "飞织透气缓震运动鞋", spec: "白色/40码", quantity: 1, refundAmount: 108, refundType: "REFUND_ONLY", refundChannel: "微信原路退回", reason: "活动价差退补", status: "COMPLETED" },
-      { refundNo: "RF-20261226-004", orderId: order4.id, userId: buyers[3].id, productName: "极简降噪蓝牙头戴耳机", spec: "雾霾蓝/标准版", quantity: 2, refundAmount: 598, refundType: "RETURN_REFUND", refundChannel: "对公账户退回", reason: "外包装物流挤压破损", status: "REJECTED" },
+      {
+        refundNo: "RF-20261228-001",
+        ...bindSeedAfterSaleItem(order1, products[0], 1, 139),
+        refundType: "RETURN_REFUND",
+        refundChannel: "微信原路退回",
+        reason: "尺码偏小半码，希望退货重拍",
+        status: "PENDING",
+      },
+      {
+        refundNo: "RF-20261228-002",
+        ...bindSeedAfterSaleItem(order2, products[1], 1, 158),
+        refundType: "REFUND_ONLY",
+        refundChannel: "支付宝原路退回",
+        reason: "未发货前多拍了一件",
+        status: "PENDING",
+      },
+      {
+        refundNo: "RF-20261227-003",
+        ...bindSeedAfterSaleItem(order3, products[2], 1, 108),
+        refundType: "REFUND_ONLY",
+        refundChannel: "微信原路退回",
+        reason: "活动价差退补",
+        status: "COMPLETED",
+      },
+      {
+        refundNo: "RF-20261226-004",
+        ...bindSeedAfterSaleItem(order4, products[5], 2, 598),
+        refundType: "RETURN_REFUND",
+        refundChannel: "对公账户退回",
+        reason: "外包装物流挤压破损",
+        status: "REJECTED",
+      },
     ],
   });
 
