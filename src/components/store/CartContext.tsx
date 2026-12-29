@@ -210,12 +210,59 @@ export function safeWriteCartItems(
   }
 }
 
+export function reconcileCartItemList(
+  items: CartItem[],
+  submitted: Array<{ productId: string; quantity: number }>
+): CartItem[] {
+  if (submitted.length === 0 || items.length === 0) return items;
+  const submittedMap = new Map<string, number>();
+  for (const s of submitted) {
+    if (!s || typeof s.productId !== "string" || !Number.isFinite(s.quantity) || s.quantity <= 0) {
+      continue;
+    }
+    submittedMap.set(s.productId, (submittedMap.get(s.productId) || 0) + Math.floor(s.quantity));
+  }
+  if (submittedMap.size === 0) return items;
+
+  const nextItems: CartItem[] = [];
+  for (const item of items) {
+    const orderedQty = submittedMap.get(item.productId);
+    if (!orderedQty) {
+      nextItems.push(item);
+      continue;
+    }
+    const remaining = item.quantity - orderedQty;
+    if (remaining > 0) {
+      nextItems.push({ ...item, quantity: remaining });
+    }
+  }
+  return nextItems;
+}
+
+export function reconcileStoredCartForScopeKey(
+  storageKey: string,
+  submitted: Array<{ productId: string; quantity: number }>,
+  storageOverride?: Storage | null
+): boolean {
+  const storage = storageOverride !== undefined ? storageOverride : getSafeLocalStorage();
+  if (!storage) return false;
+  try {
+    const raw = storage.getItem(storageKey);
+    if (raw === null) return true;
+    const parsed = parseStoredCartItems(raw);
+    if (!parsed.valid) return true;
+    const reconciled = reconcileCartItemList(parsed.items, submitted);
+    return safeWriteCartItems(storageKey, reconciled, storage);
+  } catch {
+    return false;
+  }
+}
+
 /**
  * 按作用域读取购物车：
  * - unknown：永不读写本地存储；
- * - user:<id>：仅读取该 userId 专属 v2 键，绝不把全局旧 v1 迁入登录账号；
- * - guest：优先读取已有有效 guest v2（绝不覆盖）；仅在无有效 guest v2 且存在有效旧 v1 时，
- *   先安全写入 guest v2 并回读确认成功，最后才清理旧 v1 键。
+ * - guest / user:<id>：安全清理旧版未隔离全局键 smart-commerce-store-cart-v1（防止前一登录者数据泄漏到游客或任何新账号），
+ *   仅读取对应 v2 隔离键，绝不把旧全局数据注入任何账号或游客购物车。
  */
 export function loadCartItemsForScope(
   scope: CartScope,
@@ -225,48 +272,18 @@ export function loadCartItemsForScope(
   const storage = storageOverride !== undefined ? storageOverride : getSafeLocalStorage();
   if (!storage) return [];
 
-  if (scope.kind === "user") {
-    try {
-      const parsed = parseStoredCartItems(storage.getItem(scope.storageKey));
-      return parsed.valid ? parsed.items : [];
-    } catch {
-      return [];
-    }
+  try {
+    storage.removeItem(LEGACY_CART_STORAGE_KEY);
+  } catch {
+    // 忽略隐私模式或只读存储异常
   }
 
-  // guest 作用域
   try {
-    const guestParsed = parseStoredCartItems(storage.getItem(GUEST_CART_STORAGE_KEY));
-    if (guestParsed.valid) {
-      return guestParsed.items;
-    }
+    const parsed = parseStoredCartItems(storage.getItem(scope.storageKey));
+    return parsed.valid ? parsed.items : [];
   } catch {
     return [];
   }
-
-  // 无有效 guest v2 时，尝试从旧键 v1 安全迁移
-  let legacyRaw: string | null = null;
-  try {
-    legacyRaw = storage.getItem(LEGACY_CART_STORAGE_KEY);
-  } catch {
-    return [];
-  }
-
-  const legacyParsed = parseStoredCartItems(legacyRaw);
-  if (!legacyParsed.valid) {
-    return [];
-  }
-
-  const migratedOk = safeWriteCartItems(GUEST_CART_STORAGE_KEY, legacyParsed.items, storage);
-  if (migratedOk) {
-    try {
-      storage.removeItem(LEGACY_CART_STORAGE_KEY);
-    } catch {
-      // 忽略清理异常
-    }
-  }
-
-  return legacyParsed.items;
 }
 
 const CartContext = createContext<CartContextValue | null>(null);
@@ -288,12 +305,18 @@ export function CartProvider({ children }: { children: React.ReactNode }) {
   const cartStateRef = useRef<ScopedCartState>(cartState);
   cartStateRef.current = cartState;
 
+  const loggingOutRef = useRef(loggingOut);
+  loggingOutRef.current = loggingOut;
+
   const mountedRef = useRef(true);
   const syncSeqRef = useRef(0);
   const sessionAbortRef = useRef<AbortController | null>(null);
   const inFlightSyncRef = useRef(false);
   const lastSyncStartedAtRef = useRef(0);
-  const checkoutLockVersionRef = useRef<number | null>(null);
+  const checkoutLockOwnerRef = useRef<{ scopeKey: string; scopeVersion: number } | null>(null);
+  const pendingReconciliationsRef = useRef<
+    Map<string, Array<{ productId: string; quantity: number }>>
+  >(new Map());
   const prevBuyerSignalRef = useRef<{
     initialized: boolean;
     buyerId: string | null;
@@ -309,7 +332,7 @@ export function CartProvider({ children }: { children: React.ReactNode }) {
   const hydrated = cartState.scope.kind !== "unknown";
 
   const resetCheckoutLock = useCallback(() => {
-    checkoutLockVersionRef.current = null;
+    checkoutLockOwnerRef.current = null;
     setCheckoutLockedState(false);
   }, []);
 
@@ -317,24 +340,32 @@ export function CartProvider({ children }: { children: React.ReactNode }) {
     (locked: boolean) => {
       if (locked) {
         const latest = cartStateRef.current;
-        if (latest.scope.kind === "unknown" || latest.scopeVersion !== currentScopeVersion) {
+        if (
+          !currentScopeKey ||
+          latest.scope.kind === "unknown" ||
+          latest.scopeVersion !== currentScopeVersion
+        ) {
           return;
         }
-        checkoutLockVersionRef.current = currentScopeVersion;
+        checkoutLockOwnerRef.current = {
+          scopeKey: currentScopeKey,
+          scopeVersion: currentScopeVersion,
+        };
         setCheckoutLockedState(true);
         return;
       }
       // 防止旧作用域 checkout 结束时的 finally 误解锁新作用域正在进行的 checkout
+      const owner = checkoutLockOwnerRef.current;
       if (
-        checkoutLockVersionRef.current !== null &&
-        checkoutLockVersionRef.current !== currentScopeVersion
+        owner !== null &&
+        (owner.scopeKey !== currentScopeKey || owner.scopeVersion !== currentScopeVersion)
       ) {
         return;
       }
-      checkoutLockVersionRef.current = null;
+      checkoutLockOwnerRef.current = null;
       setCheckoutLockedState(false);
     },
-    [currentScopeVersion]
+    [currentScopeKey, currentScopeVersion]
   );
 
   const invalidateToUnknownScope = useCallback(() => {
@@ -362,6 +393,11 @@ export function CartProvider({ children }: { children: React.ReactNode }) {
         return;
       }
 
+      // logout DELETE 在途期间严禁恢复任何旧用户或游客作用域
+      if (loggingOutRef.current) {
+        return;
+      }
+
       const prev = cartStateRef.current;
       const prevKey = getScopeStorageKey(prev.scope);
       if (prevKey === nextScope.storageKey) {
@@ -370,7 +406,15 @@ export function CartProvider({ children }: { children: React.ReactNode }) {
       }
 
       // 切换账号或从未知态切换到明确作用域：先加载目标作用域数据，再原子替换
-      const nextItems = loadCartItemsForScope(nextScope);
+      let nextItems = loadCartItemsForScope(nextScope);
+      let hasPendingReconciliation = false;
+      const pending = pendingReconciliationsRef.current.get(nextScope.storageKey);
+      if (pending && pending.length > 0) {
+        pendingReconciliationsRef.current.delete(nextScope.storageKey);
+        nextItems = reconcileCartItemList(nextItems, pending);
+        hasPendingReconciliation = true;
+      }
+
       if (prev.scope.kind !== "unknown") {
         resetCheckoutLock();
         setDrawerOpen(false);
@@ -384,7 +428,7 @@ export function CartProvider({ children }: { children: React.ReactNode }) {
           scope: nextScope,
           items: nextItems,
           scopeVersion: current.scopeVersion + 1,
-          dirty: false,
+          dirty: hasPendingReconciliation,
         };
         cartStateRef.current = next;
         return next;
@@ -395,12 +439,20 @@ export function CartProvider({ children }: { children: React.ReactNode }) {
 
   const syncAuthSession = useCallback(
     async (options?: { force?: boolean; invalidateFirst?: boolean }) => {
+      // logout DELETE 在途期间直接阻断所有 focus/route/storage 等触发的 GET，等待退出结束后再核验
+      if (loggingOutRef.current) {
+        return;
+      }
+
       const force = Boolean(options?.force);
       const invalidateFirst = Boolean(options?.invalidateFirst);
 
       if (!force) {
         const now = Date.now();
-        if (inFlightSyncRef.current || now - lastSyncStartedAtRef.current < PASSIVE_SYNC_MIN_INTERVAL_MS) {
+        if (
+          inFlightSyncRef.current ||
+          now - lastSyncStartedAtRef.current < PASSIVE_SYNC_MIN_INTERVAL_MS
+        ) {
           return;
         }
       }
@@ -425,11 +477,11 @@ export function CartProvider({ children }: { children: React.ReactNode }) {
           signal: controller.signal,
         });
 
-        if (!mountedRef.current || seq !== syncSeqRef.current) return;
+        if (!mountedRef.current || seq !== syncSeqRef.current || loggingOutRef.current) return;
 
         if (res.status === 401) {
           const data = await res.json().catch(() => null);
-          if (!mountedRef.current || seq !== syncSeqRef.current) return;
+          if (!mountedRef.current || seq !== syncSeqRef.current || loggingOutRef.current) return;
           if (data && data.authReady === false) {
             applyResolvedScope({ kind: "unknown" });
             return;
@@ -445,7 +497,7 @@ export function CartProvider({ children }: { children: React.ReactNode }) {
         }
 
         const data = await res.json().catch(() => null);
-        if (!mountedRef.current || seq !== syncSeqRef.current) return;
+        if (!mountedRef.current || seq !== syncSeqRef.current || loggingOutRef.current) return;
 
         if (
           data?.authenticated === true &&
@@ -468,7 +520,12 @@ export function CartProvider({ children }: { children: React.ReactNode }) {
 
         applyResolvedScope({ kind: "unknown" });
       } catch {
-        if (!mountedRef.current || seq !== syncSeqRef.current || controller.signal.aborted) {
+        if (
+          !mountedRef.current ||
+          seq !== syncSeqRef.current ||
+          controller.signal.aborted ||
+          loggingOutRef.current
+        ) {
           return;
         }
         // 网络错误/离线：进入 unknown 态，防止泄露旧账号数据或误写 guest
@@ -500,6 +557,7 @@ export function CartProvider({ children }: { children: React.ReactNode }) {
 
   // 初始化与路由变化时向服务端核验真实会话身份
   useEffect(() => {
+    if (loggingOutRef.current) return;
     void syncAuthSession({ force: true });
   }, [pathname, syncAuthSession]);
 
@@ -509,7 +567,8 @@ export function CartProvider({ children }: { children: React.ReactNode }) {
     const prev = prevBuyerSignalRef.current;
 
     if (loggingOut) {
-      // 正在执行登出：立即清空内存态并中止旧请求，等待 DELETE 完成后再核验真实身份
+      // 正在执行登出：立即锁定 loggingOutRef、清空内存态并中止在途 GET，等待 DELETE 完成后再核验真实身份
+      loggingOutRef.current = true;
       syncSeqRef.current += 1;
       if (sessionAbortRef.current) {
         sessionAbortRef.current.abort();
@@ -526,7 +585,8 @@ export function CartProvider({ children }: { children: React.ReactNode }) {
     }
 
     if (prev.loggingOut) {
-      // 登出请求结束：向服务端核验真实会话（成功则切为 guest，失败则按服务端真实态处理）
+      // 登出请求结束：解除阻断并向服务端核验真实会话（成功则切为 guest，失败则按服务端真实态处理）
+      loggingOutRef.current = false;
       prevBuyerSignalRef.current = {
         initialized: true,
         buyerId: nextBuyerId,
@@ -565,20 +625,25 @@ export function CartProvider({ children }: { children: React.ReactNode }) {
     if (typeof window === "undefined") return;
 
     const handleAuthChanged = () => {
+      if (loggingOutRef.current) return;
       void syncAuthSession({ force: true, invalidateFirst: true });
     };
 
     const handleVisibilityChange = () => {
+      if (loggingOutRef.current) return;
       if (document.visibilityState === "visible") {
         void syncAuthSession({ force: false });
       }
     };
 
     const handleWindowFocus = () => {
+      if (loggingOutRef.current) return;
       void syncAuthSession({ force: false });
     };
 
     const handleStorage = (event: StorageEvent) => {
+      if (loggingOutRef.current) return;
+
       const storage = getSafeLocalStorage();
       if (storage && event.storageArea && event.storageArea !== storage) {
         return;
@@ -658,7 +723,9 @@ export function CartProvider({ children }: { children: React.ReactNode }) {
     (payload: AddToCartPayload): { ok: boolean; message: string } => {
       if (!currentScopeKey || cartStateRef.current.scope.kind === "unknown") {
         showToast("正在校验登录状态，请稍后再试");
-        void syncAuthSession({ force: true });
+        if (!loggingOutRef.current) {
+          void syncAuthSession({ force: true });
+        }
         return { ok: false, message: "正在校验登录状态，请稍后再试" };
       }
       if (checkoutLocked) {
@@ -838,39 +905,40 @@ export function CartProvider({ children }: { children: React.ReactNode }) {
   );
 
   /**
-   * 结算成功后仅按本次提交快照精确核销对应商品与数量，
-   * 绝不误删结算期间新勾选或未参与本次结算的其他商品；
-   * 若结算在途期间账号作用域已切换，则丢弃旧作用域回包，绝不误改新购物车。
+   * 结算成功后仅按本次提交快照精确核销对应商品与数量：
+   * - 仍处于原始账号作用域（含短暂 unknown 后恢复同账号）：直接核销当前内存态并持久化；
+   * - 处于 unknown（临时网络失败）或已切换到其他账号/游客：绝不修改当前内存态与其他账号键，
+   *   仅精准核销原始账号存储作用域（currentScopeKey）中的已购数量，恢复同账号时不会重现已购商品。
    */
   const reconcileCheckedOutItems = useCallback(
     (submitted: Array<{ productId: string; quantity: number }>) => {
-      if (!currentScopeKey) return;
-      const submittedMap = new Map<string, number>();
-      for (const s of submitted) {
-        submittedMap.set(s.productId, (submittedMap.get(s.productId) || 0) + s.quantity);
+      if (!currentScopeKey || submitted.length === 0) return;
+
+      const latest = cartStateRef.current;
+      const isSameActiveScope =
+        latest.scope.kind !== "unknown" && latest.scope.storageKey === currentScopeKey;
+
+      if (isSameActiveScope) {
+        setCartState((prev) => {
+          if (prev.scope.kind === "unknown" || prev.scope.storageKey !== currentScopeKey) {
+            return prev;
+          }
+          const nextItems = reconcileCartItemList(prev.items, submitted);
+          const next: ScopedCartState = { ...prev, items: nextItems, dirty: true };
+          cartStateRef.current = next;
+          return next;
+        });
+        return;
       }
-      setCartState((prev) => {
-        if (prev.scope.kind === "unknown" || prev.scopeVersion !== currentScopeVersion) {
-          return prev;
-        }
-        const nextItems: CartItem[] = [];
-        for (const item of prev.items) {
-          const orderedQty = submittedMap.get(item.productId);
-          if (!orderedQty) {
-            nextItems.push(item);
-            continue;
-          }
-          const remaining = item.quantity - orderedQty;
-          if (remaining > 0) {
-            nextItems.push({ ...item, quantity: remaining });
-          }
-        }
-        const next: ScopedCartState = { ...prev, items: nextItems, dirty: true };
-        cartStateRef.current = next;
-        return next;
-      });
+
+      // 当前处于 unknown 或已切换至其他账号：仅核销原始账号对应的持久化作用域，绝不触碰当前其他账号购物车
+      const persisted = reconcileStoredCartForScopeKey(currentScopeKey, submitted);
+      if (!persisted) {
+        const existingQueue = pendingReconciliationsRef.current.get(currentScopeKey) || [];
+        pendingReconciliationsRef.current.set(currentScopeKey, [...existingQueue, ...submitted]);
+      }
     },
-    [currentScopeKey, currentScopeVersion]
+    [currentScopeKey]
   );
 
   const clearSelected = useCallback(() => {
