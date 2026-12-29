@@ -175,6 +175,10 @@ export default function AdminOrdersPage() {
   const loadRequestTokenRef = useRef(0);
   const toastTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const selectAllCheckboxRef = useRef<HTMLInputElement>(null);
+  const fallbackFocusRef = useRef<HTMLButtonElement>(null);
+  const focusRestoreRafRef = useRef<number | null>(null);
+  const batchResultOpenRef = useRef(false);
+  const detailOpenRef = useRef(false);
 
   // 详情抽屉状态（按 orderId + requestToken 绑定，切换时立即清空旧 detail 并禁用操作）
   const [detailOpen, setDetailOpen] = useState(false);
@@ -186,7 +190,35 @@ export default function AdminOrdersPage() {
   const activeOrderIdRef = useRef<string | null>(null);
   const detailRequestTokenRef = useRef<number>(0);
 
+  const restoreFocusIfLost = useCallback(() => {
+    if (typeof window === "undefined") return;
+    if (focusRestoreRafRef.current !== null) {
+      window.cancelAnimationFrame(focusRestoreRafRef.current);
+    }
+    focusRestoreRafRef.current = window.requestAnimationFrame(() => {
+      focusRestoreRafRef.current = null;
+      // 若另一层对话框已处于打开状态，绝不覆盖其内部焦点
+      if (batchResultOpenRef.current || detailOpenRef.current) {
+        return;
+      }
+      const active = document.activeElement;
+      const focusLost =
+        !active ||
+        active === document.body ||
+        active === document.documentElement ||
+        !(active instanceof HTMLElement) ||
+        !active.isConnected;
+      if (focusLost) {
+        const target = fallbackFocusRef.current;
+        if (target && target.isConnected && !target.disabled) {
+          target.focus();
+        }
+      }
+    });
+  }, []);
+
   const closeDetail = useCallback(() => {
+    detailOpenRef.current = false;
     detailRequestTokenRef.current += 1;
     activeOrderIdRef.current = null;
     setActiveOrderId(null);
@@ -195,11 +227,29 @@ export default function AdminOrdersPage() {
     setDetail(null);
   }, []);
 
+  const closeBatchResultModal = useCallback(() => {
+    batchResultOpenRef.current = false;
+    setBatchResult(null);
+  }, []);
+
   const detailDialogRef = useAccessibleDialog<HTMLDivElement>({
     open: detailOpen,
     canClose: !submitting,
     onClose: closeDetail,
   });
+
+  const anyDialogOpen = Boolean(batchResult) || detailOpen;
+  const wasAnyDialogOpenRef = useRef(false);
+
+  useEffect(() => {
+    batchResultOpenRef.current = Boolean(batchResult);
+    detailOpenRef.current = detailOpen;
+
+    if (wasAnyDialogOpenRef.current && !anyDialogOpen) {
+      restoreFocusIfLost();
+    }
+    wasAnyDialogOpenRef.current = anyDialogOpen;
+  }, [anyDialogOpen, batchResult, detailOpen, restoreFocusIfLost]);
 
   const showToast = useCallback((type: "success" | "error", text: string) => {
     if (toastTimerRef.current) {
@@ -217,6 +267,10 @@ export default function AdminOrdersPage() {
     return () => {
       if (toastTimerRef.current) {
         clearTimeout(toastTimerRef.current);
+      }
+      if (focusRestoreRafRef.current !== null) {
+        window.cancelAnimationFrame(focusRestoreRafRef.current);
+        focusRestoreRafRef.current = null;
       }
     };
   }, []);
@@ -357,6 +411,7 @@ export default function AdminOrdersPage() {
 
   const openBatchResultModal = useCallback(
     (nextResult: BatchResultState) => {
+      batchResultOpenRef.current = true;
       closeDetail();
       setBatchResult(nextResult);
     },
@@ -368,6 +423,8 @@ export default function AdminOrdersPage() {
       if (submittingRef.current && !options?.allowDuringSubmit) {
         return;
       }
+      batchResultOpenRef.current = false;
+      detailOpenRef.current = true;
       setBatchResult(null);
       const requestToken = ++detailRequestTokenRef.current;
       activeOrderIdRef.current = orderId;
@@ -418,6 +475,7 @@ export default function AdminOrdersPage() {
 
   const handleInspectOrderFromBatchResult = useCallback(
     (orderId: string) => {
+      batchResultOpenRef.current = false;
       setBatchResult(null);
       void openDetail(orderId);
     },
@@ -745,6 +803,7 @@ export default function AdminOrdersPage() {
                 导出 CSV
               </button>
               <button
+                ref={fallbackFocusRef}
                 type="button"
                 disabled={submitting}
                 onClick={() => {
@@ -1111,7 +1170,7 @@ export default function AdminOrdersPage() {
       {/* 批量操作完整结果与跳过明细弹窗（需手动关闭，不自动消失） */}
       <OrderBatchResultModal
         result={batchResult}
-        onClose={() => setBatchResult(null)}
+        onClose={closeBatchResultModal}
         onInspectOrder={handleInspectOrderFromBatchResult}
       />
 

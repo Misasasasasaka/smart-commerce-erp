@@ -55,6 +55,8 @@ export interface BatchSkippedDetail {
   currentStatus?: string;
   skipCode?: string;
   suggestedAction?: string;
+  /** 是否允许点击跳转订单详情（原始 orderNo 为空/空白或 skipCode===NOT_FOUND 时为 false） */
+  inspectable?: boolean;
 }
 
 export interface BatchUpdatedDetail {
@@ -295,18 +297,19 @@ export function normalizeBatchPatchResponse(raw: unknown): {
     .filter((item): item is Record<string, unknown> => Boolean(item && typeof item === "object"))
     .map((item) => {
       const id = typeof item.id === "string" && item.id.trim() ? item.id.trim() : undefined;
+      const rawOrderNo = typeof item.orderNo === "string" ? item.orderNo.trim() : "";
       const skipCode =
         typeof item.skipCode === "string" && item.skipCode.trim()
           ? item.skipCode.trim()
           : undefined;
-      const orderNo =
-        typeof item.orderNo === "string" && item.orderNo.trim()
-          ? item.orderNo.trim()
-          : id
-          ? `订单ID: ${id}`
-          : skipCode === "NOT_FOUND"
-          ? "未知订单（已不存在）"
-          : "未知订单";
+      const inspectable = Boolean(id && rawOrderNo && skipCode !== "NOT_FOUND");
+      const orderNo = rawOrderNo
+        ? rawOrderNo
+        : id
+        ? `订单ID: ${id}`
+        : skipCode === "NOT_FOUND"
+        ? "未知订单（已不存在）"
+        : "未知订单";
       return {
         id,
         orderNo,
@@ -325,6 +328,7 @@ export function normalizeBatchPatchResponse(raw: unknown): {
           typeof item.suggestedAction === "string" && item.suggestedAction.trim()
             ? item.suggestedAction.trim()
             : undefined,
+        inspectable,
       };
     });
 
@@ -490,7 +494,7 @@ export function OrderBatchResultModal({
                     >
                       <div className="flex flex-wrap items-center justify-between gap-2">
                         <div className="flex flex-wrap items-center gap-2 min-w-0">
-                          {item.id && item.skipCode !== "NOT_FOUND" ? (
+                          {item.id && item.inspectable !== false && item.skipCode !== "NOT_FOUND" ? (
                             <button
                               type="button"
                               onClick={() => onInspectOrder(item.id!)}
@@ -502,9 +506,11 @@ export function OrderBatchResultModal({
                           ) : (
                             <span className="inline-flex items-center gap-1.5 font-mono font-semibold text-[var(--el-text-color-primary)]">
                               <span>{item.orderNo}</span>
-                              {item.skipCode === "NOT_FOUND" && (
+                              {(item.skipCode === "NOT_FOUND" || item.inspectable === false) && (
                                 <span className="font-sans text-[10px] font-normal text-[var(--el-text-color-secondary)]">
-                                  （记录不存在，无法查看详情）
+                                  {item.skipCode === "NOT_FOUND"
+                                    ? "（记录不存在，无法查看详情）"
+                                    : "（缺少订单号，无法查看详情）"}
                                 </span>
                               )}
                             </span>
