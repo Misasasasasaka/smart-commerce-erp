@@ -306,6 +306,9 @@ export default function AdminOrdersPage() {
     }
   }, [buildQueryString, showToast]);
 
+  const latestLoadRef = useRef(load);
+  latestLoadRef.current = load;
+
   useEffect(() => {
     load();
   }, [load]);
@@ -352,8 +355,20 @@ export default function AdminOrdersPage() {
     batchPreflight.COMPLETED.prefiltered.length > 0 ||
     batchPreflight.CLOSED.prefiltered.length > 0;
 
+  const openBatchResultModal = useCallback(
+    (nextResult: BatchResultState) => {
+      closeDetail();
+      setBatchResult(nextResult);
+    },
+    [closeDetail]
+  );
+
   const openDetail = useCallback(
-    async (orderId: string) => {
+    async (orderId: string, options?: { allowDuringSubmit?: boolean }) => {
+      if (submittingRef.current && !options?.allowDuringSubmit) {
+        return;
+      }
+      setBatchResult(null);
       const requestToken = ++detailRequestTokenRef.current;
       activeOrderIdRef.current = orderId;
       setActiveOrderId(orderId);
@@ -441,9 +456,9 @@ export default function AdminOrdersPage() {
       }
       const label = ORDER_STATUS_LABEL[next]?.label || next;
       showToast("success", `订单状态已更新为「${label}」`);
-      await load();
+      await latestLoadRef.current();
       if (detailOpen && activeOrderIdRef.current === id) {
-        await openDetail(id);
+        await openDetail(id, { allowDuringSubmit: true });
       }
     } catch {
       showToast("error", "请求失败，请重试");
@@ -463,6 +478,7 @@ export default function AdminOrdersPage() {
       return;
     }
 
+    closeDetail();
     submittingRef.current = true;
     setSubmitting(true);
     setActiveBatchAction(next);
@@ -501,20 +517,18 @@ export default function AdminOrdersPage() {
             ? "无权限执行该批量订单操作"
             : `${actionLabel}失败（HTTP ${res.status}）`);
         showToast("error", errorMsg);
-        if (prefiltered.length > 0) {
-          setBatchResult({
-            action: next,
-            actionLabel,
-            selectedTotal,
-            submittedCount,
-            updatedCount: 0,
-            updated: [],
-            prefiltered,
-            backendSkippedCount: 0,
-            backendSkipped: [],
-            requestError: errorMsg,
-          });
-        }
+        openBatchResultModal({
+          action: next,
+          actionLabel,
+          selectedTotal,
+          submittedCount,
+          updatedCount: 0,
+          updated: [],
+          prefiltered,
+          backendSkippedCount: 0,
+          backendSkipped: [],
+          requestError: errorMsg,
+        });
         return;
       }
 
@@ -528,7 +542,7 @@ export default function AdminOrdersPage() {
         } else {
           const emptyMsg = `${actionLabel}未更新任何订单，请刷新后核对订单状态`;
           showToast("error", emptyMsg);
-          setBatchResult({
+          openBatchResultModal({
             action: next,
             actionLabel,
             selectedTotal,
@@ -553,7 +567,7 @@ export default function AdminOrdersPage() {
           normalized.updatedCount > 0 ? "success" : "error",
           `${actionLabel}完成：${summaryParts.join("，")}`
         );
-        setBatchResult({
+        openBatchResultModal({
           action: next,
           actionLabel,
           selectedTotal,
@@ -567,24 +581,22 @@ export default function AdminOrdersPage() {
         });
       }
 
-      await load();
+      await latestLoadRef.current();
     } catch {
       const netError = "网络异常，批量操作请求失败，请检查网络后重试";
       showToast("error", netError);
-      if (prefiltered.length > 0) {
-        setBatchResult({
-          action: next,
-          actionLabel,
-          selectedTotal,
-          submittedCount,
-          updatedCount: 0,
-          updated: [],
-          prefiltered,
-          backendSkippedCount: 0,
-          backendSkipped: [],
-          requestError: netError,
-        });
-      }
+      openBatchResultModal({
+        action: next,
+        actionLabel,
+        selectedTotal,
+        submittedCount,
+        updatedCount: 0,
+        updated: [],
+        prefiltered,
+        backendSkippedCount: 0,
+        backendSkipped: [],
+        requestError: netError,
+      });
     } finally {
       submittingRef.current = false;
       setSubmitting(false);
@@ -593,7 +605,7 @@ export default function AdminOrdersPage() {
   }
 
   function toggleSelectAll() {
-    if (orders.length === 0) return;
+    if (submittingRef.current || orders.length === 0) return;
     if (visibleSelectedIds.length === orders.length) {
       setSelectedIds([]);
     } else {
@@ -602,6 +614,7 @@ export default function AdminOrdersPage() {
   }
 
   function toggleSelectOne(id: string) {
+    if (submittingRef.current) return;
     setSelectedIds((prev) => {
       const currentVisible = prev.filter((item) => orders.some((o) => o.id === item));
       return currentVisible.includes(id)
@@ -733,8 +746,12 @@ export default function AdminOrdersPage() {
               </button>
               <button
                 type="button"
-                onClick={load}
-                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-medium border border-[var(--el-border-color-light)] bg-[var(--el-fill-color-blank)] text-[var(--el-text-color-regular)] hover:border-[#409eff] hover:text-[#409eff] transition"
+                disabled={submitting}
+                onClick={() => {
+                  if (submittingRef.current) return;
+                  void load();
+                }}
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-medium border border-[var(--el-border-color-light)] bg-[var(--el-fill-color-blank)] text-[var(--el-text-color-regular)] hover:border-[#409eff] hover:text-[#409eff] transition disabled:opacity-50 disabled:cursor-not-allowed"
               >
                 <RefreshCw className={`w-3.5 h-3.5 ${loading ? "animate-spin" : ""}`} />
                 刷新
@@ -747,6 +764,7 @@ export default function AdminOrdersPage() {
             <form
               onSubmit={(e) => {
                 e.preventDefault();
+                if (submittingRef.current) return;
                 setSelectedIds([]);
                 setQ(searchInput.trim());
               }}
@@ -756,21 +774,25 @@ export default function AdminOrdersPage() {
                 <Search className="w-3.5 h-3.5 text-[var(--el-text-color-secondary)] absolute left-3 top-1/2 -translate-y-1/2" />
                 <input
                   value={searchInput}
+                  disabled={submitting}
                   onChange={(e) => setSearchInput(e.target.value)}
                   placeholder="搜索订单号 / 客户名 / 物流单号..."
-                  className="w-full pl-8 pr-3 py-1.5 text-xs rounded-lg border border-[var(--el-border-color-light)] bg-[var(--el-fill-color-blank)] text-[var(--el-text-color-primary)] focus:outline-none focus:border-[#409eff]"
+                  className="w-full pl-8 pr-3 py-1.5 text-xs rounded-lg border border-[var(--el-border-color-light)] bg-[var(--el-fill-color-blank)] text-[var(--el-text-color-primary)] focus:outline-none focus:border-[#409eff] disabled:opacity-50"
                 />
               </div>
               <button
                 type="submit"
-                className="px-3 py-1.5 rounded-lg bg-[#409eff] text-white text-xs font-medium hover:bg-[#1677ff] transition"
+                disabled={submitting}
+                className="px-3 py-1.5 rounded-lg bg-[#409eff] text-white text-xs font-medium hover:bg-[#1677ff] transition disabled:opacity-50 disabled:cursor-not-allowed"
               >
                 搜索
               </button>
               {(q || channel !== "ALL" || paymentMethod !== "ALL" || status !== "ALL") && (
                 <button
                   type="button"
+                  disabled={submitting}
                   onClick={() => {
+                    if (submittingRef.current) return;
                     setSelectedIds([]);
                     setSearchInput("");
                     setQ("");
@@ -778,7 +800,7 @@ export default function AdminOrdersPage() {
                     setPaymentMethod("ALL");
                     setStatus("ALL");
                   }}
-                  className="px-2.5 py-1.5 rounded-lg border border-[var(--el-border-color-light)] text-xs text-[var(--el-text-color-secondary)] hover:text-[var(--el-text-color-primary)]"
+                  className="px-2.5 py-1.5 rounded-lg border border-[var(--el-border-color-light)] text-xs text-[var(--el-text-color-secondary)] hover:text-[var(--el-text-color-primary)] disabled:opacity-50 disabled:cursor-not-allowed"
                 >
                   重置
                 </button>
@@ -787,11 +809,13 @@ export default function AdminOrdersPage() {
 
             <select
               value={channel}
+              disabled={submitting}
               onChange={(e) => {
+                if (submittingRef.current) return;
                 setSelectedIds([]);
                 setChannel(e.target.value);
               }}
-              className="px-2.5 py-1.5 text-xs rounded-lg border border-[var(--el-border-color-light)] bg-[var(--el-fill-color-blank)] text-[var(--el-text-color-primary)]"
+              className="px-2.5 py-1.5 text-xs rounded-lg border border-[var(--el-border-color-light)] bg-[var(--el-fill-color-blank)] text-[var(--el-text-color-primary)] disabled:opacity-50 disabled:cursor-not-allowed"
             >
               <option value="ALL">全部渠道</option>
               {channels.map((c) => (
@@ -803,11 +827,13 @@ export default function AdminOrdersPage() {
 
             <select
               value={paymentMethod}
+              disabled={submitting}
               onChange={(e) => {
+                if (submittingRef.current) return;
                 setSelectedIds([]);
                 setPaymentMethod(e.target.value);
               }}
-              className="px-2.5 py-1.5 text-xs rounded-lg border border-[var(--el-border-color-light)] bg-[var(--el-fill-color-blank)] text-[var(--el-text-color-primary)]"
+              className="px-2.5 py-1.5 text-xs rounded-lg border border-[var(--el-border-color-light)] bg-[var(--el-fill-color-blank)] text-[var(--el-text-color-primary)] disabled:opacity-50 disabled:cursor-not-allowed"
             >
               <option value="ALL">全部支付方式</option>
               {paymentMethods.map((p) => (
@@ -824,11 +850,13 @@ export default function AdminOrdersPage() {
               <button
                 key={t.key}
                 type="button"
+                disabled={submitting}
                 onClick={() => {
+                  if (submittingRef.current) return;
                   setSelectedIds([]);
                   setStatus(t.key);
                 }}
-                className={`px-3 py-1.5 rounded-lg text-xs font-medium border transition ${
+                className={`px-3 py-1.5 rounded-lg text-xs font-medium border transition disabled:opacity-50 disabled:cursor-not-allowed ${
                   status === t.key
                     ? "bg-[#409eff] text-white border-[#409eff]"
                     : "bg-[var(--el-fill-color-light)] text-[var(--el-text-color-regular)] border-transparent hover:border-[#409eff]"
@@ -923,7 +951,7 @@ export default function AdminOrdersPage() {
                     <input
                       ref={selectAllCheckboxRef}
                       type="checkbox"
-                      disabled={loading || orders.length === 0}
+                      disabled={loading || submitting || orders.length === 0}
                       checked={orders.length > 0 && visibleSelectedIds.length === orders.length}
                       onChange={toggleSelectAll}
                       aria-label="全选订单"
@@ -979,6 +1007,7 @@ export default function AdminOrdersPage() {
                         <td className="p-2.5">
                           <input
                             type="checkbox"
+                            disabled={submitting}
                             checked={visibleSelectedIdSet.has(o.id)}
                             onChange={() => toggleSelectOne(o.id)}
                             aria-label={`选择订单 ${o.orderNo}`}
@@ -987,8 +1016,10 @@ export default function AdminOrdersPage() {
                         <td className="p-2.5">
                           <button
                             type="button"
+                            disabled={submitting}
+                            title={submitting ? "批量操作执行中，请稍候" : undefined}
                             onClick={() => openDetail(o.id)}
-                            className="font-mono text-[#409eff] hover:underline text-left"
+                            className="font-mono text-[#409eff] hover:underline text-left disabled:opacity-50 disabled:cursor-not-allowed"
                           >
                             {o.orderNo}
                           </button>
@@ -1026,8 +1057,10 @@ export default function AdminOrdersPage() {
                         <td className="p-2.5 whitespace-nowrap space-x-2">
                           <button
                             type="button"
+                            disabled={submitting}
+                            title={submitting ? "批量操作执行中，请稍候" : undefined}
                             onClick={() => openDetail(o.id)}
-                            className="inline-flex items-center gap-0.5 text-[#409eff] hover:underline"
+                            className="inline-flex items-center gap-0.5 text-[#409eff] hover:underline disabled:opacity-50 disabled:cursor-not-allowed"
                           >
                             <Eye className="w-3.5 h-3.5" />
                             详情

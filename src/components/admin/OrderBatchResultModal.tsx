@@ -276,44 +276,57 @@ export function normalizeBatchPatchResponse(raw: unknown): {
 
   const updated: BatchUpdatedDetail[] = rawUpdated
     .filter((item): item is Record<string, unknown> => Boolean(item && typeof item === "object"))
-    .map((item) => ({
-      id: typeof item.id === "string" && item.id.trim() ? item.id.trim() : undefined,
-      orderNo:
+    .map((item) => {
+      const id = typeof item.id === "string" && item.id.trim() ? item.id.trim() : undefined;
+      const orderNo =
         typeof item.orderNo === "string" && item.orderNo.trim()
           ? item.orderNo.trim()
-          : typeof item.id === "string" && item.id.trim()
-          ? item.id.trim()
-          : "未知订单",
-      status: typeof item.status === "string" && item.status.trim() ? item.status.trim() : undefined,
-    }));
+          : id
+          ? `订单ID: ${id}`
+          : "未知订单";
+      return {
+        id,
+        orderNo,
+        status: typeof item.status === "string" && item.status.trim() ? item.status.trim() : undefined,
+      };
+    });
 
   const skipped: BatchSkippedDetail[] = rawSkipped
     .filter((item): item is Record<string, unknown> => Boolean(item && typeof item === "object"))
-    .map((item) => ({
-      id: typeof item.id === "string" && item.id.trim() ? item.id.trim() : undefined,
-      orderNo:
-        typeof item.orderNo === "string" && item.orderNo.trim()
-          ? item.orderNo.trim()
-          : typeof item.id === "string" && item.id.trim()
-          ? item.id.trim()
-          : "未知订单",
-      reason:
-        typeof item.reason === "string" && item.reason.trim()
-          ? item.reason.trim()
-          : "服务端未返回具体跳过原因",
-      currentStatus:
-        typeof item.currentStatus === "string" && item.currentStatus.trim()
-          ? item.currentStatus.trim()
-          : undefined,
-      skipCode:
+    .map((item) => {
+      const id = typeof item.id === "string" && item.id.trim() ? item.id.trim() : undefined;
+      const skipCode =
         typeof item.skipCode === "string" && item.skipCode.trim()
           ? item.skipCode.trim()
-          : undefined,
-      suggestedAction:
-        typeof item.suggestedAction === "string" && item.suggestedAction.trim()
-          ? item.suggestedAction.trim()
-          : undefined,
-    }));
+          : undefined;
+      const orderNo =
+        typeof item.orderNo === "string" && item.orderNo.trim()
+          ? item.orderNo.trim()
+          : id
+          ? `订单ID: ${id}`
+          : skipCode === "NOT_FOUND"
+          ? "未知订单（已不存在）"
+          : "未知订单";
+      return {
+        id,
+        orderNo,
+        reason:
+          typeof item.reason === "string" && item.reason.trim()
+            ? item.reason.trim()
+            : skipCode === "NOT_FOUND"
+            ? "订单不存在或已被删除"
+            : "服务端未返回具体跳过原因",
+        currentStatus:
+          typeof item.currentStatus === "string" && item.currentStatus.trim()
+            ? item.currentStatus.trim()
+            : undefined,
+        skipCode,
+        suggestedAction:
+          typeof item.suggestedAction === "string" && item.suggestedAction.trim()
+            ? item.suggestedAction.trim()
+            : undefined,
+      };
+    });
 
   const updatedCount =
     typeof obj.updatedCount === "number" && Number.isFinite(obj.updatedCount) && obj.updatedCount >= 0
@@ -477,7 +490,7 @@ export function OrderBatchResultModal({
                     >
                       <div className="flex flex-wrap items-center justify-between gap-2">
                         <div className="flex flex-wrap items-center gap-2 min-w-0">
-                          {item.id ? (
+                          {item.id && item.skipCode !== "NOT_FOUND" ? (
                             <button
                               type="button"
                               onClick={() => onInspectOrder(item.id!)}
@@ -487,8 +500,13 @@ export function OrderBatchResultModal({
                               <Eye className="w-3 h-3 shrink-0" />
                             </button>
                           ) : (
-                            <span className="font-mono font-semibold text-[var(--el-text-color-primary)]">
-                              {item.orderNo}
+                            <span className="inline-flex items-center gap-1.5 font-mono font-semibold text-[var(--el-text-color-primary)]">
+                              <span>{item.orderNo}</span>
+                              {item.skipCode === "NOT_FOUND" && (
+                                <span className="font-sans text-[10px] font-normal text-[var(--el-text-color-secondary)]">
+                                  （记录不存在，无法查看详情）
+                                </span>
+                              )}
                             </span>
                           )}
                           {item.currentStatus && (
@@ -622,6 +640,12 @@ export function OrderBatchResultModal({
                 )}
               </div>
             </section>
+          )}
+
+          {hasError && !hasBackendSkips && !hasPrefiltered && result.updated.length === 0 && (
+            <div className="px-3.5 py-3 rounded-lg border border-[var(--el-border-color-light)] bg-[var(--el-fill-color-light)] text-[var(--el-text-color-secondary)] leading-relaxed">
+              本次已提交 {result.submittedCount} 笔订单执行「{result.actionLabel}」，因请求异常未能确认服务端执行结果。请关闭本弹窗并刷新订单列表后核对状态，避免重复操作。
+            </div>
           )}
         </div>
 
