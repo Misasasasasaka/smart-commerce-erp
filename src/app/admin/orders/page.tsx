@@ -1,10 +1,11 @@
 "use client";
 
-import React, { useCallback, useEffect, useRef, useState } from "react";
+import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   CheckCircle2,
   Download,
   Eye,
+  Loader2,
   MapPin,
   Package,
   RefreshCw,
@@ -18,6 +19,14 @@ import {
 } from "lucide-react";
 import { formatCurrency, formatDateTime, ORDER_STATUS_LABEL } from "@/lib/format";
 import { useAccessibleDialog } from "@/hooks/useAccessibleDialog";
+import {
+  BATCH_ACTION_META,
+  type BatchActionStatus,
+  type BatchResultState,
+  evaluateBatchPreflight,
+  normalizeBatchPatchResponse,
+  OrderBatchResultModal,
+} from "@/components/admin/OrderBatchResultModal";
 
 interface OrderItemRow {
   id: string;
@@ -157,8 +166,15 @@ export default function AdminOrdersPage() {
   const [loading, setLoading] = useState(true);
   const [loadError, setLoadError] = useState<string | null>(null);
   const [submitting, setSubmitting] = useState(false);
+  const [activeBatchAction, setActiveBatchAction] = useState<BatchActionStatus | null>(null);
   const [selectedIds, setSelectedIds] = useState<string[]>([]);
   const [feedback, setFeedback] = useState<{ type: "success" | "error"; text: string } | null>(null);
+  const [batchResult, setBatchResult] = useState<BatchResultState | null>(null);
+
+  const submittingRef = useRef(false);
+  const loadRequestTokenRef = useRef(0);
+  const toastTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const selectAllCheckboxRef = useRef<HTMLInputElement>(null);
 
   // 详情抽屉状态（按 orderId + requestToken 绑定，切换时立即清空旧 detail 并禁用操作）
   const [detailOpen, setDetailOpen] = useState(false);
@@ -186,10 +202,23 @@ export default function AdminOrdersPage() {
   });
 
   const showToast = useCallback((type: "success" | "error", text: string) => {
+    if (toastTimerRef.current) {
+      clearTimeout(toastTimerRef.current);
+      toastTimerRef.current = null;
+    }
     setFeedback({ type, text });
-    setTimeout(() => {
+    toastTimerRef.current = setTimeout(() => {
       setFeedback((prev) => (prev?.text === text ? null : prev));
+      toastTimerRef.current = null;
     }, 4000);
+  }, []);
+
+  useEffect(() => {
+    return () => {
+      if (toastTimerRef.current) {
+        clearTimeout(toastTimerRef.current);
+      }
+    };
   }, []);
 
   const buildQueryString = useCallback(() => {
@@ -202,38 +231,126 @@ export default function AdminOrdersPage() {
   }, [status, channel, paymentMethod, q]);
 
   const load = useCallback(async () => {
+    const requestToken = ++loadRequestTokenRef.current;
     setLoading(true);
     setLoadError(null);
+    setSelectedIds([]);
     try {
       const qs = buildQueryString();
       const res = await fetch(`/api/orders${qs ? `?${qs}` : ""}`);
-      const data = await res.json();
+      let data: Record<string, unknown> | null = null;
+      try {
+        const parsed = await res.json();
+        if (parsed && typeof parsed === "object") {
+          data = parsed as Record<string, unknown>;
+        }
+      } catch {
+        data = null;
+      }
+      if (loadRequestTokenRef.current !== requestToken) {
+        return;
+      }
       if (!res.ok) {
-        const msg = data.error || "加载订单失败";
+        const msg =
+          (typeof data?.error === "string" && data.error.trim()) ||
+          (res.status === 401
+            ? "登录已失效，请重新登录"
+            : res.status === 403
+            ? "无权限查看订单列表"
+            : "加载订单失败");
         setLoadError(msg);
         showToast("error", msg);
         return;
       }
-      setOrders(data.orders || []);
-      setSummary(
-        data.summary || { totalAmount: 0, totalCount: 0, shippedAmount: 0, unshippedAmount: 0 }
+      const nextOrders = Array.isArray(data?.orders) ? (data.orders as OrderRow[]) : [];
+      const nextSummary =
+        data?.summary && typeof data.summary === "object"
+          ? (data.summary as {
+              totalAmount: number;
+              totalCount: number;
+              shippedAmount: number;
+              unshippedAmount: number;
+            })
+          : { totalAmount: 0, totalCount: 0, shippedAmount: 0, unshippedAmount: 0 };
+      const nextCounts =
+        data?.counts && typeof data.counts === "object"
+          ? (data.counts as Record<string, number>)
+          : {};
+      const nextRegions = Array.isArray(data?.regionRanking)
+        ? (data.regionRanking as Array<{ region: string; amount: number }>)
+        : [];
+      const nextFilters =
+        data?.filters && typeof data.filters === "object"
+          ? (data.filters as { channels?: string[]; paymentMethods?: string[] })
+          : {};
+
+      setOrders(nextOrders);
+      setSummary(nextSummary);
+      setCounts(nextCounts);
+      setRegions(nextRegions);
+      setChannels(Array.isArray(nextFilters.channels) ? nextFilters.channels : []);
+      setPaymentMethods(
+        Array.isArray(nextFilters.paymentMethods) ? nextFilters.paymentMethods : []
       );
-      setCounts(data.counts || {});
-      setRegions(data.regionRanking || []);
-      setChannels(data.filters?.channels || []);
-      setPaymentMethods(data.filters?.paymentMethods || []);
       setSelectedIds([]);
     } catch {
+      if (loadRequestTokenRef.current !== requestToken) {
+        return;
+      }
       setLoadError("网络异常，无法加载订单数据");
       showToast("error", "网络异常，无法加载订单数据");
     } finally {
-      setLoading(false);
+      if (loadRequestTokenRef.current === requestToken) {
+        setLoading(false);
+      }
     }
   }, [buildQueryString, showToast]);
 
   useEffect(() => {
     load();
   }, [load]);
+
+  // 仅保留当前列表中可见且存在的订单选择，杜绝 Tab/筛选/刷新切换后的过期 selection
+  const visibleSelectedOrders = useMemo(() => {
+    if (selectedIds.length === 0 || orders.length === 0) return [];
+    const idSet = new Set(selectedIds);
+    return orders.filter((o) => idSet.has(o.id));
+  }, [orders, selectedIds]);
+
+  const visibleSelectedIds = useMemo(
+    () => visibleSelectedOrders.map((o) => o.id),
+    [visibleSelectedOrders]
+  );
+
+  const visibleSelectedIdSet = useMemo(
+    () => new Set(visibleSelectedIds),
+    [visibleSelectedIds]
+  );
+
+  useEffect(() => {
+    if (!selectAllCheckboxRef.current) return;
+    selectAllCheckboxRef.current.indeterminate =
+      visibleSelectedIds.length > 0 && visibleSelectedIds.length < orders.length;
+  }, [visibleSelectedIds.length, orders.length]);
+
+  const batchPreflight = useMemo(
+    () => ({
+      PENDING_SHIP: evaluateBatchPreflight(visibleSelectedOrders, "PENDING_SHIP"),
+      COMPLETED: evaluateBatchPreflight(visibleSelectedOrders, "COMPLETED"),
+      CLOSED: evaluateBatchPreflight(visibleSelectedOrders, "CLOSED"),
+    }),
+    [visibleSelectedOrders]
+  );
+
+  const hasAnyBatchExecutable =
+    batchPreflight.PENDING_SHIP.eligibleCount > 0 ||
+    batchPreflight.COMPLETED.eligibleCount > 0 ||
+    batchPreflight.CLOSED.eligibleCount > 0;
+
+  const hasAnyPrefiltered =
+    batchPreflight.PENDING_SHIP.prefiltered.length > 0 ||
+    batchPreflight.COMPLETED.prefiltered.length > 0 ||
+    batchPreflight.CLOSED.prefiltered.length > 0;
 
   const openDetail = useCallback(
     async (orderId: string) => {
@@ -245,18 +362,30 @@ export default function AdminOrdersPage() {
       setDetailLoading(true);
       try {
         const res = await fetch(`/api/orders/${orderId}`);
-        const data = await res.json();
+        let data: Record<string, unknown> | null = null;
+        try {
+          const parsed = await res.json();
+          if (parsed && typeof parsed === "object") {
+            data = parsed as Record<string, unknown>;
+          }
+        } catch {
+          data = null;
+        }
         if (detailRequestTokenRef.current !== requestToken || activeOrderIdRef.current !== orderId) {
           return;
         }
-        if (!res.ok) {
-          showToast("error", data.error || "加载订单详情失败");
+        if (!res.ok || !data?.order) {
+          showToast(
+            "error",
+            (typeof data?.error === "string" && data.error.trim()) || "加载订单详情失败"
+          );
           closeDetail();
           return;
         }
-        setDetail(data);
-        setShipCarrier(data.order?.carrier || "顺丰速运");
-        setShipTrackingNo(data.order?.trackingNo || "");
+        const payload = data as unknown as OrderDetailPayload;
+        setDetail(payload);
+        setShipCarrier(payload.order?.carrier || "顺丰速运");
+        setShipTrackingNo(payload.order?.trackingNo || "");
       } catch {
         if (detailRequestTokenRef.current !== requestToken || activeOrderIdRef.current !== orderId) {
           return;
@@ -272,11 +401,21 @@ export default function AdminOrdersPage() {
     [showToast, closeDetail]
   );
 
+  const handleInspectOrderFromBatchResult = useCallback(
+    (orderId: string) => {
+      setBatchResult(null);
+      void openDetail(orderId);
+    },
+    [openDetail]
+  );
+
   async function updateSingleStatus(
     id: string,
     next: string,
     extra?: { carrier?: string; trackingNo?: string; action?: string }
   ) {
+    if (submittingRef.current) return;
+    submittingRef.current = true;
     setSubmitting(true);
     try {
       const res = await fetch("/api/orders", {
@@ -284,9 +423,20 @@ export default function AdminOrdersPage() {
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ id, status: next, ...extra }),
       });
-      const data = await res.json();
+      let data: Record<string, unknown> | null = null;
+      try {
+        const parsed = await res.json();
+        if (parsed && typeof parsed === "object") {
+          data = parsed as Record<string, unknown>;
+        }
+      } catch {
+        data = null;
+      }
       if (!res.ok) {
-        showToast("error", data.error || "订单状态更新失败");
+        showToast(
+          "error",
+          (typeof data?.error === "string" && data.error.trim()) || "订单状态更新失败"
+        );
         return;
       }
       const label = ORDER_STATUS_LABEL[next]?.label || next;
@@ -298,41 +448,153 @@ export default function AdminOrdersPage() {
     } catch {
       showToast("error", "请求失败，请重试");
     } finally {
+      submittingRef.current = false;
       setSubmitting(false);
     }
   }
 
-  async function handleBatchAction(next: string) {
-    if (selectedIds.length === 0) return;
+  async function handleBatchAction(next: BatchActionStatus) {
+    if (submittingRef.current || visibleSelectedOrders.length === 0) return;
+
+    const preflight = evaluateBatchPreflight(visibleSelectedOrders, next);
+    const actionLabel = BATCH_ACTION_META[next].label;
+    if (preflight.eligibleIds.length === 0) {
+      showToast("error", preflight.disabledReason || `当前所选订单均不符合「${actionLabel}」条件`);
+      return;
+    }
+
+    submittingRef.current = true;
     setSubmitting(true);
+    setActiveBatchAction(next);
+
+    const selectedTotal = visibleSelectedOrders.length;
+    const submittedCount = preflight.eligibleIds.length;
+    const prefiltered = preflight.prefiltered;
+
     try {
       const res = await fetch("/api/orders", {
         method: "PATCH",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ ids: selectedIds, status: next }),
+        body: JSON.stringify({ ids: preflight.eligibleIds, status: next }),
       });
-      const data = await res.json();
+
+      let rawData: Record<string, unknown> | null = null;
+      try {
+        const parsed = await res.json();
+        if (parsed && typeof parsed === "object") {
+          rawData = parsed as Record<string, unknown>;
+        }
+      } catch {
+        rawData = null;
+      }
+
       if (!res.ok) {
-        showToast("error", data.error || "批量操作失败");
+        const serverError =
+          typeof rawData?.error === "string" && rawData.error.trim()
+            ? rawData.error.trim()
+            : null;
+        const errorMsg =
+          serverError ||
+          (res.status === 401
+            ? "登录已失效，请重新登录后再执行批量操作"
+            : res.status === 403
+            ? "无权限执行该批量订单操作"
+            : `${actionLabel}失败（HTTP ${res.status}）`);
+        showToast("error", errorMsg);
+        if (prefiltered.length > 0) {
+          setBatchResult({
+            action: next,
+            actionLabel,
+            selectedTotal,
+            submittedCount,
+            updatedCount: 0,
+            updated: [],
+            prefiltered,
+            backendSkippedCount: 0,
+            backendSkipped: [],
+            requestError: errorMsg,
+          });
+        }
         return;
       }
-      const label = ORDER_STATUS_LABEL[next]?.label || next;
-      const firstSkip = data.skipped?.[0]?.reason ? `（例：${data.skipped[0].reason}）` : "";
-      const msg =
-        data.skippedCount > 0
-          ? `批量「${label}」完成：成功 ${data.updatedCount} 笔，跳过 ${data.skippedCount} 笔${firstSkip}`
-          : `批量「${label}」成功，共更新 ${data.updatedCount} 笔订单`;
-      showToast(data.updatedCount > 0 ? "success" : "error", msg);
+
+      const normalized = normalizeBatchPatchResponse(rawData);
+      const ignoredCount = prefiltered.length;
+      const backendSkippedCount = normalized.skippedCount;
+
+      if (ignoredCount === 0 && backendSkippedCount === 0) {
+        if (normalized.updatedCount > 0) {
+          showToast("success", `${actionLabel}成功，共更新 ${normalized.updatedCount} 笔订单`);
+        } else {
+          const emptyMsg = `${actionLabel}未更新任何订单，请刷新后核对订单状态`;
+          showToast("error", emptyMsg);
+          setBatchResult({
+            action: next,
+            actionLabel,
+            selectedTotal,
+            submittedCount,
+            updatedCount: 0,
+            updated: [],
+            prefiltered: [],
+            backendSkippedCount: 0,
+            backendSkipped: [],
+            requestError: null,
+          });
+        }
+      } else {
+        const summaryParts: string[] = [`成功 ${normalized.updatedCount} 笔`];
+        if (ignoredCount > 0) {
+          summaryParts.push(`已自动忽略 ${ignoredCount} 笔不可操作订单`);
+        }
+        if (backendSkippedCount > 0) {
+          summaryParts.push(`后端跳过 ${backendSkippedCount} 笔`);
+        }
+        showToast(
+          normalized.updatedCount > 0 ? "success" : "error",
+          `${actionLabel}完成：${summaryParts.join("，")}`
+        );
+        setBatchResult({
+          action: next,
+          actionLabel,
+          selectedTotal,
+          submittedCount,
+          updatedCount: normalized.updatedCount,
+          updated: normalized.updated,
+          prefiltered,
+          backendSkippedCount,
+          backendSkipped: normalized.skipped,
+          requestError: null,
+        });
+      }
+
       await load();
     } catch {
-      showToast("error", "批量操作请求失败");
+      const netError = "网络异常，批量操作请求失败，请检查网络后重试";
+      showToast("error", netError);
+      if (prefiltered.length > 0) {
+        setBatchResult({
+          action: next,
+          actionLabel,
+          selectedTotal,
+          submittedCount,
+          updatedCount: 0,
+          updated: [],
+          prefiltered,
+          backendSkippedCount: 0,
+          backendSkipped: [],
+          requestError: netError,
+        });
+      }
     } finally {
+      submittingRef.current = false;
       setSubmitting(false);
+      setActiveBatchAction(null);
     }
   }
 
   function toggleSelectAll() {
-    if (selectedIds.length === orders.length) {
+    if (orders.length === 0) return;
+    if (visibleSelectedIds.length === orders.length) {
       setSelectedIds([]);
     } else {
       setSelectedIds(orders.map((o) => o.id));
@@ -340,7 +602,12 @@ export default function AdminOrdersPage() {
   }
 
   function toggleSelectOne(id: string) {
-    setSelectedIds((prev) => (prev.includes(id) ? prev.filter((x) => x !== id) : [...prev, id]));
+    setSelectedIds((prev) => {
+      const currentVisible = prev.filter((item) => orders.some((o) => o.id === item));
+      return currentVisible.includes(id)
+        ? currentVisible.filter((x) => x !== id)
+        : [...currentVisible, id];
+    });
   }
 
   function handleExportCsv() {
@@ -353,6 +620,7 @@ export default function AdminOrdersPage() {
       {/* 操作反馈提示 */}
       {feedback && (
         <div
+          role={feedback.type === "error" ? "alert" : "status"}
           className={`flex items-center justify-between px-4 py-3 rounded-xl border text-xs font-medium ${
             feedback.type === "success"
               ? "bg-emerald-50 border-emerald-200 text-emerald-700 [html.dark_&]:bg-emerald-950/50 [html.dark_&]:border-emerald-800/60 [html.dark_&]:text-emerald-300"
@@ -367,7 +635,12 @@ export default function AdminOrdersPage() {
             )}
             <span>{feedback.text}</span>
           </div>
-          <button type="button" onClick={() => setFeedback(null)} className="opacity-70 hover:opacity-100">
+          <button
+            type="button"
+            aria-label="关闭提示"
+            onClick={() => setFeedback(null)}
+            className="opacity-70 hover:opacity-100"
+          >
             <X className="w-4 h-4" />
           </button>
         </div>
@@ -474,6 +747,7 @@ export default function AdminOrdersPage() {
             <form
               onSubmit={(e) => {
                 e.preventDefault();
+                setSelectedIds([]);
                 setQ(searchInput.trim());
               }}
               className="flex items-center gap-1.5 flex-1 min-w-[200px]"
@@ -497,6 +771,7 @@ export default function AdminOrdersPage() {
                 <button
                   type="button"
                   onClick={() => {
+                    setSelectedIds([]);
                     setSearchInput("");
                     setQ("");
                     setChannel("ALL");
@@ -512,7 +787,10 @@ export default function AdminOrdersPage() {
 
             <select
               value={channel}
-              onChange={(e) => setChannel(e.target.value)}
+              onChange={(e) => {
+                setSelectedIds([]);
+                setChannel(e.target.value);
+              }}
               className="px-2.5 py-1.5 text-xs rounded-lg border border-[var(--el-border-color-light)] bg-[var(--el-fill-color-blank)] text-[var(--el-text-color-primary)]"
             >
               <option value="ALL">全部渠道</option>
@@ -525,7 +803,10 @@ export default function AdminOrdersPage() {
 
             <select
               value={paymentMethod}
-              onChange={(e) => setPaymentMethod(e.target.value)}
+              onChange={(e) => {
+                setSelectedIds([]);
+                setPaymentMethod(e.target.value);
+              }}
               className="px-2.5 py-1.5 text-xs rounded-lg border border-[var(--el-border-color-light)] bg-[var(--el-fill-color-blank)] text-[var(--el-text-color-primary)]"
             >
               <option value="ALL">全部支付方式</option>
@@ -543,7 +824,10 @@ export default function AdminOrdersPage() {
               <button
                 key={t.key}
                 type="button"
-                onClick={() => setStatus(t.key)}
+                onClick={() => {
+                  setSelectedIds([]);
+                  setStatus(t.key);
+                }}
                 className={`px-3 py-1.5 rounded-lg text-xs font-medium border transition ${
                   status === t.key
                     ? "bg-[#409eff] text-white border-[#409eff]"
@@ -555,36 +839,78 @@ export default function AdminOrdersPage() {
             ))}
           </div>
 
-          {/* 批量操作条 */}
-          {selectedIds.length > 0 && (
-            <div className="flex flex-wrap items-center justify-between gap-2 px-3.5 py-2.5 rounded-lg bg-[var(--el-color-primary-light-9)] border border-[var(--el-color-primary-light-5)] text-xs">
-              <span className="font-medium text-[#409eff]">已选中 {selectedIds.length} 笔订单</span>
-              <div className="flex flex-wrap items-center gap-2">
-                <button
-                  type="button"
-                  disabled={submitting}
-                  onClick={() => handleBatchAction("PENDING_SHIP")}
-                  className="px-2.5 py-1 rounded bg-[#409eff] text-white hover:bg-[#1677ff] disabled:opacity-50"
-                >
-                  批量审核通过
-                </button>
-                <button
-                  type="button"
-                  disabled={submitting}
-                  onClick={() => handleBatchAction("COMPLETED")}
-                  className="px-2.5 py-1 rounded bg-emerald-600 text-white hover:bg-emerald-700 disabled:opacity-50"
-                >
-                  批量标记发货
-                </button>
-                <button
-                  type="button"
-                  disabled={submitting}
-                  onClick={() => handleBatchAction("CLOSED")}
-                  className="px-2.5 py-1 rounded bg-rose-500 text-white hover:bg-rose-600 disabled:opacity-50"
-                >
-                  批量取消关闭
-                </button>
+          {/* 批量操作条（实时预检计数 + 不可执行置灰提示） */}
+          {visibleSelectedOrders.length > 0 && (
+            <div className="space-y-2 px-3.5 py-2.5 rounded-lg bg-[var(--el-color-primary-light-9)] border border-[var(--el-color-primary-light-5)] text-xs">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="flex items-center gap-2.5">
+                  <span className="font-medium text-[#409eff]">
+                    已选中 {visibleSelectedOrders.length} 笔订单
+                  </span>
+                  <button
+                    type="button"
+                    disabled={submitting}
+                    onClick={() => setSelectedIds([])}
+                    className="text-[11px] text-[var(--el-text-color-secondary)] hover:text-[#409eff] underline disabled:opacity-40"
+                  >
+                    清空选择
+                  </button>
+                </div>
+                <div className="flex flex-wrap items-center gap-2">
+                  {(
+                    [
+                      {
+                        action: "PENDING_SHIP" as const,
+                        cls: "bg-[#409eff] text-white hover:bg-[#1677ff]",
+                      },
+                      {
+                        action: "COMPLETED" as const,
+                        cls: "bg-emerald-600 text-white hover:bg-emerald-700",
+                      },
+                      {
+                        action: "CLOSED" as const,
+                        cls: "bg-rose-500 text-white hover:bg-rose-600",
+                      },
+                    ] as const
+                  ).map(({ action, cls }) => {
+                    const pref = batchPreflight[action];
+                    const isDisabled = submitting || pref.eligibleCount === 0;
+                    const isRunning = submitting && activeBatchAction === action;
+                    const titleText =
+                      pref.disabledReason ??
+                      (pref.prefiltered.length > 0
+                        ? `将仅提交 ${pref.eligibleCount} 笔符合条件的订单，自动忽略 ${pref.prefiltered.length} 笔不可操作订单`
+                        : `将提交 ${pref.eligibleCount} 笔订单执行${BATCH_ACTION_META[action].label}`);
+                    return (
+                      <button
+                        key={action}
+                        type="button"
+                        disabled={isDisabled}
+                        title={titleText}
+                        onClick={() => handleBatchAction(action)}
+                        className={`inline-flex items-center gap-1 px-2.5 py-1 rounded font-medium transition disabled:opacity-45 disabled:cursor-not-allowed ${cls}`}
+                      >
+                        {isRunning && <Loader2 className="w-3 h-3 animate-spin" />}
+                        <span>
+                          {isRunning
+                            ? "处理中..."
+                            : `${BATCH_ACTION_META[action].label} (${pref.eligibleCount})`}
+                        </span>
+                      </button>
+                    );
+                  })}
+                </div>
               </div>
+
+              {!hasAnyBatchExecutable ? (
+                <div className="text-[11px] text-amber-700 [html.dark_&]:text-amber-300">
+                  当前所选 {visibleSelectedOrders.length} 笔订单均无可执行批量动作（仅待审核/待确认可审核，待发货/部分发货且无待审售后与全额退款可发货，未发货且无待审售后可关闭）。
+                </div>
+              ) : hasAnyPrefiltered ? (
+                <div className="text-[11px] text-[var(--el-text-color-secondary)]">
+                  智能预检：括号内为当前可提交数量，点击后将自动忽略不可操作订单并在结果弹窗展示完整跳过明细；最终业务校验以后端为准。
+                </div>
+              ) : null}
             </div>
           )}
 
@@ -595,8 +921,10 @@ export default function AdminOrdersPage() {
                 <tr>
                   <th className="p-2.5 w-8">
                     <input
+                      ref={selectAllCheckboxRef}
                       type="checkbox"
-                      checked={orders.length > 0 && selectedIds.length === orders.length}
+                      disabled={loading || orders.length === 0}
+                      checked={orders.length > 0 && visibleSelectedIds.length === orders.length}
                       onChange={toggleSelectAll}
                       aria-label="全选订单"
                     />
@@ -651,7 +979,7 @@ export default function AdminOrdersPage() {
                         <td className="p-2.5">
                           <input
                             type="checkbox"
-                            checked={selectedIds.includes(o.id)}
+                            checked={visibleSelectedIdSet.has(o.id)}
                             onChange={() => toggleSelectOne(o.id)}
                             aria-label={`选择订单 ${o.orderNo}`}
                           />
@@ -746,6 +1074,13 @@ export default function AdminOrdersPage() {
           </div>
         </div>
       </div>
+
+      {/* 批量操作完整结果与跳过明细弹窗（需手动关闭，不自动消失） */}
+      <OrderBatchResultModal
+        result={batchResult}
+        onClose={() => setBatchResult(null)}
+        onInspectOrder={handleInspectOrderFromBatchResult}
+      />
 
       {/* 订单详情抽屉 */}
       {detailOpen && (
